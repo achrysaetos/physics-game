@@ -220,6 +220,7 @@ void control(Zombie& z) {
   const double* v = d->qvel + z.dof;
   const double tilt = std::acos(clamp(R[8], -1, 1));
   const double speed = std::hypot(v[0], v[1]);
+  const double legs = std::fmin(limbStrength(z, kLegR), limbStrength(z, kLegL));
   z.t += dt;
 
   switch (z.brain) {
@@ -243,13 +244,11 @@ void control(Zombie& z) {
   double target[kActCount];
   double gain = 1;
   switch (z.brain) {
-    case Brain::Walk: {
-      double legs = std::fmin(limbStrength(z, kLegR), limbStrength(z, kLegL));
+    case Brain::Walk:
       z.phase = std::fmod(z.phase + 2 * mjPI * kStepHz * (0.5 + 0.5 * legs) * dt, 2 * mjPI);
       z.balance = 1;
       gaitPose(z, target);
       break;
-    }
     case Brain::Fallen:
       z.balance = 0;
       gain = 0.15;
@@ -283,7 +282,6 @@ void control(Zombie& z) {
   double dist = std::hypot(dx, dy);
   double vDes[2] = {0, 0};
   if (z.brain == Brain::Walk && dist > 0.9) {
-    double legs = std::fmin(limbStrength(z, kLegR), limbStrength(z, kLegL));
     double s = kWalkSpeed * (0.35 + 0.65 * legs);
     vDes[0] = s * dx / dist;
     vDes[1] = s * dy / dist;
