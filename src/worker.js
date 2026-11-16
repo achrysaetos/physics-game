@@ -58,6 +58,9 @@ onmessage = async ({ data }) => {
     postMessage({ type: 'ready', ngeom, nzombie: core.nzombie, geomInfo: core.geomInfo().slice() });
     simStart = performance.now();
     setInterval(tick, 1000 / 60);
+  } else if (data.type === 'resetStats') {
+    samples.length = 0;
+    droppedSteps = 0;
   } else {
     actions.push(data);
   }

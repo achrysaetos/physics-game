@@ -70,7 +70,7 @@ const hud = document.getElementById('hud');
 const fps = { frames: 0, last: performance.now(), value: 0 };
 let lastEvent = '';
 
-window.__dw = { ready: false, backend, bench, stats: null, zombies: [] };
+window.__dw = { ready: false, backend, bench, player, stats: null, zombies: [], resetStats: () => worker.postMessage({ type: 'resetStats' }) };
 
 worker.onmessage = ({ data }) => {
   switch (data.type) {
@@ -168,6 +168,7 @@ function renderHud(frame) {
   window.__dw.zombies = zs.map((z) => ({ brain: Brain[z[SF.brain]], x: z[SF.x], y: z[SF.y], height: z[SF.height] }));
   window.__dw.simTime = frame.simTime;
   window.__dw.droppedSteps = frame.droppedSteps;
+  window.__dw.fps = fps.value;
 }
 
 let last = performance.now();
