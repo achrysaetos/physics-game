@@ -89,11 +89,11 @@ struct LimbDamage {
 
 constexpr LimbDamage kLimbDamage[kLimbCount] = {
     {0.0, 0.0, 1.0, true},       // head
-    {0.85, 0.022, 0.9, false},   // torso
-    {0.3, 0.02, 1.0, false},     // right leg
-    {0.3, 0.02, 1.0, false},     // left leg
-    {0.5, 0.008, 1.0, false},    // right arm
-    {0.5, 0.008, 1.0, false},    // left arm
+    {0.85, 0.12, 0.9, false},    // torso
+    {0.6, 0.06, 0.4, false},     // right leg
+    {0.6, 0.06, 0.4, false},     // left leg
+    {0.5, 0.03, 1.0, false},     // right arm
+    {0.5, 0.03, 1.0, false},     // left arm
 };
 
 enum class Brain : int { Walk, Fallen, GettingUp, Crawl, Dead };
@@ -120,6 +120,13 @@ enum Tune : int {
   kComHeight,
   kHeightKp,
   kCaptureMargin, // capture point distance from the feet's midpoint that triggers a step
+  kCrawlHandOut,  // hands this far outside the shoulders
+  kCrawlHandFwd,  // hands this far ahead of the shoulders
+  kCrawlSpring,   // N/m pulling each hand and knee to its target
+  kCrawlForce,    // N cap on that pull
+  kCrawlKnee,     // knee flexion on all fours
+  kArmStiff,      // arm PD stiffness on all fours relative to the table
+  kRollSign,
   kTuneCount
 };
 
@@ -133,8 +140,8 @@ double tune[kTuneCount] = {
     -0.35, // kStanceKnee
     0.05,  // kPelvisPitch
     0.25,  // kHunch
-    500,   // kTrunkKp
-    50,    // kTrunkKd
+    1000,  // kTrunkKp
+    80,    // kTrunkKd
     0.6,   // kSpeed
     1.0,   // kSwingStiff
     0.3,   // kStanceStiff
@@ -144,6 +151,13 @@ double tune[kTuneCount] = {
     0.83,  // kComHeight
     60,    // kHeightKp
     0.15,  // kCaptureMargin
+    0.08,  // kCrawlHandOut
+    0.1,   // kCrawlHandFwd
+    1500,  // kCrawlSpring
+    400,   // kCrawlForce
+    1.8,   // kCrawlKnee
+    3.0,   // kArmStiff
+    1,     // kRollSign
 };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
@@ -163,7 +177,7 @@ struct Gait {
 };
 
 struct Zombie {
-  int torso, pelvis, foot[2];
+  int torso, pelvis, foot[2], shoulder[2], hand[2];
   int qpos, dof;
   int jnt[kActCount], jq[kActCount], jd[kActCount], act[kActCount];
   double strength[kActCount];
@@ -177,6 +191,9 @@ struct Zombie {
   bool footDown[2];
   double com[3], vel[3];
   double heading;
+  double crawlPhase;
+  int rollSide;  // side lying lowest when a roll began, held until the chest faces down; -1 none
+  double armQ[2][3];  // arm IK solution, warm start for the next step
   int falls, getups;
 };
 
@@ -544,6 +561,164 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
   for (int a = 0; a < kActCount; a++) cmd[a].ff += tau[a];
 }
 
+// Torque on joint `a` that pushes world point p, on the joint's child side, with force F.
+double pushTorque(const Zombie& z, int a, const double p[3], const double F[3]) {
+  const int j = z.jnt[a];
+  double r[3], moment[3];
+  mju_sub3(r, p, d->xanchor + 3 * j);
+  mju_cross(moment, r, F);
+  return mju_dot3(d->xaxis + 3 * j, moment);
+}
+
+// Hands-and-knees crawl. Each hand and knee is an end point pulled toward a target by a spring
+// delivered through its own joints (J transpose: shoulders and elbow, or hip), so the skewed arm
+// axes need no IK. A four-beat gait keeps three points down, the statically stable way people
+// crawl. Stance points also press down to carry the body's weight.
+struct CrawlLimb {
+  bool arm;
+  int side;
+  double phase;
+  double support;  // share of body weight carried while down
+};
+
+constexpr CrawlLimb kCrawlLimbs[] = {
+    {true, 0, 0.0, 0.2}, {false, 1, 0.25, 0.3}, {true, 1, 0.5, 0.2}, {false, 0, 0.75, 0.3},
+};
+constexpr double kRollPeriod = 1.5;
+constexpr double kAllFoursChest = 0.5, kAllFoursHips = 0.45, kSupportGain = 4, kArmLength = 0.5;
+constexpr double kCrawlPeriod = 1.6, kCrawlDuty = 0.75, kCrawlStride = 0.18, kCrawlLift = 0.08;
+
+// Hand position relative to its shoulder joint, in the torso frame, for arm joint angles q.
+void armReach(const Zombie& z, int side, const double q[3], double hand[3]) {
+  const int a0 = side == 0 ? kSh1R : kSh1L;
+  const int lower = m->jnt_bodyid[z.jnt[a0 + 2]];
+  double rot[4], step[4], tmp[4], elbow[3];
+  mju_copy4(rot, m->body_quat + 4 * z.shoulder[side]);
+  for (int k = 0; k < 2; k++) {
+    mju_axisAngle2Quat(step, m->jnt_axis + 3 * z.jnt[a0 + k], q[k]);
+    mju_mulQuat(tmp, rot, step);
+    mju_copy4(rot, tmp);
+  }
+  mju_rotVecQuat(elbow, m->body_pos + 3 * lower, rot);
+  mju_mulQuat(tmp, rot, m->body_quat + 4 * lower);
+  mju_axisAngle2Quat(step, m->jnt_axis + 3 * z.jnt[a0 + 2], q[2]);
+  mju_mulQuat(rot, tmp, step);
+  mju_rotVecQuat(hand, m->body_pos + 3 * z.hand[side], rot);
+  mju_addTo3(hand, elbow);
+}
+
+// Two damped Gauss-Newton steps toward putting the hand at `target` (torso frame, relative to
+// the shoulder), warm-started from last step's answer and kept inside the joint ranges.
+void armIK(Zombie& z, int side, const double target[3]) {
+  const int a0 = side == 0 ? kSh1R : kSh1L;
+  double* q = z.armQ[side];
+  for (int it = 0; it < 2; it++) {
+    double f[3], J[9], JtJ[9], g[3], dq[3];
+    armReach(z, side, q, f);
+    mju_subFrom3(f, target);
+    for (int k = 0; k < 3; k++) {
+      double qh[3] = {q[0], q[1], q[2]}, h[3];
+      qh[k] += 1e-4;
+      armReach(z, side, qh, h);
+      for (int i = 0; i < 3; i++) J[3 * i + k] = (h[i] - f[i] - target[i]) / 1e-4;
+    }
+    mju_mulMatTMat(JtJ, J, J, 3, 3, 3);
+    for (int k = 0; k < 3; k++) JtJ[4 * k] += 1e-3;
+    mju_mulMatTVec(g, J, f, 3, 3);
+    if (!solve3(JtJ, JtJ + 3, JtJ + 6, g, dq)) return;
+    for (int k = 0; k < 3; k++) {
+      const double* range = m->jnt_range + 2 * z.jnt[a0 + k];
+      q[k] = clamp(q[k] - dq[k], range[0], range[1]);
+    }
+  }
+}
+
+void crawl(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
+  const double dt = m->opt.timestep;
+  const double* T = d->xmat + 9 * z.torso;
+  // Chest facing the floor and lifted off it: on all fours, so start moving.
+  const bool onAllFours = T[6] < -0.5 && d->xpos[3 * z.pelvis + 2] > 0.3;
+  if (onAllFours && s.dist > 1.0) z.crawlPhase = std::fmod(z.crawlPhase + dt / kCrawlPeriod, 1);
+  const double ch = std::cos(z.heading), sh = std::sin(z.heading);
+
+  for (int a = 0; a < kActCount; a++) cmd[a].target = 0;
+  for (int o : {0, kLegStride}) {
+    cmd[kKneeR + o].target = -tune[kCrawlKnee];
+    cmd[kAnkYR + o].target = 0.8;
+  }
+
+  // Not face down: roll onto the chest. Gravity in the torso frame says which side is lowest; the
+  // other arm reaches across the chest to the floor and then pulls, while the other leg swings
+  // over and pushes, levering the body around its long axis. Repeats until it tips over.
+  if (T[6] > -0.5) {
+    // Flat on the back neither side is lower, so commit to one and keep it through the rocking.
+    if (z.rollSide < 0) z.rollSide = -T[7] > 0 ? 1 : 0;
+    const int low = z.rollSide, high = 1 - low;
+    const double across = (low == 1 ? 1 : -1) * tune[kRollSign];
+    const bool pull = std::fmod(z.t, kRollPeriod) > 0.4 * kRollPeriod;
+    const double reach[3] = {pull ? 0.15 : 0.45, across * (pull ? 0.1 : 0.35), -0.05};
+    armIK(z, high, reach);
+    const int a0 = high == 0 ? kSh1R : kSh1L;
+    for (int k = 0; k < 3; k++) {
+      cmd[a0 + k].target = z.armQ[high][k];
+      cmd[a0 + k].kp *= tune[kArmStiff];
+      cmd[a0 + k].kd *= tune[kArmStiff];
+    }
+    // The arm underneath reaches up past the head, out of the way of the chest rolling over it.
+    const double clear[3] = {0.3, -across * 0.1, 0.25};
+    armIK(z, low, clear);
+    const int b0 = low == 0 ? kSh1R : kSh1L;
+    for (int k = 0; k < 3; k++) cmd[b0 + k].target = z.armQ[low][k];
+    const int o = high * kLegStride;
+    cmd[kHipYR + o].target = pull ? -0.5 : -1.5;
+    cmd[kHipXR + o].target = 0.17;
+    cmd[kHipZR + o].target = 0.6;
+    cmd[kKneeR + o].target = -1.4;
+    cmd[kAbdZ].target = -across * 0.6;
+    return;
+  }
+  z.rollSide = -1;
+  for (const CrawlLimb& l : kCrawlLimbs) {
+    const double ph = std::fmod(z.crawlPhase + l.phase, 1);
+    const bool down = ph < kCrawlDuty || !onAllFours;
+    const double u = down ? (onAllFours ? 0.5 - ph / kCrawlDuty : 0) : -0.5 + (ph - kCrawlDuty) / (1 - kCrawlDuty);
+    const double lift = down ? 0 : std::sin(mjPI * (ph - kCrawlDuty) / (1 - kCrawlDuty));
+    const int o = l.side * kLegStride;
+    const double* base = l.arm ? d->xpos + 3 * z.shoulder[l.side] : d->xanchor + 3 * z.jnt[kHipYR + o];
+    const double* p = l.arm ? d->xpos + 3 * z.hand[l.side] : d->xanchor + 3 * z.jnt[kKneeR + o];
+    const double radius = l.arm ? 0.04 : 0.06;
+    const double fwd = (l.arm ? tune[kCrawlHandFwd] : 0) + kCrawlStride * u;
+    const double out = (l.arm ? tune[kCrawlHandOut] : 0) * (l.side == 0 ? -1 : 1);
+    const double target[3] = {base[0] + ch * fwd - sh * out, base[1] + sh * fwd + ch * out, radius - 0.02 + kCrawlLift * lift};
+    // Weight carried by this point, more when the body part above it sags below all-fours height.
+    const double sag = (l.arm ? kAllFoursChest - s.height : kAllFoursHips - d->xpos[3 * z.pelvis + 2]);
+    const double load = down ? l.support * z.mass * kGravity * clamp(1 + kSupportGain * sag, 0, 2) : 0;
+    double F[3];
+    for (int i = 0; i < 3; i++) F[i] = tune[kCrawlSpring] * (target[i] - p[i]);
+    F[2] -= load;
+    const double n = mju_norm3(F);
+    if (n > tune[kCrawlForce]) mju_scl3(F, F, tune[kCrawlForce] / n);
+    if (l.arm) {
+      const int a0 = l.side == 0 ? kSh1R : kSh1L;
+      const double* shoulder = d->xpos + 3 * z.shoulder[l.side];
+      // Aim the arm at its floor point but at straight-arm length, so the elbow extends and the
+      // shoulder rises to all-fours height instead of the arm folding to fit a sagging chest.
+      double rel[3], local[3];
+      mju_sub3(rel, target, shoulder);
+      if (down) mju_scl3(rel, rel, kArmLength / mju_norm3(rel));
+      mju_mulMatTVec3(local, T, rel);
+      armIK(z, l.side, local);
+      const double push[3] = {0, 0, -load};
+      for (int k = 0; k < 3; k++) {
+        const int a = a0 + k;
+        cmd[a] = {z.armQ[l.side][k], tune[kArmStiff] * kActuators[a].kp, tune[kArmStiff] * kActuators[a].kd, pushTorque(z, a, p, push)};
+      }
+    } else {
+      for (int a = kHipXR + o; a <= kHipYR + o; a++) cmd[a] = {jointPos(z, a), 0, kActuators[a].kd, pushTorque(z, a, p, F)};
+    }
+  }
+}
+
 void control(Zombie& z) {
   const double dt = m->opt.timestep;
   const Sense s = sense(z);
@@ -557,7 +732,13 @@ void control(Zombie& z) {
       if (down) enter(z, Brain::Fallen);
       break;
     case Brain::Fallen:
-      if (z.t > kSettleTime && mju_norm3(z.vel) < kSettleSpeed) enter(z, Brain::Crawl);
+      if (z.t > kSettleTime && mju_norm3(z.vel) < kSettleSpeed) {
+        enter(z, Brain::Crawl);
+        for (int k = 0; k < 3; k++) {
+          z.armQ[0][k] = jointPos(z, kSh1R + k);
+          z.armQ[1][k] = jointPos(z, kSh1L + k);
+        }
+      }
       break;
     case Brain::GettingUp:
     case Brain::Crawl:
@@ -577,8 +758,11 @@ void control(Zombie& z) {
       z.tone = 0.15;
       break;
     case Brain::GettingUp:
-    case Brain::Crawl:
       z.tone = 0.3;
+      break;
+    case Brain::Crawl:
+      z.tone = 1;
+      crawl(z, s, cmd);
       break;
     case Brain::Dead:
       z.tone = 0;
@@ -694,6 +878,8 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   z.tone = 1;
   z.gait = {false, 0, 0, {0, 0}};
   z.heading = yaw;
+  z.crawlPhase = 0;
+  z.rollSide = -1;
   z.falls = 0;
   z.getups = 0;
 }
@@ -813,6 +999,10 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
     z.pelvis = resolve(prefix, "pelvis", mjOBJ_BODY);
     z.foot[0] = resolve(prefix, "foot_right", mjOBJ_BODY);
     z.foot[1] = resolve(prefix, "foot_left", mjOBJ_BODY);
+    z.shoulder[0] = resolve(prefix, "upper_arm_right", mjOBJ_BODY);
+    z.shoulder[1] = resolve(prefix, "upper_arm_left", mjOBJ_BODY);
+    z.hand[0] = resolve(prefix, "hand_right", mjOBJ_BODY);
+    z.hand[1] = resolve(prefix, "hand_left", mjOBJ_BODY);
     bodyFoot[z.foot[0]] = 0;
     bodyFoot[z.foot[1]] = 1;
     z.qpos = m->jnt_qposadr[m->body_jntadr[z.torso]];

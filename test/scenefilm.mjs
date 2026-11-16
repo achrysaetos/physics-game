@@ -1,0 +1,64 @@
+// Renders a scripted scene as a grid of frames at exact sim times, from a side camera that follows
+// the zombie. Unlike test/filmstrip.mjs (the live page, wall clock), frames here are deterministic.
+// usage: NODE_PATH=$(npm root -g) node test/scenefilm.mjs <scene> <out.png>
+import { createRequire } from 'module';
+import { spawn } from 'child_process';
+import { PISTOL_IMPULSE, SHOTGUN_IMPULSE, SHOVE_IMPULSE } from '../src/core.js';
+
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+
+const range = (from, step, n) => Array.from({ length: n }, (_, i) => +(from + i * step).toFixed(3));
+const start = [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: 5, y: 0, yaw: Math.PI }];
+const side = { follow: true, eye: [0.4, -3.2, 1.0] };
+const SCENES = {
+  walk: { ...side, events: start, frames: range(1, 0.1, 12), title: 'walking, 0.1 s apart' },
+  'pistol-torso': { ...side, events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: PISTOL_IMPULSE }], frames: range(1.45, 0.05, 12), title: `pistol ${PISTOL_IMPULSE} N*s to the chest at 1.50 s` },
+  'pistol-thigh': { ...side, events: [...start, { t: 1.5, type: 'shoot', body: 'thigh_left', child: 'shin_left', impulse: PISTOL_IMPULSE }], frames: range(1.45, 0.1, 12), title: `pistol ${PISTOL_IMPULSE} N*s to the left thigh at 1.50 s` },
+  'shotgun-torso': { ...side, events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }], frames: range(1.45, 0.1, 12), title: `shotgun ${SHOTGUN_IMPULSE} N*s to the chest at 1.50 s` },
+  'shove-front': { ...side, events: [...start, { t: 1.5, type: 'shove', from: Math.PI, impulse: SHOVE_IMPULSE, restore: [0, 0] }], frames: range(1.45, 0.1, 12), title: `${SHOVE_IMPULSE} N*s shove backward at 1.50 s` },
+  'shove-back': { ...side, events: [...start, { t: 1.5, type: 'shove', from: 0, impulse: SHOVE_IMPULSE, restore: [0, 0] }], frames: range(1.45, 0.1, 12), title: `${SHOVE_IMPULSE} N*s shove from behind at 1.50 s` },
+  'shotgun-down': {
+    ...side, eye: [0.8, -2.2, 0.9],
+    events: [...start, ...[1, 1.1, 1.2, 1.3].map((t) => ({ t, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }))],
+    frames: range(4, 0.3, 12), title: 'four shotgun blasts to the chest from 1 s; from 4 s, 0.3 s apart', eye: [0.9, -1.8, 1.2], lookZ: 0.25,
+  },
+  'side-roll': {
+    ...side, eye: [0.8, -2.2, 0.9],
+    events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: 4, y: 0.3, yaw: Math.PI }, ...[1, 1.1, 1.2, 1.3].map((t) => ({ t, type: 'shoot', body: 'torso', impulse: SHOTGUN_IMPULSE }))],
+    frames: range(3, 0.25, 12), title: 'four shotgun blasts to the upper chest from 1 s; roll attempts 0.25 s apart', eye: [0.9, -1.4, 1.6], lookZ: 0.15,
+  },
+  'legs-down': {
+    ...side,
+    events: [...start, ...['shin_left', 'shin_right', 'thigh_left'].map((body) => ({ t: 1, type: 'shoot', body, impulse: PISTOL_IMPULSE }))],
+    frames: range(7, 0.5, 12), title: 'three pistol rounds to the legs at 1 s; from 7 s, 0.5 s apart', eye: [0.9, -1.8, 1.2], lookZ: 0.25,
+  },
+};
+
+const [name = 'walk', out = `docs/realism/${name}.png`] = process.argv.slice(2);
+const scene = SCENES[name];
+if (!scene) throw new Error(`unknown scene ${name}; known: ${Object.keys(SCENES).join(' ')}`);
+
+const port = 20000 + Math.floor(Math.random() * 20000);
+const server = spawn(process.execPath, ['server.mjs'], { env: { ...process.env, PORT: String(port) }, stdio: 'ignore' });
+await new Promise((r) => setTimeout(r, 400));
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage();
+  page.on('pageerror', (e) => console.log('page error:', e.message));
+  page.on('console', (m) => m.type() === 'error' && console.log('console:', m.text()));
+  page.on('response', (r) => r.status() >= 400 && console.log('http', r.status(), r.url()));
+  await page.goto(`http://localhost:${port}/test/scene.html`);
+  await page.waitForFunction(() => window.ready);
+  const frames = await page.evaluate((s) => window.film(s), { width: 320, height: 240, ...scene });
+  const cells = frames.map((f) => `<figure><img src="${f.url}"><figcaption>${f.t.toFixed(2)} s ${f.brain}</figcaption></figure>`).join('');
+  const grid = await browser.newPage({ viewport: { width: 4 * 320, height: 100 }, deviceScaleFactor: 1 });
+  await grid.setContent(`<style>body{margin:0;background:#111;color:#ddd;font:12px monospace}h1{font-size:14px;margin:8px}
+    main{display:grid;grid-template-columns:repeat(4,320px)}figure{margin:0}img{width:320px;height:240px;display:block}figcaption{height:18px}</style>
+    <h1>${scene.title} (sim time, side camera)</h1><main>${cells}</main>`);
+  await grid.screenshot({ path: out, fullPage: true });
+  console.log(`scenefilm ${out}`);
+} finally {
+  await browser.close();
+  server.kill();
+}

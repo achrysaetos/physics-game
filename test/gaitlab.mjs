@@ -92,3 +92,31 @@ for (const [label, ang] of [['shove front', 0], ['shove back', Math.PI], ['shove
   }
   console.log(`${label.padEnd(22)} ${up}/6 stayed up`);
 }
+for (const [label, legs] of [['downed, legs 0.3', ['shin_left', 'shin_right', 'thigh_left']], ['downed by shotguns', []]]) {
+  const res = [];
+  for (let k = 0; k < 4; k++) {
+    reset(4 + 0.4 * k, 0.3 * k - 0.4);
+    run(1 + 0.2 * k);
+    for (const n of legs) {
+      const t = pos(n), o = [0, 0, EYE_HEIGHT];
+      core.shoot(o, t.map((v, i) => v - o[i]), PISTOL_IMPULSE);
+    }
+    for (let i = 0; legs.length === 0 && i < 6 && core.zombie(0).brain === 'Walk'; i++) {
+      const t = pos('torso'), o = [0, 0, EYE_HEIGHT];
+      core.shoot(o, t.map((v, i) => v - o[i]), SHOTGUN_IMPULSE);
+      run(0.1);
+    }
+    run(2.5);
+    const d0 = Math.hypot(core.zombie(0).x, core.zombie(0).y);
+    let maxH = 0, stood = false;
+    for (let i = 0; i < 2000; i++) {
+      core.step(1);
+      const z = core.zombie(0);
+      maxH = Math.max(maxH, z.height);
+      stood ||= z.brain === 'Walk';
+    }
+    const z = core.zombie(0);
+    res.push(`${z.brain.slice(0, 5)} closed ${fmt(d0 - Math.hypot(z.x, z.y))} maxH ${fmt(maxH)}${stood ? ' STOOD' : ''}`);
+  }
+  console.log(`${label.padEnd(22)} ${res.join(' | ')}`);
+}
