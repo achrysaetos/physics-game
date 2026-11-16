@@ -1,5 +1,5 @@
 import { makeWorld } from './world.mjs';
-import { DT, EYE_HEIGHT, GUN_IMPULSE, SHOVE_IMPULSE, SHOVE_RANGE } from '../src/core.js';
+import { DT, EYE_HEIGHT, GUN_IMPULSE, SHOTGUN_IMPULSE, SHOVE_IMPULSE, SHOVE_RANGE } from '../src/core.js';
 
 const core = await makeWorld(1);
 const results = [];
@@ -28,12 +28,12 @@ function run(seconds, onStep) {
 }
 
 // Body frames sit at the proximal joint, so `drop` aims further down the limb.
-function shootBody(name, drop = 0) {
+function shootBody(name, drop = 0, impulse = GUN_IMPULSE) {
   const target = core.bodyPos(core.bodyId(`z0_${name}`));
   target[2] -= drop;
   const origin = [0, 0, EYE_HEIGHT];
   const dir = target.map((v, k) => v - origin[k]);
-  return core.shoot(origin, dir, GUN_IMPULSE);
+  return core.shoot(origin, dir, impulse);
 }
 
 function timeUntil(trace, pred) {
@@ -59,26 +59,42 @@ function meanSpeed(trace) {
     `distance shrank ${fmt(shrink)} m in 6 s (need >= 2), min torso height ${fmt(minH)} m, max tilt ${fmt(maxTilt, 1)} deg, always Walk=${allWalk}`);
 }
 
-for (const kind of ['torso shot', 'shove']) {
+// A pistol round or a shove is far too little impulse to floor a 75 kg body: it staggers and
+// steps, and stays up.
+for (const kind of ['pistol torso shot', 'shove']) {
   reset(kind === 'shove' ? 3 : 5, 0);
   run(1.5);
+  const before = core.zombie(0);
   let hit;
-  if (kind === 'torso shot') {
+  if (kind === 'pistol torso shot') {
     hit = shootBody('torso') === core.bodyId('z0_torso');
   } else {
-    const z = core.zombie(0);
-    core.setPlayer(z.x - 1.0, z.y, 0);
+    core.setPlayer(before.x - 1.0, before.y, 0);
     hit = core.shove(SHOVE_IMPULSE, SHOVE_RANGE) === 0;
     core.setPlayer(0, 0, 0);
   }
-  const trace = run(8);
+  const trace = run(4);
+  const minH = Math.min(...trace.map((s) => s.height));
+  const maxTilt = Math.max(...trace.map((s) => s.tiltDeg));
+  const allWalk = trace.every((s) => s.brain === 'Walk');
+  check(`${kind} staggers but stays up`, hit && allWalk && minH > 1.0,
+    `hit=${hit}, always Walk=${allWalk}, min torso height ${fmt(minH)} m, max tilt ${fmt(maxTilt, 1)} deg`);
+}
+
+// A shotgun blast to the chest floors it; it must then keep coming, on its feet or on all fours.
+{
+  reset(4, 0);
+  run(1.5);
+  const hit = shootBody('torso', 0, SHOTGUN_IMPULSE) === core.bodyId('z0_torso');
+  const trace = run(12);
   const tFall = timeUntil(trace, (s) => s.brain === 'Fallen');
   const minH = Math.min(...trace.map((s) => s.height));
   const fallIdx = trace.findIndex((s) => s.brain === 'Fallen');
-  const tWalk = timeUntil(trace.slice(Math.max(fallIdx, 0)), (s) => s.brain === 'Walk') + Math.max(fallIdx, 0) * DT;
+  const down = trace[Math.min(trace.length - 1, Math.max(fallIdx, 0) + Math.round(2 / DT))];
   const z = trace[trace.length - 1];
-  check(`${kind} knockdown and recovery`, hit && tFall < 0.5 && minH < 0.5 && tWalk <= 5.5 && z.brain === 'Walk',
-    `hit=${hit}, Fallen after ${fmt(tFall)} s, min torso height ${fmt(minH)} m, back to Walk ${fmt(tWalk)} s after impact (target ~5), final state ${z.brain} height ${fmt(z.height)} m`);
+  const closed = Math.hypot(down.x, down.y) - Math.hypot(z.x, z.y);
+  check('shotgun knockdown and comeback', hit && tFall < 0.5 && minH < 0.5 && (z.brain === 'Walk' || closed >= 0.5),
+    `hit=${hit}, Fallen after ${fmt(tFall)} s, min torso height ${fmt(minH)} m, then ${z.brain} with ${fmt(closed)} m closed in the last 10 s (need Walk or >= 0.5 m)`);
 }
 
 {
@@ -146,16 +162,18 @@ for (const kind of ['torso shot', 'shove']) {
       core.setPlayer(0, 0, 0);
       run(rnd() * 2.5);
     }
+    const before = core.zombie(0);
     run(9);
     const z = core.zombie(0);
+    const closed = Math.hypot(before.x, before.y) - Math.hypot(z.x, z.y);
     if (core.nonfinite()) unstable++;
     falls += z.falls;
     getUps += z.getUps;
     if (z.brain === 'Dead') deaths++;
     else if (z.falls > 0) {
       fellSeqs++;
-      if (z.brain === 'Walk') recovered++;
-      else failures.push(`seed ${seed}: ${z.brain} h=${fmt(z.height)} tilt=${fmt(z.tiltDeg, 0)} legs ${fmt(z.strength.legR)}/${fmt(z.strength.legL)}`);
+      if (z.brain === 'Walk' || closed >= 0.5) recovered++;
+      else failures.push(`seed ${seed}: ${z.brain} h=${fmt(z.height)} tilt=${fmt(z.tiltDeg, 0)} closed ${fmt(closed)} legs ${fmt(z.strength.legR)}/${fmt(z.strength.legL)}`);
     }
   }
   const warnings = core.warnings() - warn0;
@@ -164,7 +182,7 @@ for (const kind of ['torso shot', 'shove']) {
   console.log(`      gauntlet: ${SEQUENCES} sequences, ${events} events, ${falls} falls, ${getUps} get-ups, ${deaths} deaths, ${fmt(secs, 1)} s wall`);
   if (failures.length) console.log(`      not recovered: ${failures.slice(0, 8).join('; ')}${failures.length > 8 ? ' ...' : ''}`);
   check('brawl gauntlet', unstable === 0 && warnings === 0 && rate >= 0.9,
-    `non-finite states ${unstable}, MuJoCo warnings ${warnings}, recovered to Walk ${recovered}/${fellSeqs} sequences that fell = ${fmt(100 * rate, 1)}% (target >= 90%)`);
+    `non-finite states ${unstable}, MuJoCo warnings ${warnings}, back to Walk or crawled >= 0.5 m closer in the last 9 s: ${recovered}/${fellSeqs} sequences that fell = ${fmt(100 * rate, 1)}% (target >= 90%)`);
 }
 
 const failed = results.filter((ok) => !ok).length;
