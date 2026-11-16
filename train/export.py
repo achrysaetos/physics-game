@@ -1,4 +1,4 @@
-"""Writes core/policy_weights.inc from checkpoints: python3 train/export.py walk=<ckpt.pt> [getup=<ckpt.pt>].
+"""Writes train/learned/policy_weights.inc from checkpoints: python3 train/export.py walk=<ckpt.pt> [getup=<ckpt.pt>].
 
 A name without a checkpoint gets a zero network, which holds the neutral pose."""
 import sys
@@ -41,7 +41,7 @@ def main():
             out.append(array(f'{name}_{key}', a))
         fields = ', '.join(f'{name}_{k}' for k in t)
         out.append(f'const Mlp k{name.capitalize()} = {{{fields}}};\n')
-    (ROOT / 'core' / 'policy_weights.inc').write_text(''.join(out))
+    (ROOT / 'train' / 'learned' / 'policy_weights.inc').write_text(''.join(out))
 
 
 if __name__ == '__main__':

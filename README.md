@@ -34,27 +34,10 @@ npm run screenshot   # headless Chromium screenshot to docs/m1-screenshot.png
 - `assets/humanoid.xml` is MuJoCo's humanoid (Apache-2.0, see `assets/LICENSE.mujoco`), used as the
   zombie body template.
 
-## Muscles only
+## The assist is not physics
 
-A zombie moves only through its 21 joint motors, each a PD servo capped at an adult male's peak joint
-torque. Nothing else pushes on its bodies: no external wrench, no velocity edits, no welds. A shot
-delivers the round's real momentum, cuts the hit limb's strength, and briefly drops that limb's
-muscle tone (a flinch); any stagger or fall is the controller failing to absorb it.
-
-Two learned policies choose the servo targets 40 times a second: `walk` (head for the player, keep
-balance under hits and shoves, limp on damaged legs) and `getup` (rise from the ground after a fall).
-Both are small MLPs whose weights are compiled into the core from `core/policy_weights.inc`.
-
-## Training
-
-`train/` trains the policies with PPO on the game's own core, built natively, so the trained
-policy sees exactly the physics and hit logic the game runs.
-
-```sh
-train/build-native.sh                                  # core/deadweight.cc -> train/native/libdeadweight.so
-python3 train/ppo.py --run walk1 --task walk --minutes 110
-python3 train/ppo.py --run getup1 --task getup --minutes 120
-python3 train/evaluate.py walk=train/runs/walk1/latest.pt getup=train/runs/getup1/latest.pt
-python3 train/export.py walk=<ckpt> getup=<ckpt>      # rewrites core/policy_weights.inc
-npm run build:wasm
-```
+Zombies do not balance on their own. While walking or getting up, an external wrench on the torso
+and pelvis (`xfrc_applied`) keeps them upright, servos horizontal velocity toward the player, and
+carries part of their weight. It is scaled by a `balance` value that drops to 0 when a zombie
+falls, so a fallen or dead zombie is a plain ragdoll. Leg damage lowers the PD strength of that
+leg and the gait amplitude, and also scales the servo's target speed.

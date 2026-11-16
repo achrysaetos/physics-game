@@ -18,12 +18,18 @@ struct Mlp {
   const float* b3;
 };
 
+// Four independent partial sums let the wasm SIMD build vectorize the dot product without fast-math.
 inline void dense(const float* w, const float* b, const float* x, int in, int out, float* y, bool elu) {
   for (int o = 0; o < out; o++) {
     const float* row = w + o * in;
-    float s = b[o];
-    for (int i = 0; i < in; i++) s += row[i] * x[i];
-    y[o] = elu && s < 0 ? std::exp(s) - 1 : s;
+    float s[4] = {0, 0, 0, 0};
+    int i = 0;
+    for (; i + 4 <= in; i += 4) {
+      for (int l = 0; l < 4; l++) s[l] += row[i + l] * x[i + l];
+    }
+    float sum = b[o] + (s[0] + s[1]) + (s[2] + s[3]);
+    for (; i < in; i++) sum += row[i] * x[i];
+    y[o] = elu && sum < 0 ? std::exp(sum) - 1 : sum;
   }
 }
 

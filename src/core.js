@@ -11,13 +11,13 @@ export const EYE_HEIGHT = 1.6;
 export const DT = 0.005;
 
 export const Brain = Object.freeze(['Walk', 'Fallen', 'GettingUp', 'Dead']);
-export const HitFlag = Object.freeze({ zombie: 1, killed: 2 });
+export const HitFlag = Object.freeze({ zombie: 1, killed: 2, knockdown: 4 });
 export const Limbs = Object.freeze(['head', 'torso', 'legR', 'legL', 'armR', 'armL']);
 
 // Mirrors StateField in core/deadweight.cc.
 export const SF = Object.freeze({
-  brain: 0, time: 1, x: 2, y: 3, height: 4, speed: 5, tiltDeg: 6,
-  limbStrength: 7, falls: 13, getUps: 14,
+  brain: 0, time: 1, x: 2, y: 3, height: 4, speed: 5, tiltDeg: 6, balance: 7,
+  limbStrength: 8, falls: 14, getUps: 15,
 });
 
 export async function loadCore() {
@@ -64,7 +64,7 @@ export async function loadCore() {
       const s = f32(M._dw_zombie_state() + 4 * i * M._dw_state_stride(), M._dw_state_stride());
       return {
         brain: Brain[s[SF.brain]], time: s[SF.time], x: s[SF.x], y: s[SF.y], height: s[SF.height],
-        speed: s[SF.speed], tiltDeg: s[SF.tiltDeg],
+        speed: s[SF.speed], tiltDeg: s[SF.tiltDeg], balance: s[SF.balance],
         strength: Object.fromEntries(Limbs.map((l, k) => [l, s[SF.limbStrength + k]])),
         falls: s[SF.falls], getUps: s[SF.getUps],
       };

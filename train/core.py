@@ -1,13 +1,11 @@
-"""ctypes binding to the native build of core/deadweight.cc (train/build-native.sh)."""
+"""ctypes binding to the native build of train/learned/deadweight.cc (train/build-native.sh)."""
 import ctypes as C
 from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-BRAINS = ['Walk', 'Fallen', 'GettingUp', 'Dead']
-SF = dict(brain=0, time=1, x=2, y=3, height=4, speed=5, tilt_deg=6, limb_strength=7, falls=13, getups=14)
-LIMBS = ['head', 'torso', 'legR', 'legL', 'armR', 'armL']
+SF = dict(brain=0, time=1, x=2, y=3, height=4, speed=5, tilt_deg=6, tone=7, limb_strength=8, falls=14, getups=15)
 PISTOL, SHOTGUN, SHOVE, SHOVE_RANGE = 0.008 * 360, 9 * 0.0035 * 400, 35.0, 1.6
 
 D, I, F = C.c_double, C.c_int, C.POINTER(C.c_float)

@@ -6,7 +6,7 @@ import multiprocessing as mp
 
 import numpy as np
 
-from core import BRAINS, LIMBS, PISTOL, SHOTGUN, SHOVE, SHOVE_RANGE, Core
+from core import PISTOL, SHOTGUN, SHOVE, SHOVE_RANGE, Core
 
 DECISION_DT = 0.025
 EPISODE_S = 20.0
@@ -14,13 +14,13 @@ SPACING = 40.0
 TARGETS = ['torso', 'waist_lower', 'pelvis', 'thigh_right', 'thigh_left', 'shin_right', 'shin_left',
            'foot_right', 'foot_left', 'upper_arm_right', 'upper_arm_left', 'lower_arm_right', 'lower_arm_left']
 
-# Indices into the observation (core/deadweight.cc observe()).
-O_HEIGHT, O_UPZ, O_VEL, O_QVEL, O_GOAL, O_DIST, O_TONE, O_PREV = 0, 3, 7, 34, 55, 57, 58, 63
+# Indices into the observation (observe() in train/learned/deadweight.cc).
+O_HEIGHT, O_UPZ, O_VEL, O_QVEL, O_GOAL, O_DIST, O_TONE, O_PREV, O_FEET = 0, 3, 7, 34, 55, 57, 58, 63, 84
 ARMS = slice(15, 21)
 
 
 def walk_speed(tone_legs):
-    return 0.9 * (0.4 + 0.6 * tone_legs)
+    return 0.7 * (0.4 + 0.6 * tone_legs)
 
 
 class WalkTask:
@@ -108,14 +108,19 @@ class WalkTask:
         v_lat = np.linalg.norm(v - v_goal[:, None] * g, axis=1)
         legs = np.minimum(obs[:, O_TONE + 1], obs[:, O_TONE + 2])
         v_star = np.where(obs[:, O_DIST] > 0.9, walk_speed(legs), 0.0)
-        track = np.exp(-((v_goal - v_star) ** 2 + 0.5 * v_lat ** 2) / 0.08)
+        # Linear credit up to the target speed, so any progress is rewarded; standing still near the goal.
+        go = np.clip(v_goal, -0.5, v_star) / np.maximum(v_star, 1e-6) - 0.5 * v_lat
+        stay = np.exp(-(v ** 2).sum(1) / 0.05)
+        track = np.where(v_star > 0, go, stay)
         tilt = np.arccos(np.clip(obs[:, O_UPZ], -1, 1))
         upright = np.exp(-np.maximum(0, tilt - 0.25) ** 2 / 0.05)
         a = np.clip(actions, -1, 1)
         smooth = ((a - prev[:, O_PREV:O_PREV + 21]) ** 2).sum(1)
         arms = (a[:, ARMS] ** 2).sum(1)
         qvel = (obs[:, O_QVEL:O_QVEL + 21] ** 2).sum(1)
-        return 1.0 + 1.5 * track + 0.3 * g[:, 0] + 0.3 * upright - 0.05 * smooth - 0.05 * arms - 0.0005 * qvel
+        stance = np.abs(obs[:, O_FEET + 1] - obs[:, O_FEET + 4])
+        wide = np.maximum(0, stance - 0.3)
+        return 0.5 + 2.0 * track + 0.3 * g[:, 0] + 0.3 * upright - 0.05 * smooth - 0.3 * arms - 0.0005 * qvel - wide
 
 
 class GetUpTask:
@@ -130,7 +135,6 @@ class GetUpTask:
         self.difficulty = difficulty
         self.t = np.zeros(k)
         self.knocked = np.zeros(k, bool)
-        self.prev_brain = np.zeros(k, int)
         self.origin = np.array([[SPACING * (i % 8), SPACING * (i // 8)] for i in range(k)], float)
         for i in range(k):
             self.reset(i)
@@ -139,13 +143,17 @@ class GetUpTask:
         r = self.rng
         x, y = self.origin[i]
         self.core.respawn(i, x, y, r.uniform(-np.pi, np.pi))
-        if r.random() < 0.4 * self.difficulty:
+        roll = r.random()
+        if roll < 0.3 * self.difficulty:
             self.core.set_strength(i, int(r.integers(1, 6)), float(r.choice([0.3, 0.5, 0.85])))
+        elif roll < 0.6 * self.difficulty:
+            # Both legs shot: the commonest real knockdown, usually ends in a crawl.
+            for leg in (2, 3):
+                self.core.set_strength(i, leg, float(r.choice([0.3, 0.09])))
         ang = r.uniform(-np.pi, np.pi)
-        self.core.pin_goal(i, x + 6 * np.cos(ang), y + 6 * np.sin(ang))
+        self.core.pin_goal(i, x + 10 * np.cos(ang), y + 10 * np.sin(ang))
         self.t[i] = 0
         self.knocked[i] = False
-        self.prev_brain[i] = 0
 
     def step(self, actions):
         c = self.core
@@ -161,19 +169,25 @@ class GetUpTask:
         nb = c.state()[:, 0].astype(int)
         h = obs[:, O_HEIGHT]
         up = obs[:, O_UPZ]
+        g = obs[:, O_GOAL:O_GOAL + 2]
+        v_goal = (obs[:, O_VEL:O_VEL + 2] * g).sum(1)
         smooth = ((np.clip(a, -1, 1) - prev_obs[:, O_PREV:O_PREV + 21]) ** 2).sum(1)
         qvel = (obs[:, O_QVEL:O_QVEL + 21] ** 2).sum(1)
-        rew = h / 1.25 + 0.5 * up - 0.02 * smooth - 0.0001 * qvel
+        # Crawl toward the goal or stand up, whichever the body manages; standing ends the episode
+        # with a bonus worth more than crawling on forever.
+        feet = 0.5 * (obs[:, O_FEET:O_FEET + 2] + obs[:, O_FEET + 3:O_FEET + 5])
+        under = np.exp(-(feet ** 2).sum(1) / 0.1)
+        rew = (0.5 + 1.5 * np.clip(v_goal, -0.2, 0.4) / 0.4 + 0.5 * h / 1.25 + 0.2 * up + 0.3 * under
+               - 0.02 * smooth - 0.0001 * qvel)
         success = acting & (nb == 0)
         fail = acting & (nb != 2) & ~success
-        rew = np.where(success, 100.0, rew)
+        rew = np.where(success, 300.0, rew)
         term = success | fail | ~np.isfinite(obs).all(1)
-        trunc = np.zeros(self.k, bool)
+        trunc = acting & ~term & (self.t > 20)
         final = obs.copy()
         for i in range(self.k):
-            if term[i]:
-                if success[i] or self.rng.random() < 0.5 or not np.isfinite(obs[i]).all():
-                    self.reset(i)
+            if term[i] or trunc[i]:
+                self.reset(i)
                 continue
             if not self.knocked[i] and nb[i] == 0 and self.t[i] > 0.2:
                 st_i = c.state()[i]
@@ -182,8 +196,6 @@ class GetUpTask:
                 c.shove(SHOVE * self.rng.uniform(1.0, 2.5), SHOVE_RANGE)
                 c.set_player(-1000.0, -1000.0, 0.0)
                 self.knocked[i] = True
-            if self.t[i] > 30:
-                self.reset(i)
         now = c.state()[:, 0].astype(int) == 2
         return c.observe(), np.where(acting, np.nan_to_num(rew), 0).astype(np.float32), term, trunc, np.nan_to_num(final), now
 

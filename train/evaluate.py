@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import torch
 
-from core import PISTOL, SHOVE, SHOVE_RANGE, Core
+from core import PISTOL, SF, SHOVE, SHOVE_RANGE, Core
 from ppo import mlp
 
 BRAIN_NET = {0: 'walk', 2: 'getup'}
@@ -60,7 +60,7 @@ def main():
         o = np.array([0, 0, 1.6])
         s.c.shoot(*o, *(t - o), PISTOL)
         z = s.run(2)
-        standing += z[0] == 0 and z[13] == 0
+        standing += z[SF['brain']] == 0 and z[SF['falls']] == 0
     print(f'pistol torso: {standing}/20 on their feet')
 
     stood = 0
@@ -69,9 +69,8 @@ def main():
         s.reset(1.2, 0)
         s.run(0.3 + rng.random())
         s.c.shove(SHOVE, SHOVE_RANGE)
-        falls0 = None
         z = s.run(1.5)
-        falls0 = z[13]
+        falls0 = z[SF['falls']]
         was_up = []
         ts = []
         s.run(10, lambda st: (was_up.append(st[0] == 0 and st[4] > 1.0), ts.append(st[0])))
@@ -88,10 +87,12 @@ def main():
         s.c.shove(2.5 * SHOVE, SHOVE_RANGE)
         s.c.set_player(0.0, 0.0, 0.0)
         t = []
-        s.run(10, lambda st: t.append(st[0]))
+        z0 = s.run(1.5)
+        z = s.run(10, lambda st: t.append(st[0]))
         k = next((j for j in range(1, len(t)) if t[j] == 0 and t[j - 1] == 2), None)
-        got_up.append(None if k is None else round(0.025 * k, 1))
-    print(f'knockdown (87 N*s shove): back to Walk at {got_up}')
+        closed = np.hypot(z0[2], z0[3]) - np.hypot(z[2], z[3])
+        got_up.append((None if k is None else round(1.5 + 0.025 * k, 1), round(float(closed), 1)))
+    print(f'knockdown (87 N*s shove): (back to Walk s, m closed in 10 s) {got_up}')
 
 
 if __name__ == '__main__':

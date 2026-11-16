@@ -9,20 +9,22 @@
 #include <string>
 #include <vector>
 
-#include "policy.h"
-
 namespace {
 
+constexpr double kGravity = 9.81;
 constexpr double kStandHeight = 1.27;
 constexpr double kFallHeight = 0.85;
 constexpr double kFallTilt = 45.0 * mjPI / 180.0;
 constexpr double kUprightTilt = 20.0 * mjPI / 180.0;
+constexpr double kWalkSpeed = 0.75;
+constexpr double kStepHz = 1.1;
+constexpr double kLean = 0.12;
 constexpr double kFlinchTau = 0.18;
+constexpr double kStaggerDecay = 0.7;
 constexpr double kSettleTime = 1.5;
 constexpr double kSettleSpeed = 0.3;
-constexpr double kGetUpTimeout = 6.0;
-constexpr int kDecisionSteps = 5;
-constexpr double kActionScale = 1.0;
+constexpr double kGetUpRamp = 1.5;
+constexpr double kGetUpTimeout = 4.5;
 
 enum Limb : int { kHead, kTorso, kLegR, kLegL, kArmR, kArmL, kLimbCount };
 
@@ -79,29 +81,30 @@ constexpr BodyLimb kBodyLimbs[] = {
     {"lower_arm_left", kArmL, 0.0162},  {"hand_left", kArmL, 0.0061},
 };
 
-// strengthMult permanently scales every actuator in the limb per hit. flinch briefly drops the hit
-// limb's muscle tone (the involuntary response to a wound); the impulse itself is only the round's
-// real momentum, so any stumble or fall is the controller failing to absorb it.
+// strengthMult permanently scales every actuator in the limb per hit. stagger is added per N*s of
+// impulse; a zombie goes down when its decaying stagger reaches 1, so it reels from single shots
+// and falls from a burst. flinch briefly drops the hit limb's motors so the impulse visibly throws it.
 struct LimbDamage {
   double strengthMult;
+  double stagger;
   double flinch;
   bool lethal;
 };
 
 constexpr LimbDamage kLimbDamage[kLimbCount] = {
-    {0.0, 1.0, true},    // head
-    {0.85, 0.9, false},  // torso
-    {0.3, 1.0, false},   // right leg
-    {0.3, 1.0, false},   // left leg
-    {0.5, 1.0, false},   // right arm
-    {0.5, 1.0, false},   // left arm
+    {0.0, 0.0, 1.0, true},       // head
+    {0.85, 0.022, 0.9, false},   // torso
+    {0.3, 0.02, 1.0, false},     // right leg
+    {0.3, 0.02, 1.0, false},     // left leg
+    {0.5, 0.008, 1.0, false},    // right arm
+    {0.5, 0.008, 1.0, false},    // left arm
 };
 
 enum class Brain : int { Walk, Fallen, GettingUp, Dead };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
 enum StateField : int {
-  kSfBrain, kSfTime, kSfX, kSfY, kSfHeight, kSfSpeed, kSfTiltDeg,
+  kSfBrain, kSfTime, kSfX, kSfY, kSfHeight, kSfSpeed, kSfTiltDeg, kSfBalance,
   kSfLimbStrength,
   kSfFalls = kSfLimbStrength + kLimbCount, kSfGetUps,
   kSfStride = 16
@@ -109,19 +112,17 @@ enum StateField : int {
 static_assert(kSfGetUps < kSfStride, "state block overflow");
 
 struct Zombie {
-  int torso, pelvis, footR, footL;
+  int torso, pelvis;
   int qpos, dof;
   int jq[kActCount], jd[kActCount], act[kActCount];
-  double lo[kActCount], hi[kActCount];
   double strength[kActCount];
   double flinch[kLimbCount];
+  double stagger;
   double mass;
   Brain brain;
   double t;
-  int tick;
-  float action[kActCount];
-  bool pinnedGoal;
-  double goal[2];
+  double phase;
+  double balance;
   int falls, getups;
 };
 
@@ -134,17 +135,12 @@ std::vector<int> bodyZombie, bodyLimb;
 std::vector<float> geomInfo, pose, zombieState;
 int playerBody = -1;
 double player[3] = {0, 0, 0};
-bool externalPolicy = false;
 char error[1024] = "";
 
 constexpr int kGeomInfoStride = 10;
 constexpr int kPoseStride = 7;
 
 double clamp(double x, double lo, double hi) { return x < lo ? lo : (x > hi ? hi : x); }
-
-double tone(const Zombie& z, int a) {
-  return z.strength[a] * (1 - 0.85 * z.flinch[kActuators[a].limb]);
-}
 
 double limbStrength(const Zombie& z, Limb limb) {
   if (limb == kHead) return z.brain == Brain::Dead ? 0 : 1;
@@ -173,10 +169,7 @@ void yawQuat(double q[4], double yaw) {
   q[3] = std::sin(yaw / 2);
 }
 
-// Neutral pose the policy's actions are offsets from: soft knees, arms reaching forward at shoulder
-// height (solved offline from the humanoid's shoulder axes; the left side's mirrored axes take the
-// same angles).
-void neutralPose(double q[kActCount]) {
+void standPose(double q[kActCount]) {
   for (int a = 0; a < kActCount; a++) q[a] = 0;
   for (int s = 0; s < 2; s++) {
     int o = s * (kHipXL - kHipXR);
@@ -184,6 +177,24 @@ void neutralPose(double q[kActCount]) {
     q[kKneeR + o] = -0.25;
     q[kAnkYR + o] = q[kKneeR + o] - q[kHipYR + o];
   }
+}
+
+void gaitPose(const Zombie& z, double q[kActCount]) {
+  standPose(q);
+  for (int s = 0; s < 2; s++) {
+    int o = s * (kHipXL - kHipXR);
+    double legStrength = limbStrength(z, s == 0 ? kLegR : kLegL);
+    double amp = 0.35 + 0.65 * legStrength;
+    double ph = z.phase + s * mjPI;
+    q[kHipYR + o] = -0.1 + 0.45 * amp * std::sin(ph);
+    q[kKneeR + o] = -0.15 - 0.9 * amp * std::fmax(0, -std::cos(ph));
+    q[kAnkYR + o] = clamp(q[kKneeR + o] - q[kHipYR + o], -0.8, 0.8);
+  }
+}
+
+// Arms reaching forward at shoulder height with a slight elbow bend (solved offline from the
+// humanoid's shoulder axes; the left side's mirrored axes take the same angles).
+void zombieArms(double q[kActCount]) {
   q[kSh1R] = q[kSh1L] = -0.05;
   q[kSh2R] = q[kSh2L] = 0.79;
   q[kElbR] = q[kElbL] = -1.4;
@@ -201,59 +212,20 @@ void setServo(int act, const ActuatorSpec& s, double scale, double target) {
   d->ctrl[act] = target;
 }
 
-const double* goalOf(const Zombie& z) { return z.pinnedGoal ? z.goal : player; }
-
-// Policy input, everything in the torso's heading frame. train/ reads it through dw_observe, so the
-// learned policy sees exactly what the game feeds it.
-void observe(const Zombie& z, float o[policy::kObs]) {
-  const double* R = d->xmat + 9 * z.torso;
-  const double* Rp = d->xmat + 9 * z.pelvis;
-  const double* p = d->xpos + 3 * z.torso;
-  const double* v = d->qvel + z.dof;
-  const double yaw = std::atan2(R[3], R[0]), c = std::cos(yaw), s = std::sin(yaw);
-  auto heading = [&](double x, double y, float* out) {
-    out[0] = (float)(c * x + s * y);
-    out[1] = (float)(-s * x + c * y);
-  };
-  int k = 0;
-  o[k++] = (float)p[2];
-  for (int i = 0; i < 3; i++) o[k++] = (float)R[6 + i];
-  for (int i = 0; i < 3; i++) o[k++] = (float)Rp[6 + i];
-  heading(v[0], v[1], o + k);
-  k += 2;
-  o[k++] = (float)v[2];
-  for (int i = 0; i < 3; i++) o[k++] = (float)v[3 + i];
-  for (int a = 0; a < kActCount; a++) o[k++] = (float)d->qpos[z.jq[a]];
-  for (int a = 0; a < kActCount; a++) o[k++] = (float)d->qvel[z.jd[a]];
-  const double* g = goalOf(z);
-  double dx = g[0] - p[0], dy = g[1] - p[1], dist = std::hypot(dx, dy);
-  heading(dx / std::fmax(dist, 1e-6), dy / std::fmax(dist, 1e-6), o + k);
-  k += 2;
-  o[k++] = (float)std::fmin(dist, 5.0);
-  for (int l = kTorso; l < kLimbCount; l++) {
-    double sum = 0;
-    int n = 0;
-    for (int a = 0; a < kActCount; a++) {
-      if (kActuators[a].limb == l) {
-        sum += tone(z, a);
-        n++;
-      }
-    }
-    o[k++] = (float)(sum / n);
-  }
-  for (int a = 0; a < kActCount; a++) o[k++] = z.action[a];
-  for (int foot : {z.footR, z.footL}) {
-    const double* f = d->xpos + 3 * foot;
-    heading(f[0] - p[0], f[1] - p[1], o + k);
-    k += 2;
-    o[k++] = (float)(f[2] - p[2]);
-  }
-}
-
-void decide(Zombie& z, const policy::Mlp& net) {
-  float obs[policy::kObs];
-  observe(z, obs);
-  policy::forward(net, obs, z.action);
+// PD torque turning a body toward upright at the given heading and forward lean; scale is in kg.
+void uprightTorque(int body, double yaw, double lean, double scale, double torque[3]) {
+  double qYaw[4], qPitch[4], qDes[4], qInv[4], qErr[4], err[3];
+  const double pitchAxis[3] = {0, 1, 0};
+  yawQuat(qYaw, yaw);
+  mju_axisAngle2Quat(qPitch, pitchAxis, lean);
+  mju_mulQuat(qDes, qYaw, qPitch);
+  mju_negQuat(qInv, d->xquat + 4 * body);
+  mju_mulQuat(qErr, qDes, qInv);
+  if (qErr[0] < 0) mju_scl(qErr, qErr, -1, 4);
+  mju_quat2Vel(err, qErr, 1);
+  err[2] *= 0.4;
+  const double* omega = d->cvel + 6 * body;
+  for (int i = 0; i < 3; i++) torque[i] = scale * clamp(12 * err[i] - 2 * omega[i], -15, 15);
 }
 
 void control(Zombie& z) {
@@ -263,11 +235,11 @@ void control(Zombie& z) {
   const double* v = d->qvel + z.dof;
   const double tilt = std::acos(clamp(R[8], -1, 1));
   const double speed = std::hypot(v[0], v[1]);
-  const bool deciding = z.tick++ % kDecisionSteps == 0;
-  if (deciding && !externalPolicy && z.brain == Brain::Walk) decide(z, policy::kWalk);
-  if (deciding && !externalPolicy && z.brain == Brain::GettingUp) decide(z, policy::kGetup);
+  const double legs = std::fmin(limbStrength(z, kLegR), limbStrength(z, kLegL));
   z.t += dt;
   for (double& f : z.flinch) f *= std::exp(-dt / kFlinchTau);
+  z.stagger = std::fmax(0, z.stagger - kStaggerDecay * dt);
+  const double reel = std::fmin(1, z.stagger);
 
   switch (z.brain) {
     case Brain::Walk:
@@ -277,7 +249,7 @@ void control(Zombie& z) {
       if (z.t > kSettleTime && speed < kSettleSpeed) enter(z, Brain::GettingUp);
       break;
     case Brain::GettingUp:
-      if (tilt < kUprightTilt && p[2] > kStandHeight - 0.15) {
+      if (z.t > kGetUpRamp && tilt < kUprightTilt && p[2] > kStandHeight - 0.15) {
         enter(z, Brain::Walk);
       } else if (z.t > kGetUpTimeout) {
         enter(z, Brain::Fallen);
@@ -288,23 +260,64 @@ void control(Zombie& z) {
   }
 
   double target[kActCount];
-  neutralPose(target);
   double gain = 1;
   switch (z.brain) {
     case Brain::Walk:
-    case Brain::GettingUp:
-      for (int a = 0; a < kActCount; a++) {
-        target[a] = clamp(target[a] + kActionScale * clamp(z.action[a], -1, 1), z.lo[a], z.hi[a]);
-      }
+      z.phase = std::fmod(z.phase + 2 * mjPI * kStepHz * (0.5 + 0.5 * legs) * dt, 2 * mjPI);
+      z.balance = 1 - 0.7 * reel;
+      gaitPose(z, target);
       break;
     case Brain::Fallen:
+      z.balance = 0;
       gain = 0.15;
+      standPose(target);
+      break;
+    case Brain::GettingUp:
+      z.balance = std::fmin(1, z.t / kGetUpRamp);
+      gain = 0.3 + 0.7 * z.balance;
+      standPose(target);
       break;
     case Brain::Dead:
+      z.balance = 0;
       gain = 0;
+      standPose(target);
       break;
   }
-  for (int a = 0; a < kActCount; a++) setServo(z.act[a], kActuators[a], gain * tone(z, a), target[a]);
+  zombieArms(target);
+
+  for (int a = 0; a < kActCount; a++) {
+    double limp = 1 - 0.85 * z.flinch[kActuators[a].limb];
+    setServo(z.act[a], kActuators[a], gain * z.strength[a] * limp, target[a]);
+  }
+
+  // Hand-of-god assist: external wrenches on torso and pelvis stand in for the balance and foot
+  // placement the procedural gait does not model. Scaled by balance, so a fallen zombie is a ragdoll.
+  double* xfTorso = d->xfrc_applied + 6 * z.torso;
+  double* xfPelvis = d->xfrc_applied + 6 * z.pelvis;
+  mju_zero(xfTorso, 6);
+  mju_zero(xfPelvis, 6);
+  if (z.balance <= 0) return;
+
+  const double mg = z.mass * kGravity;
+  double dx = player[0] - p[0], dy = player[1] - p[1];
+  double dist = std::hypot(dx, dy);
+  double vDes[2] = {0, 0};
+  if (z.brain == Brain::Walk && dist > 0.9) {
+    double s = kWalkSpeed * (0.35 + 0.65 * legs) * (1 - reel);
+    vDes[0] = s * dx / dist;
+    vDes[1] = s * dy / dist;
+  }
+  double f[3] = {z.mass * 4 * (vDes[0] - v[0]), z.mass * 4 * (vDes[1] - v[1]), 0};
+  double fn = std::hypot(f[0], f[1]), fmax = 0.35 * mg;
+  if (fn > fmax) mju_scl3(f, f, fmax / fn);
+  const bool rising = z.brain == Brain::GettingUp;
+  double lift = z.mass * (40 * (kStandHeight - p[2]) - 8 * v[2]) + (rising ? 0.9 : 0.3) * mg;
+  f[2] = clamp(lift, 0, (rising ? 1.3 : 0.5) * mg);
+  for (int i = 0; i < 3; i++) xfTorso[i] = xfPelvis[i] = 0.5 * z.balance * f[i];
+
+  double yaw = std::atan2(dy, dx);
+  uprightTorque(z.torso, yaw, kLean, z.balance * 0.6 * z.mass, xfTorso + 3);
+  uprightTorque(z.pelvis, yaw, 0, z.balance * 0.4 * z.mass, xfPelvis + 3);
 }
 
 void writeOutputs() {
@@ -327,6 +340,7 @@ void writeOutputs() {
     o[kSfHeight] = (float)p[2];
     o[kSfSpeed] = (float)std::hypot(v[0], v[1]);
     o[kSfTiltDeg] = (float)(std::acos(clamp(d->xmat[9 * z.torso + 8], -1, 1)) * 180 / mjPI);
+    o[kSfBalance] = (float)z.balance;
     for (int l = 0; l < kLimbCount; l++) o[kSfLimbStrength + l] = (float)limbStrength(z, (Limb)l);
     o[kSfFalls] = (float)z.falls;
     o[kSfGetUps] = (float)z.getups;
@@ -347,9 +361,9 @@ void applyImpulse(int body, const double point[3], const double impulse[3]) {
   mj_freeStack(d);
 }
 
-enum HitFlag : int { kHitZombie = 1, kHitKilled = 2 };
+enum HitFlag : int { kHitZombie = 1, kHitKilled = 2, kHitKnockdown = 4 };
 
-int hit(int zi, Limb limb) {
+int hit(int zi, Limb limb, double impulseMag) {
   Zombie& z = zombies[zi];
   if (z.brain == Brain::Dead) return kHitZombie;
   const LimbDamage& dmg = kLimbDamage[limb];
@@ -361,6 +375,11 @@ int hit(int zi, Limb limb) {
   }
   for (int a = 0; a < kActCount; a++) {
     if (kActuators[a].limb == limb) z.strength[a] *= dmg.strengthMult;
+  }
+  z.stagger += impulseMag * dmg.stagger;
+  if (z.stagger >= 1 && z.brain == Brain::Walk) {
+    enter(z, Brain::Fallen);
+    return kHitZombie | kHitKnockdown;
   }
   return kHitZombie;
 }
@@ -376,12 +395,15 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   yawQuat(q + 3, yaw);
   for (int a = 0; a < kActCount; a++) d->qpos[z.jq[a]] = m->qpos0[z.jq[a]];
   mju_zero(d->qvel + z.dof, kZombieNv);
+  mju_zero(d->xfrc_applied + 6 * z.torso, 6);
+  mju_zero(d->xfrc_applied + 6 * z.pelvis, 6);
   for (double& s : z.strength) s = 1;
   for (double& f : z.flinch) f = 0;
+  z.stagger = 0;
   z.brain = Brain::Walk;
   z.t = 0;
-  z.tick = 0;
-  for (float& a : z.action) a = 0;
+  z.phase = 0;
+  z.balance = 1;
   z.falls = 0;
   z.getups = 0;
 }
@@ -487,8 +509,6 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
     std::snprintf(prefix, sizeof(prefix), "z%d_", i);
     z.torso = resolve(prefix, "torso", mjOBJ_BODY);
     z.pelvis = resolve(prefix, "pelvis", mjOBJ_BODY);
-    z.footR = resolve(prefix, "foot_right", mjOBJ_BODY);
-    z.footL = resolve(prefix, "foot_left", mjOBJ_BODY);
     z.qpos = m->jnt_qposadr[m->body_jntadr[z.torso]];
     z.dof = m->jnt_dofadr[m->body_jntadr[z.torso]];
     z.mass = m->body_subtreemass[z.torso];
@@ -497,8 +517,6 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
       int j = m->actuator_trnid[2 * z.act[a]];
       z.jq[a] = m->jnt_qposadr[j];
       z.jd[a] = m->jnt_dofadr[j];
-      z.lo[a] = m->jnt_range[2 * j];
-      z.hi[a] = m->jnt_range[2 * j + 1];
       z.strength[a] = 1;
       m->actuator_biastype[z.act[a]] = mjBIAS_AFFINE;
       m->actuator_ctrllimited[z.act[a]] = 0;
@@ -510,6 +528,7 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
       bodyLimb[b] = bl.limb;
     }
     z.brain = Brain::Walk;
+    z.balance = 1;
   }
   mj_forward(m, d);
 
@@ -572,7 +591,7 @@ EMSCRIPTEN_KEEPALIVE int dw_shoot(double ox, double oy, double oz, double dx, do
   if (bodyZombie[b] >= 0) {
     lastHit[7] = (float)bodyZombie[b];
     lastHit[8] = (float)bodyLimb[b];
-    lastHit[9] = (float)hit(bodyZombie[b], (Limb)bodyLimb[b]);
+    lastHit[9] = (float)hit(bodyZombie[b], (Limb)bodyLimb[b], impulse);
   }
   writeOutputs();
   return b;
@@ -598,6 +617,8 @@ EMSCRIPTEN_KEEPALIVE int dw_shove(double impulse, double range) {
   const Zombie& z = zombies[best];
   double j[3] = {impulse * fx, impulse * fy, 0.15 * impulse};
   applyImpulse(z.torso, d->xipos + 3 * z.torso, j);
+  hit(best, kTorso, impulse);
+  if (zombies[best].brain == Brain::Walk) enter(zombies[best], Brain::Fallen);
   writeOutputs();
   return best;
 }
@@ -619,26 +640,6 @@ EMSCRIPTEN_KEEPALIVE double dw_zombie_external_wrench() {
 }
 
 EMSCRIPTEN_KEEPALIVE double dw_zombie_mass(int zi) { return zombies[zi].mass; }
-
-// Training hooks (train/): observe and act from outside, and give each zombie its own goal so many
-// independent episodes share one world. The game never calls these.
-EMSCRIPTEN_KEEPALIVE int dw_obs_size() { return policy::kObs; }
-EMSCRIPTEN_KEEPALIVE int dw_act_size() { return kActCount; }
-EMSCRIPTEN_KEEPALIVE void dw_set_external_policy(int on) { externalPolicy = on != 0; }
-EMSCRIPTEN_KEEPALIVE void dw_observe(int zi, float* out) { observe(zombies[zi], out); }
-EMSCRIPTEN_KEEPALIVE void dw_act(int zi, const float* a) {
-  std::memcpy(zombies[zi].action, a, sizeof(zombies[zi].action));
-}
-EMSCRIPTEN_KEEPALIVE void dw_pin_goal(int zi, double x, double y) {
-  zombies[zi].pinnedGoal = true;
-  zombies[zi].goal[0] = x;
-  zombies[zi].goal[1] = y;
-}
-EMSCRIPTEN_KEEPALIVE void dw_set_strength(int zi, int limb, double s) {
-  for (int a = 0; a < kActCount; a++) {
-    if (kActuators[a].limb == limb) zombies[zi].strength[a] = s;
-  }
-}
 
 EMSCRIPTEN_KEEPALIVE const float* dw_last_hit() { return lastHit; }
 EMSCRIPTEN_KEEPALIVE int dw_ngeom() { return m->ngeom; }
