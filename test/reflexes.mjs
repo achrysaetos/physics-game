@@ -123,6 +123,20 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
 }
 
 {
+  const core = await scene(6);
+  let downAt = -1;
+  for (let n = 0; n < 2; n++) {
+    shoot(core, 'thigh_left', 'shin_left', PISTOL_IMPULSE);
+    core.step(steps(0.5));
+  }
+  for (let i = 1; i <= steps(2.5) && downAt < 0; i++) {
+    core.step(1);
+    if (core.zombie(0).brain !== 'Walk') downAt = 0.5 + i * DT;
+  }
+  check('two rounds in one thigh put it down', downAt > 0, `leg strength ${fmt(core.zombie(0).strength.legL, 2)}, down ${fmt(downAt, 2)} s after the second round`);
+}
+
+{
   let hang = 0;
   const w = await twin('upper_arm_right', 'lower_arm_right', PISTOL_IMPULSE, 1.0, (s, b, t) => {
     if (at(t, 1.0)) hang = 100 * (part(b, 'hand_right')[2] - part(s, 'hand_right')[2]);

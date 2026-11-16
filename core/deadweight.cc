@@ -966,9 +966,8 @@ struct Reflex {
   void (*apply)(Zombie&, const Sense&, Intent&);
 };
 constexpr Reflex kReflexes[] = {
-    {kUp, startle},  {kUp, doubleOver},       {kUp, stumble}, {kUp, spareLeg},
-    {kDown, brace},  {kDown, writhe},         {kUp | kDown, clutch},
-    {kUp | kDown, limpArm},
+    {kUp, startle},         {kUp, doubleOver}, {kUp, stumble},          {kUp, spareLeg},
+    {kUp | kDown, clutch},  {kDown, brace},    {kDown, writhe},         {kUp | kDown, limpArm},
 };
 
 Intent baseIntent() {
@@ -1009,12 +1008,17 @@ void arms(Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
   }
 }
 
-// Down and hurting: legs drawn up, trunk curled, rocking side to side. The rest of the body is slack.
+// Down and hurting: legs drawn up, trunk curled, rocking side to side. The rest of the body is slack,
+// slumped rather than straight, so the knees fold as it goes down.
 void fallen(const Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
   constexpr double kSlack = 0.15;
   for (int a = 0; a < kActCount; a++) {
     cmd[a].kp *= kSlack;
     cmd[a].kd *= kSlack;
+  }
+  for (int o : {0, kLegStride}) {
+    cmd[kHipYR + o].target = -0.6;
+    cmd[kKneeR + o].target = -1.2;
   }
   const double w = in.writhe;
   if (w <= 0) return;
