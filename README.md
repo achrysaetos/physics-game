@@ -11,7 +11,8 @@ npm install
 npm start            # http://localhost:8080/  (?bench=N spawns N zombies)
 ```
 
-Click to lock the mouse. WASD moves, click shoots, E shoves, R respawns the zombie in front of you.
+Click to lock the mouse. WASD moves. Left click fires the pistol (1 and 2 pick the left-click weapon),
+right click fires the shotgun as nine pellets, E shoves, R respawns the zombie in front of you.
 
 ## Verify
 
@@ -19,7 +20,12 @@ Click to lock the mouse. WASD moves, click shoots, E shoves, R respawns the zomb
 npm test             # Node scenario checks against the wasm core
 npm run bench        # Node and headless Chromium per-step cost; rewrites docs/m1-results.md
 npm run screenshot   # headless Chromium screenshot to docs/m1-screenshot.png
+NODE_PATH=$(npm root -g) node test/gore.mjs        # wound ballistics checks and effect cost, 20 zombies
+NODE_PATH=$(npm root -g) node test/filmstrip.mjs torso shotgun out.png 4 1 side
 ```
+
+`test/filmstrip.mjs` steps the live page by exact sim time, so frames land where they are asked for
+however slowly headless Chromium renders. `docs/visceral/` holds the filmstrips of the wound effects.
 
 `npm run bench` and `npm run screenshot` use the globally installed `playwright` package.
 
@@ -30,7 +36,11 @@ npm run screenshot   # headless Chromium screenshot to docs/m1-screenshot.png
   checkout of mujoco-physics at the pinned commit as siblings of this repo (override with `EMSDK` and
   `MUJOCO_SRC`), and builds the MuJoCo static libs into `.build/` on first run.
 - `src/core.js` wraps the ABI for both the worker and the Node tests.
-- `src/worker.js` steps physics at a fixed 5 ms to wall clock. `src/main.js` renders and handles input.
+- `src/worker.js` steps physics at a fixed 5 ms to wall clock and fires shots the moment they arrive.
+  `src/main.js` renders and handles input.
+- `src/gore.js` is the wound ballistics: wounds painted into each segment's own texture, pooled blood
+  and dust particles, splats on floor and walls, pools under bodies that lie still, muzzle flash and
+  tracers. `src/sfx.js` synthesizes the gunshots and the flesh and hard-surface impacts.
 - `assets/humanoid.xml` is MuJoCo's humanoid (Apache-2.0, see `assets/LICENSE.mujoco`), used as the
   zombie body template.
 

@@ -1,5 +1,7 @@
 import * as THREE from 'three';
-import { Brain, Limbs, SF, EYE_HEIGHT } from './core.js';
+import { Brain, Limbs, SF, EYE_HEIGHT, DT, Weapons } from './core.js';
+import { createGore } from './gore.js';
+import { createSfx } from './sfx.js';
 
 const params = new URLSearchParams(location.search);
 const bench = params.has('bench') ? Math.max(1, Number(params.get('bench')) || 1) : 0;
@@ -32,6 +34,7 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x1d2226);
 scene.fog = new THREE.Fog(0x1d2226, 14, 34);
 const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 100);
+scene.add(camera);
 scene.add(new THREE.HemisphereLight(0xb8c4c8, 0x2a2620, 1.4));
 const sun = new THREE.DirectionalLight(0xfff1dc, 2.2);
 sun.position.set(-6, -8, 14);
@@ -69,11 +72,40 @@ const keys = new Set();
 const hud = document.getElementById('hud');
 const fps = { frames: 0, last: performance.now(), value: 0 };
 let lastEvent = '';
+let gore = null, weapon = 'pistol';
+const sfx = createSfx();
+const ready = { pistol: 0, shotgun: 0 };
+const shotAt = [];
+
+// Test filmstrips stop the clock: each film(ms) steps physics and effects by exactly ms, then renders.
+let film = null, filming = false;
+
+function fire(w, aim, scripted = false) {
+  const now = performance.now();
+  if (!scripted && now < ready[w]) return;
+  ready[w] = now + 1000 * Weapons[w].cooldown;
+  worker.postMessage({ type: 'shoot', weapon: w, origin: [player.x, player.y, EYE_HEIGHT], ...aim });
+  shotAt.push(now);
+  gore?.muzzle(w);
+  sfx.gun(w);
+}
+
+function respawn(zombie, x, y, yaw) {
+  worker.postMessage({ type: 'respawn', zombie, x, y, yaw });
+  gore?.clearZombie(zombie);
+}
 
 window.__dw = { ready: false, backend, bench, player, stats: null, zombies: [], resetStats: () => worker.postMessage({ type: 'resetStats' }),
-  shootBody: (name, impulse) => worker.postMessage({ type: 'shootBody', name, impulse, origin: [player.x, player.y, EYE_HEIGHT] }),
+  shootBody: (name, w = 'pistol', zombie = 0) => fire(w, { target: { name, zombie } }, true),
+  shoot: (w, dir) => fire(w, { dir }, true),
+  film: (ms) => new Promise((resolve) => {
+    filming = true;
+    film = { dt: ms / 1000, frame: false, resolve };
+    worker.postMessage({ type: 'film', steps: Math.round(ms / 1000 / DT) });
+  }),
   shove: () => worker.postMessage({ type: 'shove' }),
-  respawn: (x, y, yaw) => worker.postMessage({ type: 'respawn', zombie: 0, x, y, yaw }) };
+  respawn: (x, y, yaw, zombie = 0) => respawn(zombie, x, y, yaw),
+  gore: () => gore };
 
 worker.onmessage = ({ data }) => {
   switch (data.type) {
@@ -86,10 +118,27 @@ worker.onmessage = ({ data }) => {
         if (mesh) scene.add(mesh);
         meshes.push(mesh);
       }
+      gore = createGore({ scene, camera, meshes, geomInfo: data.geomInfo, infoStride, nzombie });
       window.__dw.ready = true;
       break;
-    case 'frame': latest = data; break;
-    case 'hit': lastEvent = data.body >= 0 ? `hit body ${data.body}` : 'miss'; break;
+    case 'frame':
+      latest = data;
+      if (film && data.filmed) film.frame = true;
+      break;
+    case 'hit': {
+      applyPose(data.pose);
+      gore.shot(data);
+      window.__dw.hitLatencyMs = performance.now() - shotAt.shift();
+      const flesh = data.shots.filter((s) => s.zombie >= 0);
+      const hard = data.shots.filter((s) => s.body >= 0 && s.zombie < 0);
+      const dist = (s) => Math.hypot(s.point[0] - player.x, s.point[1] - player.y, s.point[2] - EYE_HEIGHT);
+      if (flesh.length) sfx.impact('flesh', dist(flesh[0]));
+      if (hard.length) sfx.impact('hard', dist(hard[0]));
+      lastEvent = flesh.length
+        ? `${data.weapon}: ${flesh.length}/${data.shots.length} into zombie ${flesh[0].zombie} ${Limbs[flesh[0].limb]}`
+        : `${data.weapon}: ${hard.length ? 'missed, hit the world' : 'missed'}`;
+      break;
+    }
     case 'shoved': lastEvent = data.zombie >= 0 ? `shoved zombie ${data.zombie}` : 'shove: nobody in reach'; break;
   }
 };
@@ -103,10 +152,12 @@ const forward = () => [
 addEventListener('keydown', (e) => {
   keys.add(e.code);
   if (e.code === 'KeyE') worker.postMessage({ type: 'shove' });
+  if (e.code === 'Digit1') weapon = 'pistol';
+  if (e.code === 'Digit2') weapon = 'shotgun';
   if (e.code === 'KeyR') {
     const x = THREE.MathUtils.clamp(player.x + 7 * Math.cos(player.yaw), -ARENA_LIMIT, ARENA_LIMIT);
     const y = THREE.MathUtils.clamp(player.y + 7 * Math.sin(player.yaw), -ARENA_LIMIT, ARENA_LIMIT);
-    worker.postMessage({ type: 'respawn', zombie: 0, x, y, yaw: player.yaw + Math.PI });
+    respawn(0, x, y, player.yaw + Math.PI);
   }
 });
 addEventListener('keyup', (e) => keys.delete(e.code));
@@ -115,12 +166,14 @@ addEventListener('resize', () => {
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
 });
-renderer.domElement.addEventListener('mousedown', () => {
+renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+renderer.domElement.addEventListener('mousedown', (e) => {
+  sfx.unlock();
   if (document.pointerLockElement !== renderer.domElement) {
     renderer.domElement.requestPointerLock();
     return;
   }
-  worker.postMessage({ type: 'shoot', origin: [player.x, player.y, EYE_HEIGHT], dir: forward() });
+  fire(e.button === 2 ? 'shotgun' : weapon, { dir: forward() });
 });
 addEventListener('mousemove', (e) => {
   if (document.pointerLockElement !== renderer.domElement) return;
@@ -145,6 +198,7 @@ function applyPose(pose) {
     const o = poseStride * g;
     mesh.position.set(pose[o], pose[o + 1], pose[o + 2]);
     mesh.quaternion.set(pose[o + 4], pose[o + 5], pose[o + 6], pose[o + 3]);
+    mesh.updateMatrixWorld();
   }
 }
 
@@ -161,6 +215,7 @@ function renderHud(frame) {
     row('renderer', backend),
     row('fps', fps.value.toFixed(0)),
     row('physics', `${frame.stats.meanUs.toFixed(0)} us/step (p95 ${frame.stats.p95Us.toFixed(0)})`),
+    row('weapon', weapon),
     row('zombies', bench ? `${nzombie} (bench)` : nzombie),
     bench ? row('states', Brain.map((b) => `${b[0]}${counts[b]}`).join(' ')) : '',
     nearest ? row('nearest', `${Brain[nearest[SF.brain]]} ${nearest[SF.speed].toFixed(2)} m/s`) : '',
@@ -177,8 +232,10 @@ function renderHud(frame) {
 let last = performance.now();
 renderer.setAnimationLoop(() => {
   const now = performance.now();
-  const dt = Math.min(0.05, (now - last) / 1000);
+  let dt = Math.min(0.05, (now - last) / 1000);
   last = now;
+  const filmed = film?.frame ? film : null;
+  if (filming) dt = 0;
   movePlayer(dt);
   worker.postMessage({ type: 'player', x: player.x, y: player.y, yaw: player.yaw });
 
@@ -186,10 +243,22 @@ renderer.setAnimationLoop(() => {
   const [fx, fy, fz] = forward();
   camera.position.copy(eye);
   camera.lookAt(eye.x + fx, eye.y + fy, eye.z + fz);
+  const view = window.__dw.view;
+  if (gore) gore.viewmodel.visible = !view;
+  if (view) {
+    const z = view.follow && latest ? [latest.zombies[SF.x], latest.zombies[SF.y], 0] : [0, 0, 0];
+    camera.position.set(...view.eye.map((v, k) => v + z[k]));
+    camera.lookAt(...view.look.map((v, k) => v + z[k]));
+  }
 
   if (latest) {
     applyPose(latest.pose);
     renderHud(latest);
+  }
+  if (filmed) {
+    for (let left = filmed.dt; left > 1e-6; left -= 1 / 60) gore?.update(Math.min(1 / 60, left), latest.zombies, 16);
+  } else {
+    gore?.update(dt, latest?.zombies, 16);
   }
   fps.frames++;
   if (now - fps.last > 500) {
@@ -198,4 +267,8 @@ renderer.setAnimationLoop(() => {
     fps.last = now;
   }
   renderer.render(scene, camera);
+  if (filmed) {
+    film = null;
+    filmed.resolve();
+  }
 });
