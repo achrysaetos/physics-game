@@ -78,9 +78,10 @@ constexpr BodyLimb kBodyLimbs[] = {
     {"lower_arm_left", kArmL, 0.0162},  {"hand_left", kArmL, 0.0061},
 };
 
-// strengthMult permanently scales every actuator in the limb per hit. stagger is added per N*s of
-// impulse; when the decaying stagger reaches 1 the zombie's muscles give out and it collapses.
+// strengthMult permanently scales every actuator in the limb per kRoundImpulse of impulse, so nine
+// pellets cost what one blast of the same total does. stagger is added per N*s of impulse; when the decaying stagger reaches 1 the zombie's muscles give out and it collapses.
 // pain is added to the wound per N*s; the reflexes read it.
+constexpr double kRoundImpulse = 0.008 * 360;  // a 9mm round, N*s
 struct LimbDamage {
   double strengthMult;
   double stagger;
@@ -152,6 +153,7 @@ enum Tune : int {
   kSpareKnee,     // extra knee bend on a spared leg
   kSpareDrag,     // share of the swing clearance lost on a spared leg
   kSpareCatch,    // m further ahead the good foot lands while a spared leg is loaded
+  kSpareDamage,   // how much a leg is spared per unit of strength it has lost
   kTuneCount
 };
 
@@ -189,6 +191,7 @@ double tune[kTuneCount] = {
     0.4,   // kSpareKnee
     0.7,   // kSpareDrag
     0.3,   // kSpareCatch
+    0.25,  // kSpareDamage
 };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
@@ -886,11 +889,13 @@ void stumble(Zombie& z, const Sense&, Intent& in) {
   in.drift[1] += k * z.away[1];
 }
 
-// A leg hit buckles the knee at once, and the leg is spared while it hurts.
+// A leg hit buckles the knee at once, and the leg is spared while it hurts and for as long as it is
+// damaged.
 void spareLeg(Zombie& z, const Sense&, Intent& in) {
   for (int side = 0; side < 2; side++) {
-    const double p = limbPain(z, side == 0 ? kLegR : kLegL);
-    in.spare[side] = clamp(z.buckle[side] + p / (0.8 + p), 0, 1);
+    const Limb leg = side == 0 ? kLegR : kLegL;
+    const double p = limbPain(z, leg);
+    in.spare[side] = clamp(z.buckle[side] + p / (0.8 + p) + tune[kSpareDamage] * (1 - limbStrength(z, leg)), 0, 1);
   }
 }
 
@@ -1209,28 +1214,40 @@ void applyImpulse(int body, const double point[3], const double impulse[3]) {
 enum HitFlag : int { kHitZombie = 1, kHitKilled = 2, kHitKnockdown = 4 };
 
 // Records the wound where the round went in and sets off the reflexes that answer it.
+// A round landing close to an open wound on the same body, as shotgun pellets do, deepens it.
 void wound(Zombie& z, int body, const double point[3], const double normal[3], const double dir[3], double pain) {
-  int slot = 0;
-  for (int i = 0; i < kMaxWounds; i++) {
-    if (z.wounds[i].body < 0) {
-      slot = i;
-      break;
-    }
-    if (z.wounds[i].pain < z.wounds[slot].pain) slot = i;
-  }
-  Wound& w = z.wounds[slot];
+  constexpr double kSameWound = 0.1;
   const double* R = d->xmat + 9 * body;
-  double rel[3], out[3];
+  double rel[3], local[3];
   mju_sub3(rel, point, d->xpos + 3 * body);
-  mju_mulMatTVec3(w.local, R, rel);
-  // Facing back along the shot, whichever way the ray reported it.
-  mju_scl3(out, normal, mju_dot3(normal, dir) > 0 ? -1 : 1);
-  mju_mulMatTVec3(w.normal, R, out);
-  w.body = body;
-  w.pain = pain;
-  w.age = 0;
-  for (int side = 0; side < 2; side++) {
-    if (z.clutch[side] == slot) z.clutch[side] = -1;
+  mju_mulMatTVec3(local, R, rel);
+  int slot = -1;
+  for (int i = 0; i < kMaxWounds && slot < 0; i++) {
+    if (z.wounds[i].body == body && mju_dist3(z.wounds[i].local, local) < kSameWound) slot = i;
+  }
+  if (slot >= 0) {
+    z.wounds[slot].pain += pain;
+  } else {
+    slot = 0;
+    for (int i = 0; i < kMaxWounds; i++) {
+      if (z.wounds[i].body < 0) {
+        slot = i;
+        break;
+      }
+      if (z.wounds[i].pain < z.wounds[slot].pain) slot = i;
+    }
+    Wound& w = z.wounds[slot];
+    double out[3];
+    mju_copy3(w.local, local);
+    // Facing back along the shot, whichever way the ray reported it.
+    mju_scl3(out, normal, mju_dot3(normal, dir) > 0 ? -1 : 1);
+    mju_mulMatTVec3(w.normal, R, out);
+    w.body = body;
+    w.pain = pain;
+    w.age = 0;
+    for (int side = 0; side < 2; side++) {
+      if (z.clutch[side] == slot) z.clutch[side] = -1;
+    }
   }
   z.trauma += pain;
   z.startle = 1;
@@ -1255,7 +1272,7 @@ int hit(int zi, int body, const double point[3], const double normal[3], const d
   }
   wound(z, body, point, normal, dir, impulseMag * dmg.pain);
   for (int a = 0; a < kActCount; a++) {
-    if (kActuators[a].limb == limb) z.strength[a] *= dmg.strengthMult;
+    if (kActuators[a].limb == limb) z.strength[a] *= std::pow(dmg.strengthMult, impulseMag / kRoundImpulse);
   }
   z.stagger += impulseMag * dmg.stagger;
   if (z.stagger >= 1 && z.brain == Brain::Walk) {

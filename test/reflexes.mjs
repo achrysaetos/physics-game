@@ -196,6 +196,19 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
   check('wounds accumulate', shot.zombie(0).brain !== 'Walk' || closed[1] < 0.6 * closed[0], `three gut shots: closed ${fmt(closed[1], 2)} m in 7.4 s against ${fmt(closed[0], 2)} m unshot, state ${shot.zombie(0).brain}, tone ${fmt(shot.zombie(0).tone, 2)}`);
 }
 
+{
+  // The game fires a shotgun as nine pellets; the Node tests fire it as one ray of the same momentum.
+  const [one, nine] = [await scene(3), await scene(3)];
+  shoot(one, 'torso', 'waist_lower', SHOTGUN_IMPULSE);
+  for (let k = 0; k < 9; k++) shoot(nine, 'torso', 'waist_lower', SHOTGUN_IMPULSE / 9);
+  const s0 = [one.zombie(0).strength.torso, nine.zombie(0).strength.torso];
+  one.step(steps(4));
+  nine.step(steps(4));
+  const z = [one.zombie(0), nine.zombie(0)];
+  check('nine pellets hurt like one blast', Math.abs(s0[0] - s0[1]) < 1e-3 && z[0].brain === z[1].brain && Math.abs(z[0].tone - z[1].tone) < 0.01,
+    `torso strength ${fmt(s0[0], 3)} vs ${fmt(s0[1], 3)}, after 4 s ${z[0].brain} vs ${z[1].brain}, tone ${fmt(z[0].tone, 2)} vs ${fmt(z[1].tone, 2)}`);
+}
+
 const failed = results.filter((ok) => !ok).length;
 console.log(failed ? `${failed} of ${results.length} checks failed` : `all ${results.length} checks passed`);
 process.exit(failed ? 1 : 0);
