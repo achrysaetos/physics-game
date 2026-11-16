@@ -18,6 +18,10 @@ const SCENES = {
   'shotgun-torso': { ...side, events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }], frames: range(1.45, 0.1, 12), title: `shotgun ${SHOTGUN_IMPULSE} N*s to the chest at 1.50 s` },
   'shove-front': { ...side, events: [...start, { t: 1.5, type: 'shove', from: Math.PI, impulse: SHOVE_IMPULSE, restore: [0, 0] }], frames: range(1.45, 0.1, 12), title: `${SHOVE_IMPULSE} N*s shove backward at 1.50 s` },
   'shove-back': { ...side, events: [...start, { t: 1.5, type: 'shove', from: 0, impulse: SHOVE_IMPULSE, restore: [0, 0] }], frames: range(1.45, 0.1, 12), title: `${SHOVE_IMPULSE} N*s shove from behind at 1.50 s` },
+  'pistol-gut': { ...side, eye: [-2.0, -2.2, 1.3], events: [...start, { t: 1.5, type: 'shoot', body: 'waist_lower', impulse: PISTOL_IMPULSE }], frames: range(1.45, 0.15, 12), title: `pistol ${PISTOL_IMPULSE} N*s to the gut at 1.50 s` },
+  'pistol-arm': { ...side, eye: [-2.0, -2.2, 1.3], events: [...start, { t: 1.5, type: 'shoot', body: 'upper_arm_right', child: 'lower_arm_right', impulse: PISTOL_IMPULSE }], frames: range(1.45, 0.15, 12), title: `pistol ${PISTOL_IMPULSE} N*s to the right upper arm at 1.50 s` },
+  'shotgun-writhe': { ...side, eye: [0.9, -2.4, 1.3], lookZ: 0.3, events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }], frames: range(1.45, 0.3, 12), title: `shotgun ${SHOTGUN_IMPULSE} N*s to the chest at 1.50 s, 0.3 s apart` },
+  death: { ...side, events: [...start, { t: 1.5, type: 'shoot', body: 'head', impulse: PISTOL_IMPULSE }], frames: range(1.45, 0.12, 12), title: `pistol ${PISTOL_IMPULSE} N*s to the head at 1.50 s` },
   'shotgun-down': {
     ...side, eye: [0.8, -2.2, 0.9],
     events: [...start, ...[1, 1.1, 1.2, 1.3].map((t) => ({ t, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }))],
@@ -55,7 +59,7 @@ try {
   const grid = await browser.newPage({ viewport: { width: 4 * 320, height: 100 }, deviceScaleFactor: 1 });
   await grid.setContent(`<style>body{margin:0;background:#111;color:#ddd;font:12px monospace}h1{font-size:14px;margin:8px}
     main{display:grid;grid-template-columns:repeat(4,320px)}figure{margin:0}img{width:320px;height:240px;display:block}figcaption{height:18px}</style>
-    <h1>${scene.title} (sim time, side camera)</h1><main>${cells}</main>`);
+    <h1>${scene.title} (sim time, follow camera)</h1><main>${cells}</main>`);
   await grid.screenshot({ path: out, fullPage: true });
   console.log(`scenefilm ${out}`);
 } finally {

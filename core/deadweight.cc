@@ -16,7 +16,6 @@ namespace {
 constexpr double kStandHeight = 1.27;
 constexpr double kFallHeight = 0.8;
 constexpr double kFallTilt = 55.0 * mjPI / 180.0;
-constexpr double kFlinchTau = 0.18;
 constexpr double kStaggerDecay = 0.7;
 constexpr double kSettleTime = 1.0;
 constexpr double kSettleSpeed = 0.3;
@@ -81,22 +80,40 @@ constexpr BodyLimb kBodyLimbs[] = {
 
 // strengthMult permanently scales every actuator in the limb per hit. stagger is added per N*s of
 // impulse; when the decaying stagger reaches 1 the zombie's muscles give out and it collapses.
-// flinch briefly drops the hit limb's motors, the involuntary startle a wound causes.
+// pain is added to the wound per N*s; the reflexes read it.
 struct LimbDamage {
   double strengthMult;
   double stagger;
-  double flinch;
+  double pain;
   bool lethal;
 };
 
 constexpr LimbDamage kLimbDamage[kLimbCount] = {
-    {0.0, 0.0, 1.0, true},       // head
-    {0.85, 0.12, 0.9, false},    // torso
-    {0.6, 0.06, 0.4, false},     // right leg
-    {0.6, 0.06, 0.4, false},     // left leg
-    {0.5, 0.03, 1.0, false},     // right arm
-    {0.5, 0.03, 1.0, false},     // left arm
+    {1.0, 0.0, 0.0, true},       // head
+    {0.85, 0.12, 0.35, false},   // torso
+    {0.6, 0.06, 0.3, false},     // right leg
+    {0.6, 0.06, 0.3, false},     // left leg
+    {0.5, 0.03, 0.25, false},    // right arm
+    {0.5, 0.03, 0.25, false},    // left arm
 };
+
+// Pain fades over tens of seconds; the startle and a buckling knee are over in a fraction of one.
+constexpr double kPainTau = 8.0, kStartleTau = 0.2, kBuckleTau = 0.25;
+// A hand stays on a wound while it hurts more than kHurts, and leaves for it kReachDelay after the
+// hit, once the startle has passed (simple reaction time).
+constexpr double kHurts = 0.25, kReachDelay = 0.12;
+constexpr double kStumbleTime = 0.7;
+constexpr int kMaxWounds = 6;
+
+// A wound stays where it was made on the body, so a hand can follow it as the body moves.
+struct Wound {
+  int body;                     // -1: free slot
+  double local[3], normal[3];   // hit point and outward normal in the body's frame
+  double pain, age;
+};
+
+// What each arm is doing; the reflexes pick one per step, later reflexes in the table win.
+enum class Arm : int { Reach, Guard, Clutch, Brace, Limp };
 
 enum class Brain : int { Walk, Fallen, GettingUp, Crawl, Dead };
 
@@ -128,6 +145,13 @@ enum Tune : int {
   kCrawlKnee,     // knee flexion on all fours
   kArmStiff,      // arm PD stiffness on all fours relative to the table
   kGetUpStiff,    // muscle stiffness while tracking the get-up clip, relative to the table
+  kCurlHunch,     // abdomen flexion at full trunk pain
+  kCurlLean,      // extra pelvis lean at full trunk pain
+  kStumbleSpeed,  // m/s backing away from a trunk shot, at its start
+  kSpareGive,     // share of a spared stance leg's muscle force held back
+  kSpareKnee,     // extra knee bend on a spared leg
+  kSpareDrag,     // share of the swing clearance lost on a spared leg
+  kSpareCatch,    // m further ahead the good foot lands while a spared leg is loaded
   kTuneCount
 };
 
@@ -158,6 +182,13 @@ double tune[kTuneCount] = {
     1.8,   // kCrawlKnee
     3.0,   // kArmStiff
     1.5,   // kGetUpStiff
+    0.35,  // kCurlHunch
+    0.15,  // kCurlLean
+    0.8,   // kStumbleSpeed
+    0.5,   // kSpareGive
+    0.4,   // kSpareKnee
+    0.7,   // kSpareDrag
+    0.3,   // kSpareCatch
 };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
@@ -181,8 +212,15 @@ struct Zombie {
   int qpos, dof;
   int jnt[kActCount], jq[kActCount], jd[kActCount], act[kActCount];
   double strength[kActCount];
-  double flinch[kLimbCount];
   double stagger;
+  Wound wounds[kMaxWounds];
+  double startle;     // 1 at a hit, then fades
+  double buckle[2];   // per leg, 1 when that leg is hit, then fades
+  double trauma;      // all pain ever inflicted; it drains the muscles
+  double stumble;     // s left of backing away from the shot
+  double away[2];     // horizontal direction the last trunk shot travelled
+  int clutch[2];      // wound slot each hand presses on, -1 none
+  Arm arm[2];         // what each arm did last step
   double mass;
   Brain brain;
   double t;
@@ -205,9 +243,23 @@ struct Muscle {
 
 // What the brain sees of its own body, in world frame unless named otherwise.
 struct Sense {
-  double tilt, height;   // chest tilt from vertical and chest height
+  double tilt, height;   // pelvis tilt from vertical and chest height
   double pitch, roll;    // pelvis lean in the heading frame
   double dist;           // to the player
+};
+
+// What the reflexes ask of the body this step. The balance controller turns the gait goals into
+// leg torques; each arm goes where its mode says.
+struct Intent {
+  double speed;      // walking speed, m/s
+  double lean;       // pelvis forward lean, rad
+  double hunch;      // abdomen flexion, rad
+  double height;     // COM height, m
+  double drift[2];   // world velocity added to the walk, m/s
+  double spare[2];   // per leg, 0 normal to 1 cannot bear weight
+  Arm arm[2];
+  double hand[2][3]; // world target for a Guard, Clutch or Brace hand
+  double writhe;     // 0 still to 1 thrashing, on the ground
 };
 
 constexpr int kZombieNv = 6 + kActCount;
@@ -227,7 +279,8 @@ constexpr int kPoseStride = 7;
 double clamp(double x, double lo, double hi) { return x < lo ? lo : (x > hi ? hi : x); }
 
 double limbStrength(const Zombie& z, Limb limb) {
-  if (limb == kHead) return z.brain == Brain::Dead ? 0 : 1;
+  if (z.brain == Brain::Dead) return 0;
+  if (limb == kHead) return 1;
   double sum = 0;
   int n = 0;
   for (int a = 0; a < kActCount; a++) {
@@ -318,9 +371,10 @@ void standPose(double q[kActCount]) {
   q[kElbR] = q[kElbL] = -1.4;
 }
 
-void posture(Muscle cmd[kActCount]) {
+void posture(const Intent& in, Muscle cmd[kActCount]) {
   double q[kActCount];
   standPose(q);
+  q[kAbdY] = -in.hunch;
   for (int a = 0; a < kActCount; a++) cmd[a].target = q[a];
 }
 
@@ -332,8 +386,9 @@ Sense sense(Zombie& z) {
     z.com[i] = c[i];
   }
   Sense s;
-  const double* R = d->xmat + 9 * z.torso;
-  s.tilt = std::acos(clamp(R[8], -1, 1));
+  // The pelvis, not the chest: a hurt zombie curls its trunk on purpose, and only a fall tips the
+  // pelvis that far.
+  s.tilt = std::acos(clamp(d->xmat[9 * z.pelvis + 8], -1, 1));
   s.height = d->xpos[3 * z.torso + 2];
   double dx = player[0] - c[0], dy = player[1] - c[1];
   s.dist = std::hypot(dx, dy);
@@ -442,10 +497,10 @@ void legIK(const Zombie& z, int side, const double ankle[3], double* hipX, doubl
 // swing thigh's world angle gets feedback from the COM's offset and velocity relative to the
 // stance foot, so a push that moves the COM puts the next foot under it. The motion-capture walk
 // cycle sets the stance knee and the swing foot's clearance.
-void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
+void walk(Zombie& z, const Sense& s, const Intent& in, Muscle cmd[kActCount]) {
   const double dt = m->opt.timestep;
-  const double T = tune[kStepTime];
   Gait& g = z.gait;
+  const double T = tune[kStepTime];
   const double ch = std::cos(z.heading), sh = std::sin(z.heading);
   const double vSag = ch * z.vel[0] + sh * z.vel[1], vLat = -sh * z.vel[0] + ch * z.vel[1];
   double fc[2][3];
@@ -459,8 +514,9 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     mid[i] = 0.5 * (fc[0][i] + fc[1][i]);
   }
   const bool wantsToWalk = s.dist > kStopDistance;
+  const bool drifting = std::hypot(in.drift[0], in.drift[1]) > 0.05;
   const bool captureOutside = std::hypot(capture[0] - mid[0], capture[1] - mid[1]) > tune[kCaptureMargin];
-  if (!g.stepping && (wantsToWalk || captureOutside)) {
+  if (!g.stepping && (wantsToWalk || captureOutside || drifting)) {
     // Step with the foot carrying less weight; the other one is already loaded.
     double ab[2] = {fc[1][0] - fc[0][0], fc[1][1] - fc[0][1]};
     double u = ((capture[0] - fc[0][0]) * ab[0] + (capture[1] - fc[0][1]) * ab[1]) / std::fmax(1e-6, ab[0] * ab[0] + ab[1] * ab[1]);
@@ -474,7 +530,7 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
       g.stance = 1 - g.stance;
       g.t = 0;
       mju_copy(g.lift, fc[1 - g.stance], 2);
-      if (!wantsToWalk && !captureOutside && std::hypot(vSag, vLat) < 0.25) g.stepping = false;
+      if (!wantsToWalk && !captureOutside && !drifting && std::hypot(vSag, vLat) < 0.25) g.stepping = false;
     }
   }
 
@@ -493,17 +549,19 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
   double F[3];
   // Slows over the last stretch, as people do walking up to someone, instead of arriving at full
   // speed and stumbling into them.
-  const double speed = tune[kSpeed] * clamp((s.dist - kStopDistance) / kSlowDistance, 0, 1);
+  const double speed = in.speed * clamp((s.dist - kStopDistance) / kSlowDistance, 0, 1);
+  const double wantSag = speed + ch * in.drift[0] + sh * in.drift[1], wantLat = -sh * in.drift[0] + ch * in.drift[1];
   // Where the swing foot should land, relative to the COM in the heading frame: just behind the
   // capture point to keep walking, outside it for the lateral sway.
   const double outward = g.stance == 0 ? 1 : -1;
-  const double sag = vSag / omega0 - tune[kStepOffset] + tune[kSagCv] * (vSag - speed);
-  const double lat = vLat / omega0 + outward * tune[kStepWidth] + tune[kLatCv] * vLat;
+  // Off a hurt leg the good foot is planted early and well ahead, which brakes; people limp slower.
+  const double sag = vSag / omega0 - tune[kStepOffset] + tune[kSagCv] * (vSag - wantSag) + tune[kSpareCatch] * in.spare[g.stance];
+  const double lat = vLat / omega0 + outward * tune[kStepWidth] + tune[kLatCv] * (vLat - wantLat);
   // A long catching step needs the hips lower to reach; people lunge.
-  double height = tune[kComHeight];
+  double height = in.height;
   if (g.stepping) height = std::fmin(height, std::sqrt(std::fmax(0, kLegReach * kLegReach - sag * sag - lat * lat)) + kHipBelowCom);
   if (g.stepping) {
-    const double fSag = tune[kSpeedGain] * z.mass * (speed - vSag), fLat = -tune[kSpeedGain] * z.mass * vLat;
+    const double fSag = tune[kSpeedGain] * z.mass * (wantSag - vSag), fLat = tune[kSpeedGain] * z.mass * (wantLat - vLat);
     F[0] = ch * fSag - sh * fLat;
     F[1] = sh * fSag + ch * fLat;
   } else {
@@ -523,7 +581,7 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
   for (int a = kSh1R; a < kActCount; a++) tau[a] = gravityTorque(z, a, 0);
 
   double err[3], want[3];
-  orientationError(z.pelvis, z.heading, tune[kPelvisPitch], err);
+  orientationError(z.pelvis, z.heading, in.lean, err);
   const double* spin = d->cvel + 6 * z.pelvis;
   for (int i = 0; i < 3; i++) want[i] = -(tune[kTrunkKp] * err[i] - tune[kTrunkKd] * spin[i]);
   for (int side = 0; side < 2; side++) {
@@ -544,14 +602,18 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     tau[kAnkXR + o] = clamp(tau[kAnkXR + o], -0.05 * load, 0.05 * load);
   }
 
+  // A leg that hurts gives under load: its muscles hold back and the knee bends.
   for (int side = 0; side < 2; side++) {
     const int o = side * kLegStride;
+    const double give = 1 - tune[kSpareGive] * in.spare[side];
     if (w[side] > 0) {
       for (int a = kHipXR; a <= kAnkXR; a++) {
-        cmd[a + o].kp *= tune[kStanceStiff];
-        cmd[a + o].kd *= tune[kStanceStiff];
+        cmd[a + o].kp *= tune[kStanceStiff] * give;
+        cmd[a + o].kd *= tune[kStanceStiff] * give;
+        tau[a + o] *= give;
       }
     }
+    cmd[kKneeR + o].target -= tune[kSpareKnee] * in.spare[side];
   }
   if (g.stepping) {
     const int st = g.stance, sw = 1 - st;
@@ -560,13 +622,14 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     // The clip's cycle starts at a right heel strike, so its first half has the right leg loaded.
     double clip[kClipWidth];
     sampleClip(kClipWalk, 0.5 * kWalkCycle * (st + phi), true, clip);
-    cmd[kKneeR + oS].target = clip[kKneeR + oS];
+    cmd[kKneeR + oS].target = clip[kKneeR + oS] - tune[kSpareKnee] * in.spare[st];
     // Foot clearance as the clip has it: how much higher the swing ankle is than the stance one.
     const auto drop = [&](int o) {
       const double thigh = -clip[kHipYR + o], shin = thigh + clip[kKneeR + o];
       return kThigh * std::cos(thigh) + kShin * std::cos(shin);
     };
-    const double clearance = std::fmax(0, drop(oS) - drop(oW));
+    // A hurt leg is dragged rather than lifted.
+    const double clearance = std::fmax(0, drop(oS) - drop(oW)) * (1 - tune[kSpareDrag] * in.spare[sw]);
     const double land[2] = {z.com[0] + ch * sag - sh * lat, z.com[1] + sh * sag + ch * lat};
     // The foot gets over its landing spot before it descends, so an early touchdown still lands
     // where balance needs it.
@@ -584,8 +647,8 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     cmd[kHipZR + oW].target = 0;
     cmd[kKneeR + oW].target = knee;
     for (int a = kHipXR; a <= kKneeR; a++) {
-      cmd[a + oW].kp *= tune[kSwingStiff];
-      cmd[a + oW].kd *= tune[kSwingStiff];
+      cmd[a + oW].kp *= tune[kSwingStiff] * (1 - 0.4 * in.spare[sw]);
+      cmd[a + oW].kd *= tune[kSwingStiff] * (1 - 0.4 * in.spare[sw]);
     }
     const double sgnW = sw == 0 ? 1 : -1;
     cmd[kAnkYR + oW].target = jointPos(z, kKneeR + oW) - jointPos(z, kHipYR + oW) - s.pitch;
@@ -752,12 +815,260 @@ void crawl(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
   }
 }
 
+// ---- Pain behavior. Reflexes read the wounds and write an Intent; nothing here pushes the body
+// except through the joint motors. In the spirit of NaturalMotion's behavior layer: each reflex is
+// a small rule that sets goals and joint targets, and several run at once.
+
+void woundPoint(const Wound& w, double p[3], double n[3]) {
+  const double* R = d->xmat + 9 * w.body;
+  mju_mulMatVec3(p, R, w.local);
+  mju_addTo3(p, d->xpos + 3 * w.body);
+  mju_mulMatVec3(n, R, w.normal);
+}
+
+double limbPain(const Zombie& z, Limb limb) {
+  double sum = 0;
+  for (const Wound& w : z.wounds) {
+    if (w.body >= 0 && bodyLimb[w.body] == limb) sum += w.pain;
+  }
+  return sum;
+}
+
+double totalPain(const Zombie& z) {
+  double sum = 0;
+  for (const Wound& w : z.wounds) {
+    if (w.body >= 0) sum += w.pain;
+  }
+  return sum;
+}
+
+// Share of muscle force left after all the pain it has taken: blood loss and shock, not healed.
+double vitality(const Zombie& z) { return 1 / (1 + 0.08 * z.trauma); }
+
+double armStrength(const Zombie& z, int side) { return limbStrength(z, side == 0 ? kArmR : kArmL); }
+
+// World point at `local` in the torso frame.
+void torsoPoint(const Zombie& z, const double local[3], double p[3]) {
+  mju_mulMatVec3(p, d->xmat + 9 * z.torso, local);
+  mju_addTo3(p, d->xpos + 3 * z.torso);
+}
+
+// Startle: within a tenth of a second of any hit the head ducks, the knees dip and both hands come
+// up in front of the face.
+void startle(Zombie& z, const Sense&, Intent& in) {
+  const double k = z.startle;
+  in.hunch += 0.3 * k;
+  in.height -= 0.08 * k;
+  if (k < 0.35) return;
+  for (int side = 0; side < 2; side++) {
+    const double guard[3] = {0.3, side == 0 ? -0.06 : 0.06, 0.12};
+    in.arm[side] = Arm::Guard;
+    torsoPoint(z, guard, in.hand[side]);
+  }
+}
+
+// A trunk wound folds the body around it: the abdomen curls, the hips flex, and it comes on slower.
+void doubleOver(Zombie& z, const Sense&, Intent& in) {
+  const double p = limbPain(z, kTorso);
+  const double curl = p / (0.6 + p);
+  in.hunch += tune[kCurlHunch] * curl;
+  in.lean += tune[kCurlLean] * curl;
+  in.height -= 0.06 * curl;
+  in.speed /= 1 + 0.8 * p;
+}
+
+// A trunk hit drives a step or two back and off line, away from the shot.
+void stumble(Zombie& z, const Sense&, Intent& in) {
+  if (z.stumble <= 0) return;
+  const double k = tune[kStumbleSpeed] * z.stumble / kStumbleTime;
+  in.drift[0] += k * z.away[0];
+  in.drift[1] += k * z.away[1];
+}
+
+// A leg hit buckles the knee at once, and the leg is spared while it hurts.
+void spareLeg(Zombie& z, const Sense&, Intent& in) {
+  for (int side = 0; side < 2; side++) {
+    const double p = limbPain(z, side == 0 ? kLegR : kLegL);
+    in.spare[side] = clamp(z.buckle[side] + p / (0.8 + p), 0, 1);
+  }
+}
+
+// Collapsing, the arms go out toward where the body is falling.
+void brace(Zombie& z, const Sense&, Intent& in) {
+  if (z.t > 0.8) return;
+  double dir[3] = {z.vel[0], z.vel[1], -0.8};
+  mju_normalize3(dir);
+  for (int side = 0; side < 2; side++) {
+    in.arm[side] = Arm::Brace;
+    mju_addScl3(in.hand[side], d->xpos + 3 * z.shoulder[side], dir, 0.55);
+  }
+}
+
+// On the ground it curls up and rocks while the pain is fresh, weaker with every wound.
+void writhe(Zombie& z, const Sense&, Intent& in) {
+  const double p = totalPain(z);
+  in.writhe = vitality(z) * p / (1 + p);
+}
+
+// A free hand goes to the worst wound it can reach and presses on it while it hurts. A hand never
+// clutches its own arm, and a hand already on a wound stays there. While a wound is fresh and bad,
+// the other hand comes to it too.
+void clutch(Zombie& z, const Sense&, Intent& in) {
+  constexpr double kReach = 0.8, kBothHands = 0.6;
+  double p[3], n[3];
+  const auto reachable = [&](int side, int wi) {
+    const Wound& w = z.wounds[wi];
+    if (w.body < 0 || w.pain < kHurts || w.age < kReachDelay) return false;
+    if (bodyLimb[w.body] == (side == 0 ? kArmR : kArmL) || armStrength(z, side) < 0.75) return false;
+    woundPoint(w, p, n);
+    return mju_dist3(p, d->xpos + 3 * z.shoulder[side]) < kReach;
+  };
+  for (int side = 0; side < 2; side++) {
+    if (z.clutch[side] >= 0 && !reachable(side, z.clutch[side])) z.clutch[side] = -1;
+  }
+  for (int wi = 0; wi < kMaxWounds; wi++) {
+    if (z.clutch[0] == wi || z.clutch[1] == wi) continue;
+    int best = -1;
+    double bestDist = kReach;
+    for (int side = 0; side < 2; side++) {
+      if (z.clutch[side] >= 0 && z.wounds[z.clutch[side]].pain >= z.wounds[wi].pain) continue;
+      if (!reachable(side, wi)) continue;
+      const double dist = mju_dist3(p, d->xpos + 3 * z.shoulder[side]);
+      if (dist < bestDist) {
+        best = side;
+        bestDist = dist;
+      }
+    }
+    if (best >= 0) z.clutch[best] = wi;
+  }
+  for (int side = 0; side < 2; side++) {
+    int wi = z.clutch[side];
+    const int other = z.clutch[1 - side];
+    if (wi < 0 && other >= 0 && z.wounds[other].pain > kBothHands && reachable(side, other)) wi = other;
+    if (wi < 0) continue;
+    woundPoint(z.wounds[wi], p, n);
+    in.arm[side] = Arm::Clutch;
+    // Aimed at the skin; contact with the body stops the hand on it.
+    mju_addScl3(in.hand[side], p, n, 0.02);
+  }
+}
+
+// A shot arm hangs; nothing drives it.
+void limpArm(Zombie& z, const Sense&, Intent& in) {
+  for (int side = 0; side < 2; side++) {
+    if (armStrength(z, side) < 0.75) in.arm[side] = Arm::Limp;
+  }
+}
+
+constexpr unsigned kUp = 1u << (int)Brain::Walk, kDown = 1u << (int)Brain::Fallen;
+struct Reflex {
+  unsigned brains;
+  void (*apply)(Zombie&, const Sense&, Intent&);
+};
+constexpr Reflex kReflexes[] = {
+    {kUp, startle},  {kUp, doubleOver},       {kUp, stumble}, {kUp, spareLeg},
+    {kDown, brace},  {kDown, writhe},         {kUp | kDown, clutch},
+    {kUp | kDown, limpArm},
+};
+
+Intent baseIntent() {
+  Intent in{};
+  in.speed = tune[kSpeed];
+  in.lean = tune[kPelvisPitch];
+  in.hunch = tune[kHunch];
+  in.height = tune[kComHeight];
+  return in;
+}
+
+// Puts each arm where its mode says: IK onto the hand target for Guard, Clutch and Brace, slack for
+// Limp, and the controller's own posture for Reach.
+void arms(Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
+  const double* T = d->xmat + 9 * z.torso;
+  for (int side = 0; side < 2; side++) {
+    const int a0 = side == 0 ? kSh1R : kSh1L;
+    const Arm mode = in.arm[side];
+    if (mode != z.arm[side]) {
+      for (int k = 0; k < 3; k++) z.armQ[side][k] = jointPos(z, a0 + k);
+    }
+    z.arm[side] = mode;
+    if (mode == Arm::Reach) continue;
+    if (mode == Arm::Limp) {
+      for (int k = 0; k < 3; k++) cmd[a0 + k] = {jointPos(z, a0 + k), 0, 0.3 * kActuators[a0 + k].kd, 0};
+      continue;
+    }
+    double rel[3], local[3];
+    mju_sub3(rel, in.hand[side], d->xpos + 3 * z.shoulder[side]);
+    mju_mulMatTVec3(local, T, rel);
+    armIK(z, side, local);
+    for (int k = 0; k < 3; k++) {
+      Muscle& mu = cmd[a0 + k];
+      mu.target = z.armQ[side][k];
+      mu.kp = tune[kArmStiff] * kActuators[a0 + k].kp;
+      mu.kd = tune[kArmStiff] * kActuators[a0 + k].kd;
+    }
+  }
+}
+
+// Down and hurting: legs drawn up, trunk curled, rocking side to side. The rest of the body is slack.
+void fallen(const Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
+  constexpr double kSlack = 0.15;
+  for (int a = 0; a < kActCount; a++) {
+    cmd[a].kp *= kSlack;
+    cmd[a].kd *= kSlack;
+  }
+  const double w = in.writhe;
+  if (w <= 0) return;
+  const double phase = 2 * mjPI * z.t / 1.7;
+  const double rock = std::sin(phase), kick = std::sin(1.6 * phase);
+  const double gain = kSlack + 0.6 * w;
+  const auto set = [&](int a, double target) {
+    cmd[a] = {target, gain * kActuators[a].kp, gain * kActuators[a].kd, 0};
+  };
+  set(kAbdY, -0.7 * w);
+  set(kAbdX, 0.35 * w * rock);
+  set(kAbdZ, 0.4 * w * rock);
+  for (int side = 0; side < 2; side++) {
+    const int o = side * kLegStride;
+    const double draw = 0.5 + 0.5 * (side == 0 ? kick : -kick);
+    set(kHipYR + o, -1.3 * w * draw);
+    set(kKneeR + o, -1.6 * w * draw);
+  }
+}
+
+// Dying is not a switch: a brief spasm, then the muscles let go over a second and the knees fold.
+constexpr double kSpasm = 0.25, kAgony = 1.2;
+double agonal(const Zombie& z, Muscle cmd[kActCount]) {
+  const double t = z.t;
+  if (t < kSpasm) {
+    const double tremor = 0.12 * std::sin(2 * mjPI * 11 * t);
+    for (int a = 0; a < kActCount; a++) cmd[a].target = tremor;
+    cmd[kAbdY].target = 0.4;
+    for (int a : {kElbR, kElbL}) cmd[a].target = -0.2 + tremor;
+    return 0.8;
+  }
+  if (t > kAgony) return 0;
+  const double u = (t - kSpasm) / (kAgony - kSpasm);
+  cmd[kAbdY].target = -0.6;
+  for (int o : {0, kLegStride}) {
+    cmd[kHipYR + o].target = -0.9;
+    cmd[kKneeR + o].target = -1.8;
+  }
+  for (int a : {kElbR, kElbL}) cmd[a].target = -1.0;
+  return 0.45 * (1 - u) * (1 - u);
+}
+
 void control(Zombie& z) {
   const double dt = m->opt.timestep;
   const Sense s = sense(z);
   z.t += dt;
-  for (double& f : z.flinch) f *= std::exp(-dt / kFlinchTau);
   z.stagger = std::fmax(0, z.stagger - kStaggerDecay * dt);
+  z.startle *= std::exp(-dt / kStartleTau);
+  for (double& b : z.buckle) b *= std::exp(-dt / kBuckleTau);
+  z.stumble = std::fmax(0, z.stumble - dt);
+  for (Wound& w : z.wounds) {
+    w.pain *= std::exp(-dt / kPainTau);
+    w.age += dt;
+  }
 
   const bool down = s.tilt > kFallTilt || s.height < kFallHeight;
   switch (z.brain) {
@@ -765,7 +1076,8 @@ void control(Zombie& z) {
       if (down) enter(z, Brain::Fallen);
       break;
     case Brain::Fallen:
-      if (z.t > kSettleTime && mju_norm3(z.vel) < kSettleSpeed) {
+      // It lies writhing for a while before it tries anything.
+      if (z.t > kSettleTime + 3 * vitality(z) * totalPain(z) / (1 + totalPain(z)) && mju_norm3(z.vel) < kSettleSpeed) {
         // Lying on its back with working legs, it tries the mocap get-up; otherwise it crawls.
         const double legs = std::fmin(z.strength[kKneeR], z.strength[kKneeL]);
         if (d->xmat[9 * z.torso + 6] > kSupine && legs >= kGetUpLegs && z.attempts < kGetUpTries) {
@@ -792,19 +1104,27 @@ void control(Zombie& z) {
       break;
   }
 
+  Intent in = baseIntent();
+  for (const Reflex& r : kReflexes) {
+    if (r.brains & (1u << (int)z.brain)) r.apply(z, s, in);
+  }
+
   Muscle cmd[kActCount];
   restPose(cmd);
   switch (z.brain) {
     case Brain::Walk:
-      z.tone = 1;
-      posture(cmd);
-      walk(z, s, cmd);
+      z.tone = vitality(z);
+      posture(in, cmd);
+      walk(z, s, in, cmd);
+      arms(z, in, cmd);
       break;
     case Brain::Fallen:
-      z.tone = 0.15;
+      z.tone = 1;
+      fallen(z, in, cmd);
+      arms(z, in, cmd);
       break;
     case Brain::GettingUp: {
-      z.tone = 1;
+      z.tone = vitality(z);
       double clip[kClipWidth];
       sampleClip(kClipGetUp, kGetUpFrom + z.t, false, clip);
       for (int a = 0; a < kActCount; a++) {
@@ -815,16 +1135,16 @@ void control(Zombie& z) {
       break;
     }
     case Brain::Crawl:
-      z.tone = 1;
+      z.tone = vitality(z);
       crawl(z, s, cmd);
       break;
     case Brain::Dead:
-      z.tone = 0;
+      z.tone = agonal(z, cmd);
       break;
   }
 
   for (int a = 0; a < kActCount; a++) {
-    const double scale = z.tone * z.strength[a] * (1 - 0.85 * z.flinch[kActuators[a].limb]);
+    const double scale = z.tone * z.strength[a];
     Muscle mu = cmd[a];
     mu.kp *= scale;
     mu.kd *= scale;
@@ -886,16 +1206,52 @@ void applyImpulse(int body, const double point[3], const double impulse[3]) {
 
 enum HitFlag : int { kHitZombie = 1, kHitKilled = 2, kHitKnockdown = 4 };
 
-int hit(int zi, Limb limb, double impulseMag) {
+// Records the wound where the round went in and sets off the reflexes that answer it.
+void wound(Zombie& z, int body, const double point[3], const double normal[3], const double dir[3], double pain) {
+  int slot = 0;
+  for (int i = 0; i < kMaxWounds; i++) {
+    if (z.wounds[i].body < 0) {
+      slot = i;
+      break;
+    }
+    if (z.wounds[i].pain < z.wounds[slot].pain) slot = i;
+  }
+  Wound& w = z.wounds[slot];
+  const double* R = d->xmat + 9 * body;
+  double rel[3], out[3];
+  mju_sub3(rel, point, d->xpos + 3 * body);
+  mju_mulMatTVec3(w.local, R, rel);
+  // Facing back along the shot, whichever way the ray reported it.
+  mju_scl3(out, normal, mju_dot3(normal, dir) > 0 ? -1 : 1);
+  mju_mulMatTVec3(w.normal, R, out);
+  w.body = body;
+  w.pain = pain;
+  w.age = 0;
+  for (int side = 0; side < 2; side++) {
+    if (z.clutch[side] == slot) z.clutch[side] = -1;
+  }
+  z.trauma += pain;
+  z.startle = 1;
+  const Limb limb = (Limb)bodyLimb[body];
+  if (limb == kLegR || limb == kLegL) z.buckle[limb == kLegR ? 0 : 1] = 1;
+  const double flat = std::hypot(dir[0], dir[1]);
+  if (limb == kTorso && flat > 1e-6) {
+    z.stumble = kStumbleTime;
+    z.away[0] = dir[0] / flat;
+    z.away[1] = dir[1] / flat;
+  }
+}
+
+int hit(int zi, int body, const double point[3], const double normal[3], const double dir[3], double impulseMag) {
   Zombie& z = zombies[zi];
   if (z.brain == Brain::Dead) return kHitZombie;
+  const Limb limb = (Limb)bodyLimb[body];
   const LimbDamage& dmg = kLimbDamage[limb];
-  z.flinch[limb] = std::fmax(z.flinch[limb], dmg.flinch);
   if (dmg.lethal) {
-    for (double& s : z.strength) s = 0;
     enter(z, Brain::Dead);
     return kHitZombie | kHitKilled;
   }
+  wound(z, body, point, normal, dir, impulseMag * dmg.pain);
   for (int a = 0; a < kActCount; a++) {
     if (kActuators[a].limb == limb) z.strength[a] *= dmg.strengthMult;
   }
@@ -925,8 +1281,14 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   for (int a = 0; a < kActCount; a++) d->qpos[z.jq[a]] = pose[a];
   mju_zero(d->qvel + z.dof, kZombieNv);
   for (double& s : z.strength) s = 1;
-  for (double& f : z.flinch) f = 0;
   z.stagger = 0;
+  for (Wound& w : z.wounds) w = {-1, {0, 0, 0}, {0, 0, 0}, 0, 0};
+  z.startle = 0;
+  z.buckle[0] = z.buckle[1] = 0;
+  z.trauma = 0;
+  z.stumble = 0;
+  z.clutch[0] = z.clutch[1] = -1;
+  z.arm[0] = z.arm[1] = Arm::Reach;
   z.brain = Brain::Walk;
   z.t = 0;
   z.tone = 1;
@@ -1146,7 +1508,7 @@ EMSCRIPTEN_KEEPALIVE int dw_shoot(double ox, double oy, double oz, double dx, do
   if (bodyZombie[b] >= 0) {
     lastHit[7] = (float)bodyZombie[b];
     lastHit[8] = (float)bodyLimb[b];
-    lastHit[9] = (float)hit(bodyZombie[b], (Limb)bodyLimb[b], impulse);
+    lastHit[9] = (float)hit(bodyZombie[b], b, point, normal, dir, impulse);
   }
   writeOutputs();
   return b;
