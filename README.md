@@ -1,8 +1,8 @@
 # Dead Weight
 
 Browser zombie game prototype. MuJoCo (compiled to WebAssembly) is the only physics engine.
-Milestone 1 has one active-ragdoll zombie that walks toward you, falls when shot or shoved,
-gets up, and limps after a leg shot.
+Milestone 1 has one active-ragdoll zombie that walks toward you on its own muscles, staggers when
+shot or shoved, falls to a shotgun, crawls when it cannot stand, and limps after a leg shot.
 
 ## Run
 
@@ -34,10 +34,26 @@ npm run screenshot   # headless Chromium screenshot to docs/m1-screenshot.png
 - `assets/humanoid.xml` is MuJoCo's humanoid (Apache-2.0, see `assets/LICENSE.mujoco`), used as the
   zombie body template.
 
-## The assist is not physics
+## Muscles only
 
-Zombies do not balance on their own. While walking or getting up, an external wrench on the torso
-and pelvis (`xfrc_applied`) keeps them upright, servos horizontal velocity toward the player, and
-carries part of their weight. It is scaled by a `balance` value that drops to 0 when a zombie
-falls, so a fallen or dead zombie is a plain ragdoll. Leg damage lowers the PD strength of that
-leg and the gait amplitude, and also scales the servo's target speed.
+Zombies move only through their joint motors, capped at an adult male's peak joint torques. No
+external force touches a zombie body; `node test/realism.mjs` checks that and seven other limits.
+The controller follows Coros, Beaudoin and van de Panne (2009): gravity compensation and a virtual
+force on the center of mass delivered through the loaded leg, trunk orientation held by the
+loaded hip, and SIMBICON-style swing foot placement from the center of mass's position and
+velocity (Yin, Loken and van de Panne 2007). A motion-capture walk cycle sets the stance knee,
+the swing foot's clearance and the abdomen's motion. Leg hits weaken that leg's motors, so it
+limps. A shotgun blast or repeated hits overwhelm it, the muscles give out and it falls. Down on
+its back with working legs it tries the motion-capture get-up once, then crawls on hands and knees.
+
+- `test/realism.mjs` is the realism judge. `test/gaitlab.mjs` is the tuning bench for the
+  controller's gains. `test/scenefilm.mjs` films a scripted scene at exact sim times.
+- `scripts/retarget.mjs` downloads the clips, fits the humanoid's joints to them and writes
+  `core/clips.h`. `node scripts/retarget.mjs --view Walk out.png` draws the source and the fit
+  side by side.
+
+Motion capture comes from the CMU Graphics Lab Motion Capture Database (mocap.cs.cmu.edu),
+which is free for all uses: subject 2 trial 1 (walk) and subject 140 trial 4 (getting up from
+the floor), through the BVH conversion at github.com/una-dinosauria/cmu-mocap. "The data used in
+this project was obtained from mocap.cs.cmu.edu. The database was created with funding from NSF
+EIA-0196217."
