@@ -177,10 +177,12 @@ void gaitPose(const Zombie& z, double q[kActCount]) {
   }
 }
 
+// Arms reaching forward at shoulder height with a slight elbow bend (solved offline from the
+// humanoid's shoulder axes; the left side's mirrored axes take the same angles).
 void zombieArms(double q[kActCount]) {
-  q[kSh1R] = q[kSh1L] = 0.6;
-  q[kSh2R] = q[kSh2L] = -0.9;
-  q[kElbR] = q[kElbL] = -0.4;
+  q[kSh1R] = q[kSh1L] = -0.05;
+  q[kSh2R] = q[kSh2L] = 0.79;
+  q[kElbR] = q[kElbL] = -1.4;
 }
 
 // tau = gear * scale * clamp(kp*(target - q) - kd*qdot, -1, 1), written as an affine actuator bias
