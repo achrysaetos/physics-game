@@ -11,11 +11,11 @@ Timestep 5 ms, so real time needs under 5000 us/step.
 
 | zombies | mean us/step | p95 us/step | us/step per zombie | still walking |
 |---|---|---|---|---|
-| 1 | 84 | 140 | 84 | 1/1 |
-| 5 | 198 | 317 | 40 | 5/5 |
-| 10 | 388 | 610 | 39 | 10/10 |
-| 20 | 967 | 1294 | 48 | 20/20 |
-| 30 | 1449 | 1998 | 48 | 30/30 |
+| 1 | 78 | 107 | 78 | 1/1 |
+| 5 | 177 | 251 | 35 | 5/5 |
+| 10 | 465 | 736 | 47 | 10/10 |
+| 20 | 959 | 1364 | 48 | 20/20 |
+| 30 | 1584 | 2548 | 53 | 30/30 |
 
 ## Per-step cost, headless Chromium worker (`?bench=N`)
 
@@ -24,11 +24,11 @@ Dropped steps are steps the worker skipped to stay on wall clock.
 
 | zombies | mean us/step | p95 us/step (batch) | steps timed | dropped steps | render fps (software GL) | still walking |
 |---|---|---|---|---|---|---|
-| 1 | 91 | 135 | 995 | 0 | 10 | 1/1 |
-| 5 | 269 | 393 | 999 | 0 | 9 | 5/5 |
-| 10 | 518 | 785 | 979 | 0 | 8 | 10/10 |
-| 20 | 1012 | 1822 | 982 | 0 | 6 | 20/20 |
-| 30 | 1514 | 2626 | 963 | 0 | 4 | 30/30 |
+| 1 | 89 | 128 | 995 | 0 | 11 | 1/1 |
+| 5 | 277 | 405 | 982 | 0 | 9 | 5/5 |
+| 10 | 480 | 695 | 979 | 0 | 7 | 10/10 |
+| 20 | 1105 | 1730 | 983 | 0 | 5 | 20/20 |
+| 30 | 1756 | 3091 | 960 | 0 | 4 | 30/30 |
 
 ## Scenario checks (`npm test`)
 
