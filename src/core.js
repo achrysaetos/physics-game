@@ -54,7 +54,6 @@ export async function loadCore() {
     externalWrench: () => M._dw_zombie_external_wrench(),
     zombieMass: (i) => M._dw_zombie_mass(i),
     tune: (i, v) => M._dw_tune(i, v),
-    debug: () => Array.from(f32(M._dw_debug(), 16)),
     warnings: () => M._dw_warnings(),
     nonfinite: () => M._dw_nonfinite() !== 0,
     get ngeom() { return M._dw_ngeom(); },

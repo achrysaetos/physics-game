@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "clips.h"
+
 namespace {
 
 constexpr double kStandHeight = 1.27;
@@ -100,12 +102,11 @@ enum class Brain : int { Walk, Fallen, GettingUp, Crawl, Dead };
 
 // Balance and gait gains. Lengths in m, angles in rad.
 enum Tune : int {
-  kStepTime,      // nominal swing duration, s
+  kStepTime,      // nominal swing duration, s; the walk clip is time-scaled to it
   kStepOffset,    // foot lands this far behind the capture point, so the body keeps going
   kStepWidth,     // foot lands this far outside the capture point
   kSagCv,         // extra step length per m/s above the target speed
   kLatCv,         // extra step width per m/s of sideways COM velocity
-  kSwingHeight,   // foot clearance at mid-swing
   kStanceKnee,
   kPelvisPitch,   // pelvis forward lean held by the loaded hip(s)
   kHunch,         // abdomen flexion
@@ -126,7 +127,7 @@ enum Tune : int {
   kCrawlForce,    // N cap on that pull
   kCrawlKnee,     // knee flexion on all fours
   kArmStiff,      // arm PD stiffness on all fours relative to the table
-  kRollSign,
+  kGetUpStiff,    // muscle stiffness while tracking the get-up clip, relative to the table
   kTuneCount
 };
 
@@ -136,7 +137,6 @@ double tune[kTuneCount] = {
     0.1,   // kStepWidth
     0.1,   // kSagCv
     0.1,   // kLatCv
-    0.08,  // kSwingHeight
     -0.35, // kStanceKnee
     0.05,  // kPelvisPitch
     0.25,  // kHunch
@@ -157,7 +157,7 @@ double tune[kTuneCount] = {
     400,   // kCrawlForce
     1.8,   // kCrawlKnee
     3.0,   // kArmStiff
-    1,     // kRollSign
+    1.5,   // kGetUpStiff
 };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
@@ -195,6 +195,7 @@ struct Zombie {
   int rollSide;  // side lying lowest when a roll began, held until the chest faces down; -1 none
   double armQ[2][3];  // arm IK solution, warm start for the next step
   int falls, getups;
+  int attempts;  // get-up attempts since it last walked
 };
 
 // One muscle's command for this step: PD toward target plus a feedforward torque (N*m).
@@ -219,7 +220,6 @@ std::vector<float> geomInfo, pose, zombieState;
 int playerBody = -1;
 double player[3] = {0, 0, 0};
 char error[1024] = "";
-float debugOut[16];
 
 constexpr int kGeomInfoStride = 10;
 constexpr int kPoseStride = 7;
@@ -242,6 +242,8 @@ double limbStrength(const Zombie& z, Limb limb) {
 void enter(Zombie& z, Brain b) {
   if (b == Brain::Fallen && z.brain != Brain::Fallen) z.falls++;
   if (b == Brain::Walk && z.brain == Brain::GettingUp) z.getups++;
+  if (b == Brain::Walk) z.attempts = 0;
+  if (b == Brain::GettingUp) z.attempts++;
   z.brain = b;
   z.t = 0;
 }
@@ -389,8 +391,28 @@ void footCenter(const Zombie& z, int side, double c[3]) {
 
 // Hip to knee and knee to ankle pivot, and ankle pivot height above the sole.
 constexpr double kThigh = 0.38, kShin = 0.33, kAnkleHeight = 0.107;
+// One frame of a clip at time t (s), linearly interpolated; looped clips wrap.
+template <int N>
+void sampleClip(const float (&clip)[N][kClipWidth], double t, bool loop, double out[kClipWidth]) {
+  double f = t * kClipRate;
+  f = loop ? std::fmod(std::fmod(f, N) + N, N) : clamp(f, 0, N - 1);
+  const int i = (int)f, j = loop ? (i + 1) % N : std::min(i + 1, N - 1);
+  const double u = f - i;
+  for (int k = 0; k < kClipWidth; k++) out[k] = (1 - u) * clip[i][k] + u * clip[j][k];
+}
+// The get-up clip (CMU 140_04) lies on its back from kGetUpFrom, sits up, squats, and is on its
+// feet by kGetUpStood (s into the clip).
+constexpr double kGetUpFrom = 2.6, kGetUpStood = 6.6;
+constexpr double kGetUpEnd = (double)(sizeof(kClipGetUp) / sizeof(kClipGetUp[0])) / kClipRate;
+constexpr double kSupine = 0.7;     // chest normal's z component when lying on the back
+constexpr double kGetUpLegs = 0.5;  // weaker legs than this only crawl
+constexpr int kGetUpTries = 1;
+constexpr double kWalkCycle = (double)(sizeof(kClipWalk) / sizeof(kClipWalk[0])) / kClipRate;
+
 // Hip to sole at full stretch, and how far the COM sits above the hip joints.
 constexpr double kLegReach = 0.8, kHipBelowCom = 0.07;
+// Share of the swing by which the foot is over its landing spot.
+constexpr double kSwingReach = 0.7;
 
 // Joint angles that put the swing ankle pivot at world point `ankle`, solved in the pelvis frame
 // so a tilted pelvis is accounted for. Unreachable targets stretch the leg toward them.
@@ -416,7 +438,8 @@ void legIK(const Zombie& z, int side, const double ankle[3], double* hipX, doubl
 // leg(s), trunk orientation through the loaded hip(s), joint PD on top for posture. Standing
 // shares weight between both feet; stepping is SIMBICON (Yin, Loken, van de Panne 2007): the
 // swing thigh's world angle gets feedback from the COM's offset and velocity relative to the
-// stance foot, so a push that moves the COM puts the next foot under it.
+// stance foot, so a push that moves the COM puts the next foot under it. The motion-capture walk
+// cycle sets the stance knee, the swing foot's clearance and the abdomen's twist and lean.
 void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
   const double dt = m->opt.timestep;
   const double T = tune[kStepTime];
@@ -528,15 +551,29 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
   }
   if (g.stepping) {
     const int st = g.stance, sw = 1 - st;
-    const int oW = sw * kLegStride;
+    const int oW = sw * kLegStride, oS = st * kLegStride;
     const double phi = std::fmin(1, g.t / T);
+    // The clip's cycle starts at a right heel strike, so its first half has the right leg loaded.
+    double clip[kClipWidth];
+    sampleClip(kClipWalk, 0.5 * kWalkCycle * (st + phi), true, clip);
+    cmd[kKneeR + oS].target = clip[kKneeR + oS];
+    for (int a : {kAbdZ, kAbdX}) cmd[a].target += clip[a];
+    // Foot clearance as the clip has it: how much higher the swing ankle is than the stance one.
+    const auto drop = [&](int o) {
+      const double thigh = -clip[kHipYR + o], shin = thigh + clip[kKneeR + o];
+      return kThigh * std::cos(thigh) + kShin * std::cos(shin);
+    };
+    const double clearance = std::fmax(0, drop(oS) - drop(oW));
     const double land[2] = {z.com[0] + ch * sag - sh * lat, z.com[1] + sh * sag + ch * lat};
-    const double blend = phi * phi * (3 - 2 * phi);
+    // The foot gets over its landing spot before it descends, so an early touchdown still lands
+    // where balance needs it.
+    const double reach = std::fmin(1, phi / kSwingReach);
+    const double blend = reach * reach * (3 - 2 * reach);
     double ankle[3];
     for (int i = 0; i < 2; i++) ankle[i] = g.lift[i] + blend * (land[i] - g.lift[i]);
     ankle[0] -= 0.035 * ch;
     ankle[1] -= 0.035 * sh;
-    ankle[2] = kAnkleHeight + tune[kSwingHeight] * std::sin(mjPI * phi) - 0.03 * phi * phi;
+    ankle[2] = kAnkleHeight + clearance - 0.03 * phi * phi;
     double hipX, hipY, knee;
     legIK(z, sw, ankle, &hipX, &hipY, &knee);
     cmd[kHipXR + oW].target = hipX;
@@ -550,13 +587,6 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     const double sgnW = sw == 0 ? 1 : -1;
     cmd[kAnkYR + oW].target = jointPos(z, kKneeR + oW) - jointPos(z, kHipYR + oW) - s.pitch;
     cmd[kAnkXR + oW].target = -(sgnW * s.roll + jointPos(z, kHipXR + oW));
-    if (&z == &zombies[0]) {
-      const double dbg[] = {(double)st, phi, sag, lat, vSag, vLat, hipX, hipY, s.pitch, s.roll, knee, ankle[2], tau[kHipYR + st * kLegStride], (double)z.footDown[0], (double)z.footDown[1], z.com[2]};
-      for (int k = 0; k < 16; k++) debugOut[k] = (float)dbg[k];
-    }
-  } else if (&z == &zombies[0]) {
-    const double dbg[] = {-1, w[0], z.com[0] - mid[0], z.com[1] - mid[1], z.vel[0], z.vel[1], tau[kAnkYR], tau[kAnkYL], s.pitch, s.roll, tau[kHipYR], tau[kHipYL], tau[kKneeR], (double)z.footDown[0], (double)z.footDown[1], z.com[2]};
-    for (int k = 0; k < 16; k++) debugOut[k] = (float)dbg[k];
   }
   for (int a = 0; a < kActCount; a++) cmd[a].ff += tau[a];
 }
@@ -654,7 +684,7 @@ void crawl(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     // Flat on the back neither side is lower, so commit to one and keep it through the rocking.
     if (z.rollSide < 0) z.rollSide = -T[7] > 0 ? 1 : 0;
     const int low = z.rollSide, high = 1 - low;
-    const double across = (low == 1 ? 1 : -1) * tune[kRollSign];
+    const double across = low == 1 ? 1 : -1;
     const bool pull = std::fmod(z.t, kRollPeriod) > 0.4 * kRollPeriod;
     const double reach[3] = {pull ? 0.15 : 0.45, across * (pull ? 0.1 : 0.35), -0.05};
     armIK(z, high, reach);
@@ -733,6 +763,12 @@ void control(Zombie& z) {
       break;
     case Brain::Fallen:
       if (z.t > kSettleTime && mju_norm3(z.vel) < kSettleSpeed) {
+        // Lying on its back with working legs, it tries the mocap get-up; otherwise it crawls.
+        const double legs = std::fmin(z.strength[kKneeR], z.strength[kKneeL]);
+        if (d->xmat[9 * z.torso + 6] > kSupine && legs >= kGetUpLegs && z.attempts < kGetUpTries) {
+          enter(z, Brain::GettingUp);
+          break;
+        }
         enter(z, Brain::Crawl);
         for (int k = 0; k < 3; k++) {
           z.armQ[0][k] = jointPos(z, kSh1R + k);
@@ -741,6 +777,13 @@ void control(Zombie& z) {
       }
       break;
     case Brain::GettingUp:
+      if (kGetUpFrom + z.t > kGetUpStood && s.height > kFallHeight + 0.2 && s.tilt < kFallTilt) {
+        z.gait = {false, 0, 0, {0, 0}};
+        enter(z, Brain::Walk);
+      } else if (kGetUpFrom + z.t > kGetUpEnd) {
+        enter(z, Brain::Fallen);
+      }
+      break;
     case Brain::Crawl:
     case Brain::Dead:
       break;
@@ -757,9 +800,17 @@ void control(Zombie& z) {
     case Brain::Fallen:
       z.tone = 0.15;
       break;
-    case Brain::GettingUp:
-      z.tone = 0.3;
+    case Brain::GettingUp: {
+      z.tone = 1;
+      double clip[kClipWidth];
+      sampleClip(kClipGetUp, kGetUpFrom + z.t, false, clip);
+      for (int a = 0; a < kActCount; a++) {
+        cmd[a].target = clip[a];
+        cmd[a].kp *= tune[kGetUpStiff];
+        cmd[a].kd *= tune[kGetUpStiff];
+      }
       break;
+    }
     case Brain::Crawl:
       z.tone = 1;
       crawl(z, s, cmd);
@@ -882,6 +933,7 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   z.rollSide = -1;
   z.falls = 0;
   z.getups = 0;
+  z.attempts = 0;
 }
 
 // Call after mj_forward: drops the zombie so its soles touch the floor, and starts the COM
@@ -1146,7 +1198,6 @@ EMSCRIPTEN_KEEPALIVE void dw_tune(int i, double v) {
   if (i >= 0 && i < kTuneCount) tune[i] = v;
 }
 
-EMSCRIPTEN_KEEPALIVE const float* dw_debug() { return debugOut; }
 EMSCRIPTEN_KEEPALIVE const float* dw_last_hit() { return lastHit; }
 EMSCRIPTEN_KEEPALIVE int dw_ngeom() { return m->ngeom; }
 EMSCRIPTEN_KEEPALIVE int dw_nzombie() { return (int)zombies.size(); }
