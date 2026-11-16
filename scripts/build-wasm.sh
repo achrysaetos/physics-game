@@ -3,11 +3,11 @@
 set -euo pipefail
 
 MUJOCO_COMMIT=d80963ee85c2279737c2c1986e729211bc24bfba
-MUJOCO_SRC=${MUJOCO_SRC:-/home/claude/mujoco-physics}
-MUJOCO_LIB=${MUJOCO_LIB:-/home/claude/build-wasm/lib}
-EMSDK=${EMSDK:-/home/claude/emsdk}
-
 root=$(cd "$(dirname "$0")/.." && pwd)
+MUJOCO_SRC=$(cd "${MUJOCO_SRC:-$root/../mujoco-physics}" && pwd)
+MUJOCO_BUILD=${MUJOCO_BUILD:-$root/.build/mujoco-wasm}
+MUJOCO_LIB=$MUJOCO_BUILD/lib
+EMSDK=$(cd "${EMSDK:-$root/../emsdk}" && pwd)
 actual=$(git -C "$MUJOCO_SRC" rev-parse HEAD)
 if [[ "$actual" != "$MUJOCO_COMMIT" ]]; then
   echo "MuJoCo at $MUJOCO_SRC is $actual, expected $MUJOCO_COMMIT" >&2
@@ -16,6 +16,14 @@ fi
 
 # shellcheck disable=SC1091
 source "$EMSDK/emsdk_env.sh" >/dev/null 2>&1
+
+if [[ ! -f "$MUJOCO_LIB/libmujoco.a" ]]; then
+  flags="-O3 -msimd128 -flto -DNDEBUG"
+  emcmake cmake -S "$MUJOCO_SRC" -B "$MUJOCO_BUILD" -DCMAKE_BUILD_TYPE=Release \
+    -DMUJOCO_WASM_THREADS=OFF -DMUJOCO_BUILD_TESTS_WASM=OFF \
+    -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags"
+  cmake --build "$MUJOCO_BUILD" --target mujoco -j"$(nproc)"
+fi
 
 exports=$(grep -oE 'dw_[a-z_]*\(' "$root/core/deadweight.cc" | sort -u | sed 's/(//; s/^/_/' | paste -sd, -)
 

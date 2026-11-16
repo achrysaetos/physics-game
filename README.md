@@ -26,8 +26,9 @@ npm run screenshot   # headless Chromium screenshot to docs/m1-screenshot.png
 ## Layout
 
 - `core/deadweight.cc` is the game core: world assembly, zombie brain and controller, flat C ABI.
-- `wasm/` holds the committed build output. `npm run build:wasm` rebuilds it (needs emsdk and the
-  MuJoCo static libs; paths are at the top of `scripts/build-wasm.sh`).
+- `wasm/` holds the committed build output. `npm run build:wasm` rebuilds it. It expects emsdk 4.0.10 and a
+  checkout of mujoco-physics at the pinned commit as siblings of this repo (override with `EMSDK` and
+  `MUJOCO_SRC`), and builds the MuJoCo static libs into `.build/` on first run.
 - `src/core.js` wraps the ABI for both the worker and the Node tests.
 - `src/worker.js` steps physics at a fixed 5 ms to wall clock. `src/main.js` renders and handles input.
 - `assets/humanoid.xml` is MuJoCo's humanoid (Apache-2.0, see `assets/LICENSE.mujoco`), used as the
