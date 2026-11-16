@@ -11,24 +11,18 @@
 
 namespace {
 
-constexpr double kGravity = 9.81;
 constexpr double kStandHeight = 1.27;
-constexpr double kFallHeight = 0.85;
-constexpr double kFallTilt = 45.0 * mjPI / 180.0;
-constexpr double kUprightTilt = 20.0 * mjPI / 180.0;
-constexpr double kWalkSpeed = 0.75;
-constexpr double kStepHz = 1.1;
-constexpr double kLean = 0.12;
+constexpr double kFallHeight = 0.8;
+constexpr double kFallTilt = 55.0 * mjPI / 180.0;
 constexpr double kFlinchTau = 0.18;
 constexpr double kStaggerDecay = 0.7;
-constexpr double kSettleTime = 1.5;
+constexpr double kSettleTime = 1.0;
 constexpr double kSettleSpeed = 0.3;
-constexpr double kGetUpRamp = 1.5;
-constexpr double kGetUpTimeout = 4.5;
 
 enum Limb : int { kHead, kTorso, kLegR, kLegL, kArmR, kArmL, kLimbCount };
 
-// Order matches the humanoid's <actuator> block; gains are in ctrl units (ctrl = torque / gear).
+// Order matches the humanoid's <actuator> block. Right leg first, the left leg is the same block
+// shifted by kLegStride.
 enum Act : int {
   kAbdZ, kAbdY, kAbdX,
   kHipXR, kHipZR, kHipYR, kKneeR, kAnkYR, kAnkXR,
@@ -36,9 +30,11 @@ enum Act : int {
   kSh1R, kSh2R, kElbR, kSh1L, kSh2L, kElbL,
   kActCount
 };
+constexpr int kLegStride = kHipXL - kHipXR;
 
 // maxTorque is an adult male's peak joint torque in N*m, rounded from isometric dynamometry
 // (e.g. Anderson et al. 2007, J Biomech 40:3105); the motors can never exceed it.
+// kp (N*m/rad) and kd (N*m*s/rad) are the default muscle stiffness and damping.
 struct ActuatorSpec {
   const char* name;
   Limb limb;
@@ -47,17 +43,17 @@ struct ActuatorSpec {
 };
 
 constexpr ActuatorSpec kActuators[kActCount] = {
-    {"abdomen_z", kTorso, 4, 0.3, 60},         {"abdomen_y", kTorso, 6, 0.4, 200},
-    {"abdomen_x", kTorso, 6, 0.4, 150},        {"hip_x_right", kLegR, 6, 0.4, 150},
-    {"hip_z_right", kLegR, 4, 0.3, 60},        {"hip_y_right", kLegR, 5, 0.3, 220},
-    {"knee_right", kLegR, 6, 0.3, 200},        {"ankle_y_right", kLegR, 8, 0.3, 150},
-    {"ankle_x_right", kLegR, 6, 0.3, 40},      {"hip_x_left", kLegL, 6, 0.4, 150},
-    {"hip_z_left", kLegL, 4, 0.3, 60},         {"hip_y_left", kLegL, 5, 0.3, 220},
-    {"knee_left", kLegL, 6, 0.3, 200},         {"ankle_y_left", kLegL, 8, 0.3, 150},
-    {"ankle_x_left", kLegL, 6, 0.3, 40},       {"shoulder1_right", kArmR, 3, 0.15, 70},
-    {"shoulder2_right", kArmR, 3, 0.15, 70},   {"elbow_right", kArmR, 3, 0.15, 60},
-    {"shoulder1_left", kArmL, 3, 0.15, 70},    {"shoulder2_left", kArmL, 3, 0.15, 70},
-    {"elbow_left", kArmL, 3, 0.15, 60},
+    {"abdomen_z", kTorso, 150, 10, 60},        {"abdomen_y", kTorso, 500, 40, 200},
+    {"abdomen_x", kTorso, 400, 30, 150},       {"hip_x_right", kLegR, 400, 30, 150},
+    {"hip_z_right", kLegR, 150, 10, 60},       {"hip_y_right", kLegR, 500, 40, 220},
+    {"knee_right", kLegR, 450, 30, 200},       {"ankle_y_right", kLegR, 200, 15, 150},
+    {"ankle_x_right", kLegR, 100, 8, 40},      {"hip_x_left", kLegL, 400, 30, 150},
+    {"hip_z_left", kLegL, 150, 10, 60},        {"hip_y_left", kLegL, 500, 40, 220},
+    {"knee_left", kLegL, 450, 30, 200},        {"ankle_y_left", kLegL, 200, 15, 150},
+    {"ankle_x_left", kLegL, 100, 8, 40},       {"shoulder1_right", kArmR, 60, 4, 70},
+    {"shoulder2_right", kArmR, 60, 4, 70},     {"elbow_right", kArmR, 40, 3, 60},
+    {"shoulder1_left", kArmL, 60, 4, 70},      {"shoulder2_left", kArmL, 60, 4, 70},
+    {"elbow_left", kArmL, 40, 3, 60},
 };
 
 constexpr double kBodyMass = 75.0;
@@ -82,8 +78,8 @@ constexpr BodyLimb kBodyLimbs[] = {
 };
 
 // strengthMult permanently scales every actuator in the limb per hit. stagger is added per N*s of
-// impulse; a zombie goes down when its decaying stagger reaches 1, so it reels from single shots
-// and falls from a burst. flinch briefly drops the hit limb's motors so the impulse visibly throws it.
+// impulse; when the decaying stagger reaches 1 the zombie's muscles give out and it collapses.
+// flinch briefly drops the hit limb's motors, the involuntary startle a wound causes.
 struct LimbDamage {
   double strengthMult;
   double stagger;
@@ -100,30 +96,100 @@ constexpr LimbDamage kLimbDamage[kLimbCount] = {
     {0.5, 0.008, 1.0, false},    // left arm
 };
 
-enum class Brain : int { Walk, Fallen, GettingUp, Dead };
+enum class Brain : int { Walk, Fallen, GettingUp, Crawl, Dead };
+
+// Balance and gait gains. Lengths in m, angles in rad.
+enum Tune : int {
+  kStepTime,      // nominal swing duration, s
+  kStepOffset,    // foot lands this far behind the capture point, so the body keeps going
+  kStepWidth,     // foot lands this far outside the capture point
+  kSagCv,         // extra step length per m/s above the target speed
+  kLatCv,         // extra step width per m/s of sideways COM velocity
+  kSwingHeight,   // foot clearance at mid-swing
+  kStanceKnee,
+  kPelvisPitch,   // pelvis forward lean held by the loaded hip(s)
+  kHunch,         // abdomen flexion
+  kTrunkKp,       // N*m/rad of pelvis orientation error, delivered by the loaded hip(s)
+  kTrunkKd,
+  kSpeed,         // target walking speed, m/s
+  kSwingStiff,    // swing leg PD stiffness relative to the table
+  kStanceStiff,   // loaded leg PD stiffness relative to the table
+  kSpeedGain,     // virtual COM force per kg per m/s of speed error while stepping
+  kStandKp,       // virtual COM force per kg per m of offset from the feet while standing
+  kStandKd,
+  kComHeight,
+  kHeightKp,
+  kCaptureMargin, // capture point distance from the feet's midpoint that triggers a step
+  kTuneCount
+};
+
+double tune[kTuneCount] = {
+    0.3,   // kStepTime
+    0.08,  // kStepOffset
+    0.1,   // kStepWidth
+    0.1,   // kSagCv
+    0.1,   // kLatCv
+    0.08,  // kSwingHeight
+    -0.35, // kStanceKnee
+    0.05,  // kPelvisPitch
+    0.25,  // kHunch
+    500,   // kTrunkKp
+    50,    // kTrunkKd
+    0.6,   // kSpeed
+    1.0,   // kSwingStiff
+    0.3,   // kStanceStiff
+    2.0,   // kSpeedGain
+    9.0,   // kStandKp
+    6.0,   // kStandKd
+    0.83,  // kComHeight
+    60,    // kHeightKp
+    0.15,  // kCaptureMargin
+};
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
 enum StateField : int {
-  kSfBrain, kSfTime, kSfX, kSfY, kSfHeight, kSfSpeed, kSfTiltDeg, kSfBalance,
+  kSfBrain, kSfTime, kSfX, kSfY, kSfHeight, kSfSpeed, kSfTiltDeg, kSfTone,
   kSfLimbStrength,
   kSfFalls = kSfLimbStrength + kLimbCount, kSfGetUps,
   kSfStride = 16
 };
 static_assert(kSfGetUps < kSfStride, "state block overflow");
 
+struct Gait {
+  bool stepping;   // false: both feet planted
+  int stance;      // 0 right, 1 left
+  double t;        // time since the last foot switch
+  double lift[2];  // where the swing foot's sole center left the ground
+};
+
 struct Zombie {
-  int torso, pelvis;
+  int torso, pelvis, foot[2];
   int qpos, dof;
-  int jq[kActCount], jd[kActCount], act[kActCount];
+  int jnt[kActCount], jq[kActCount], jd[kActCount], act[kActCount];
   double strength[kActCount];
   double flinch[kLimbCount];
   double stagger;
   double mass;
   Brain brain;
   double t;
-  double phase;
-  double balance;
+  double tone;  // overall muscle activation, 0 limp to 1 fully driven
+  Gait gait;
+  bool footDown[2];
+  double com[3], vel[3];
+  double heading;
   int falls, getups;
+};
+
+// One muscle's command for this step: PD toward target plus a feedforward torque (N*m).
+struct Muscle {
+  double target, kp, kd, ff;
+};
+
+// What the brain sees of its own body, in world frame unless named otherwise.
+struct Sense {
+  double tilt, height;   // chest tilt from vertical and chest height
+  double pitch, roll;    // pelvis lean in the heading frame
+  double dist;           // to the player
 };
 
 constexpr int kZombieNv = 6 + kActCount;
@@ -131,11 +197,12 @@ constexpr int kZombieNv = 6 + kActCount;
 mjModel* m = nullptr;
 mjData* d = nullptr;
 std::vector<Zombie> zombies;
-std::vector<int> bodyZombie, bodyLimb;
+std::vector<int> bodyZombie, bodyLimb, bodyFoot;
 std::vector<float> geomInfo, pose, zombieState;
 int playerBody = -1;
 double player[3] = {0, 0, 0};
 char error[1024] = "";
+float debugOut[16];
 
 constexpr int kGeomInfoStride = 10;
 constexpr int kPoseStride = 7;
@@ -169,52 +236,24 @@ void yawQuat(double q[4], double yaw) {
   q[3] = std::sin(yaw / 2);
 }
 
-void standPose(double q[kActCount]) {
-  for (int a = 0; a < kActCount; a++) q[a] = 0;
-  for (int s = 0; s < 2; s++) {
-    int o = s * (kHipXL - kHipXR);
-    q[kHipYR + o] = -0.15;
-    q[kKneeR + o] = -0.25;
-    q[kAnkYR + o] = q[kKneeR + o] - q[kHipYR + o];
-  }
+double jointPos(const Zombie& z, int a) { return d->qpos[z.jq[a]]; }
+
+// torque = clamp(kp*(target - q) - kd*qdot + ff, -maxTorque, maxTorque), written as an affine
+// actuator so implicitfast integrates the damping term. Explicit kd chattered at dt = 5 ms.
+void drive(int act, const Muscle& mu, double maxTorque) {
+  const double gear = m->actuator_gear[6 * act];
+  m->actuator_gainprm[mjNGAIN * act] = mu.kp / gear;
+  m->actuator_biasprm[mjNBIAS * act] = mu.ff / gear;
+  m->actuator_biasprm[mjNBIAS * act + 1] = -mu.kp / (gear * gear);
+  m->actuator_biasprm[mjNBIAS * act + 2] = -mu.kd / (gear * gear);
+  m->actuator_forcerange[2 * act] = -maxTorque / gear;
+  m->actuator_forcerange[2 * act + 1] = maxTorque / gear;
+  d->ctrl[act] = mu.target;
 }
 
-void gaitPose(const Zombie& z, double q[kActCount]) {
-  standPose(q);
-  for (int s = 0; s < 2; s++) {
-    int o = s * (kHipXL - kHipXR);
-    double legStrength = limbStrength(z, s == 0 ? kLegR : kLegL);
-    double amp = 0.35 + 0.65 * legStrength;
-    double ph = z.phase + s * mjPI;
-    q[kHipYR + o] = -0.1 + 0.45 * amp * std::sin(ph);
-    q[kKneeR + o] = -0.15 - 0.9 * amp * std::fmax(0, -std::cos(ph));
-    q[kAnkYR + o] = clamp(q[kKneeR + o] - q[kHipYR + o], -0.8, 0.8);
-  }
-}
-
-// Arms reaching forward at shoulder height with a slight elbow bend (solved offline from the
-// humanoid's shoulder axes; the left side's mirrored axes take the same angles).
-void zombieArms(double q[kActCount]) {
-  q[kSh1R] = q[kSh1L] = -0.05;
-  q[kSh2R] = q[kSh2L] = 0.79;
-  q[kElbR] = q[kElbL] = -1.4;
-}
-
-// tau = gear * scale * clamp(kp*(target - q) - kd*qdot, -1, 1), written as an affine actuator bias
-// so implicitfast integrates the damping term. Explicit kd in ctrl chattered bang-bang at dt = 5 ms.
-void setServo(int act, const ActuatorSpec& s, double scale, double target) {
-  double gear = m->actuator_gear[6 * act];
-  m->actuator_gainprm[mjNGAIN * act] = scale * s.kp;
-  m->actuator_biasprm[mjNBIAS * act + 1] = -scale * s.kp / gear;
-  m->actuator_biasprm[mjNBIAS * act + 2] = -scale * s.kd / gear;
-  m->actuator_forcerange[2 * act] = -scale * s.maxTorque / gear;
-  m->actuator_forcerange[2 * act + 1] = scale * s.maxTorque / gear;
-  d->ctrl[act] = target;
-}
-
-// PD torque turning a body toward upright at the given heading and forward lean; scale is in kg.
-void uprightTorque(int body, double yaw, double lean, double scale, double torque[3]) {
-  double qYaw[4], qPitch[4], qDes[4], qInv[4], qErr[4], err[3];
+// Rotation vector taking body's orientation to upright at the given heading and forward lean.
+void orientationError(int body, double yaw, double lean, double err[3]) {
+  double qYaw[4], qPitch[4], qDes[4], qInv[4], qErr[4];
   const double pitchAxis[3] = {0, 1, 0};
   yawQuat(qYaw, yaw);
   mju_axisAngle2Quat(qPitch, pitchAxis, lean);
@@ -223,101 +262,348 @@ void uprightTorque(int body, double yaw, double lean, double scale, double torqu
   mju_mulQuat(qErr, qDes, qInv);
   if (qErr[0] < 0) mju_scl(qErr, qErr, -1, 4);
   mju_quat2Vel(err, qErr, 1);
-  err[2] *= 0.4;
-  const double* omega = d->cvel + 6 * body;
-  for (int i = 0; i < 3; i++) torque[i] = scale * clamp(12 * err[i] - 2 * omega[i], -15, 15);
+}
+
+// Solves A x = b for a 3x3 A given by columns.
+bool solve3(const double* c0, const double* c1, const double* c2, const double b[3], double x[3]) {
+  double c12[3], c20[3], c01[3];
+  mju_cross(c12, c1, c2);
+  mju_cross(c20, c2, c0);
+  mju_cross(c01, c0, c1);
+  double det = mju_dot3(c0, c12);
+  if (std::fabs(det) < 1e-6) return false;
+  x[0] = mju_dot3(b, c12) / det;
+  x[1] = mju_dot3(b, c20) / det;
+  x[2] = mju_dot3(b, c01) / det;
+  return true;
+}
+
+void restPose(Muscle cmd[kActCount]) {
+  for (int a = 0; a < kActCount; a++) cmd[a] = {0, kActuators[a].kp, kActuators[a].kd, 0};
+}
+
+// The zombie's standing posture: hunched trunk, soft knees, flat feet under a pelvis leaning
+// kPelvisPitch, arms reaching forward at shoulder height with a slight elbow bend (arm angles
+// solved offline from the humanoid's shoulder axes; the left side's mirrored axes take the same
+// angles).
+void standPose(double q[kActCount]) {
+  for (int a = 0; a < kActCount; a++) q[a] = 0;
+  q[kAbdY] = -tune[kHunch];
+  for (int o : {0, kLegStride}) {
+    q[kHipYR + o] = -0.1;
+    q[kKneeR + o] = tune[kStanceKnee];
+    q[kAnkYR + o] = q[kKneeR + o] - q[kHipYR + o] - tune[kPelvisPitch];
+  }
+  q[kSh1R] = q[kSh1L] = -0.05;
+  q[kSh2R] = q[kSh2L] = 0.79;
+  q[kElbR] = q[kElbL] = -1.4;
+}
+
+void posture(Muscle cmd[kActCount]) {
+  double q[kActCount];
+  standPose(q);
+  for (int a = 0; a < kActCount; a++) cmd[a].target = q[a];
+}
+
+Sense sense(Zombie& z) {
+  const double dt = m->opt.timestep;
+  const double* c = d->subtree_com + 3 * z.torso;
+  for (int i = 0; i < 3; i++) {
+    z.vel[i] = (c[i] - z.com[i]) / dt;
+    z.com[i] = c[i];
+  }
+  Sense s;
+  const double* R = d->xmat + 9 * z.torso;
+  s.tilt = std::acos(clamp(R[8], -1, 1));
+  s.height = d->xpos[3 * z.torso + 2];
+  double dx = player[0] - c[0], dy = player[1] - c[1];
+  s.dist = std::hypot(dx, dy);
+  if (s.dist > 0.6) z.heading = std::atan2(dy, dx);
+  const double* P = d->xmat + 9 * z.pelvis;
+  const double ch = std::cos(z.heading), sh = std::sin(z.heading);
+  double zx = ch * P[2] + sh * P[5], zy = -sh * P[2] + ch * P[5];
+  s.pitch = std::atan2(zx, P[8]);
+  s.roll = std::atan2(-zy, P[8]);
+  return s;
+}
+
+constexpr double kGravity = 9.81;
+
+bool inLeg(int a, int side) { return a >= kHipXR + side * kLegStride && a < kHipXR + (side + 1) * kLegStride; }
+
+// True when the joint's child subtree holds that foot, so the joint lies between the foot and
+// the rest of the body. The abdomen is on both paths because the torso is the tree root.
+bool onFootPath(int a, int side) { return a <= kAbdX || inLeg(a, side); }
+
+// Joint torque from a virtual force F at world point p acting on the part of the body that the
+// joint separates from the planted foot `side`; the ground pays for it through that foot.
+double virtualTorque(const Zombie& z, int a, int side, const double p[3], const double F[3]) {
+  const int j = z.jnt[a];
+  double r[3], moment[3];
+  mju_sub3(r, p, d->xanchor + 3 * j);
+  mju_cross(moment, r, F);
+  const double t = mju_dot3(d->xaxis + 3 * j, moment);
+  return onFootPath(a, side) ? -t : t;
+}
+
+// Torque that holds up whatever the joint carries when foot `side` is planted.
+double gravityTorque(const Zombie& z, int a, int side) {
+  const int b = m->jnt_bodyid[z.jnt[a]];
+  const double sub = m->body_subtreemass[b];
+  const double* csub = d->subtree_com + 3 * b;
+  double c[3], F[3] = {0, 0, 0};
+  if (onFootPath(a, side)) {
+    const double far = z.mass - sub;
+    for (int i = 0; i < 3; i++) c[i] = (z.mass * z.com[i] - sub * csub[i]) / far;
+    F[2] = far * kGravity;
+  } else {
+    mju_copy3(c, csub);
+    F[2] = sub * kGravity;
+  }
+  return virtualTorque(z, a, side, c, F);
+}
+
+// Center of the sole's support area, a little ahead of the ankle.
+void footCenter(const Zombie& z, int side, double c[3]) {
+  const double* R = d->xmat + 9 * z.foot[side];
+  const double* p = d->xpos + 3 * z.foot[side];
+  for (int i = 0; i < 3; i++) c[i] = p[i] + 0.035 * R[3 * i];
+}
+
+// Hip to knee and knee to ankle pivot, and ankle pivot height above the sole.
+constexpr double kThigh = 0.38, kShin = 0.33, kAnkleHeight = 0.107;
+// Hip to sole at full stretch, and how far the COM sits above the hip joints.
+constexpr double kLegReach = 0.8, kHipBelowCom = 0.07;
+
+// Joint angles that put the swing ankle pivot at world point `ankle`, solved in the pelvis frame
+// so a tilted pelvis is accounted for. Unreachable targets stretch the leg toward them.
+void legIK(const Zombie& z, int side, const double ankle[3], double* hipX, double* hipY, double* knee) {
+  const int o = side * kLegStride;
+  const double* hip = d->xanchor + 3 * z.jnt[kHipYR + o];
+  const double* R = d->xmat + 9 * z.pelvis;
+  double w[3], r[3];
+  mju_sub3(w, ankle, hip);
+  mju_mulMatTVec3(r, R, w);
+  const double sgn = side == 0 ? 1 : -1;
+  *hipX = sgn * std::atan2(r[1], -r[2]);
+  const double down = std::hypot(r[1], r[2]);
+  const double D = clamp(mju_norm3(r), 0.3, kThigh + kShin - 0.002);
+  const double interior = std::acos(clamp((kThigh * kThigh + kShin * kShin - D * D) / (2 * kThigh * kShin), -1, 1));
+  const double gamma = std::acos(clamp((kThigh * kThigh + D * D - kShin * kShin) / (2 * kThigh * D), -1, 1));
+  *knee = -(mjPI - interior);
+  *hipY = -(std::atan2(r[0], down) + gamma);
+}
+
+// Balance in the style of Coros, Beaudoin, van de Panne 2009 ("Generalized biped walking
+// control"): gravity compensation and a virtual force on the COM delivered through the loaded
+// leg(s), trunk orientation through the loaded hip(s), joint PD on top for posture. Standing
+// shares weight between both feet; stepping is SIMBICON (Yin, Loken, van de Panne 2007): the
+// swing thigh's world angle gets feedback from the COM's offset and velocity relative to the
+// stance foot, so a push that moves the COM puts the next foot under it.
+void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
+  const double dt = m->opt.timestep;
+  const double T = tune[kStepTime];
+  Gait& g = z.gait;
+  const double ch = std::cos(z.heading), sh = std::sin(z.heading);
+  const double vSag = ch * z.vel[0] + sh * z.vel[1], vLat = -sh * z.vel[0] + ch * z.vel[1];
+  double fc[2][3];
+  footCenter(z, 0, fc[0]);
+  footCenter(z, 1, fc[1]);
+
+  const double omega0 = std::sqrt(kGravity / std::fmax(0.5, z.com[2]));
+  double capture[2], mid[2];
+  for (int i = 0; i < 2; i++) {
+    capture[i] = z.com[i] + z.vel[i] / omega0;
+    mid[i] = 0.5 * (fc[0][i] + fc[1][i]);
+  }
+  const bool wantsToWalk = s.dist > 1.0;
+  const bool captureOutside = std::hypot(capture[0] - mid[0], capture[1] - mid[1]) > tune[kCaptureMargin];
+  if (!g.stepping && (wantsToWalk || captureOutside)) {
+    // Step with the foot carrying less weight; the other one is already loaded.
+    double ab[2] = {fc[1][0] - fc[0][0], fc[1][1] - fc[0][1]};
+    double u = ((capture[0] - fc[0][0]) * ab[0] + (capture[1] - fc[0][1]) * ab[1]) / std::fmax(1e-6, ab[0] * ab[0] + ab[1] * ab[1]);
+    g.stance = u > 0.5 ? 1 : 0;
+    g.stepping = true;
+    g.t = 0;
+    mju_copy(g.lift, fc[1 - g.stance], 2);
+  } else if (g.stepping) {
+    g.t += dt;
+    if ((z.footDown[1 - g.stance] && g.t > 0.5 * T) || g.t > 1.6 * T) {
+      g.stance = 1 - g.stance;
+      g.t = 0;
+      mju_copy(g.lift, fc[1 - g.stance], 2);
+      if (!wantsToWalk && !captureOutside && std::hypot(vSag, vLat) < 0.25) g.stepping = false;
+    }
+  }
+
+  double w[2];
+  if (g.stepping) {
+    w[g.stance] = 1;
+    w[1 - g.stance] = 0;
+  } else {
+    double ab[2] = {fc[1][0] - fc[0][0], fc[1][1] - fc[0][1]};
+    double u = ((z.com[0] - fc[0][0]) * ab[0] + (z.com[1] - fc[0][1]) * ab[1]) / std::fmax(1e-6, ab[0] * ab[0] + ab[1] * ab[1]);
+    w[1] = clamp(u, 0, 1);
+    w[0] = 1 - w[1];
+  }
+
+  // Virtual force on the COM: hold height, and either track walking speed or sit over the feet.
+  double F[3];
+  const double speed = wantsToWalk ? tune[kSpeed] : 0;
+  // Where the swing foot should land, relative to the COM in the heading frame: just behind the
+  // capture point to keep walking, outside it for the lateral sway.
+  const double outward = g.stance == 0 ? 1 : -1;
+  const double sag = vSag / omega0 - tune[kStepOffset] + tune[kSagCv] * (vSag - speed);
+  const double lat = vLat / omega0 + outward * tune[kStepWidth] + tune[kLatCv] * vLat;
+  // A long catching step needs the hips lower to reach; people lunge.
+  double height = tune[kComHeight];
+  if (g.stepping) height = std::fmin(height, std::sqrt(std::fmax(0, kLegReach * kLegReach - sag * sag - lat * lat)) + kHipBelowCom);
+  if (g.stepping) {
+    const double fSag = tune[kSpeedGain] * z.mass * (speed - vSag), fLat = -tune[kSpeedGain] * z.mass * vLat;
+    F[0] = ch * fSag - sh * fLat;
+    F[1] = sh * fSag + ch * fLat;
+  } else {
+    for (int i = 0; i < 2; i++) F[i] = z.mass * (tune[kStandKp] * (mid[i] - z.com[i]) - tune[kStandKd] * z.vel[i]);
+  }
+  F[2] = z.mass * (tune[kHeightKp] * (height - z.com[2]) - 2 * std::sqrt(tune[kHeightKp]) * z.vel[2]);
+
+  double tau[kActCount] = {0};
+  for (int side = 0; side < 2; side++) {
+    if (w[side] <= 0) continue;
+    for (int a = 0; a <= kAnkXL; a++) {
+      double t = gravityTorque(z, a, side);
+      if (inLeg(a, side)) t += virtualTorque(z, a, side, z.com, F);
+      tau[a] += w[side] * t;
+    }
+  }
+  for (int a = kSh1R; a < kActCount; a++) tau[a] = gravityTorque(z, a, 0);
+
+  double err[3], want[3];
+  orientationError(z.pelvis, z.heading, tune[kPelvisPitch], err);
+  const double* spin = d->cvel + 6 * z.pelvis;
+  for (int i = 0; i < 3; i++) want[i] = -(tune[kTrunkKp] * err[i] - tune[kTrunkKd] * spin[i]);
+  for (int side = 0; side < 2; side++) {
+    if (w[side] <= 0) continue;
+    const int o = side * kLegStride;
+    double hip[3];
+    if (!solve3(d->xaxis + 3 * z.jnt[kHipXR + o], d->xaxis + 3 * z.jnt[kHipZR + o], d->xaxis + 3 * z.jnt[kHipYR + o], want, hip)) continue;
+    tau[kHipXR + o] += w[side] * hip[0];
+    tau[kHipZR + o] += w[side] * hip[1];
+    tau[kHipYR + o] += w[side] * hip[2];
+  }
+
+  // A planted foot can only push its center of pressure to its toe or heel before it tips.
+  for (int side = 0; side < 2; side++) {
+    const int o = side * kLegStride;
+    const double load = w[side] * z.mass * kGravity;
+    tau[kAnkYR + o] = clamp(tau[kAnkYR + o], -0.08 * load, 0.13 * load);
+    tau[kAnkXR + o] = clamp(tau[kAnkXR + o], -0.05 * load, 0.05 * load);
+  }
+
+  for (int side = 0; side < 2; side++) {
+    const int o = side * kLegStride;
+    if (w[side] > 0) {
+      for (int a = kHipXR; a <= kAnkXR; a++) {
+        cmd[a + o].kp *= tune[kStanceStiff];
+        cmd[a + o].kd *= tune[kStanceStiff];
+      }
+    }
+  }
+  if (g.stepping) {
+    const int st = g.stance, sw = 1 - st;
+    const int oW = sw * kLegStride;
+    const double phi = std::fmin(1, g.t / T);
+    const double land[2] = {z.com[0] + ch * sag - sh * lat, z.com[1] + sh * sag + ch * lat};
+    const double blend = phi * phi * (3 - 2 * phi);
+    double ankle[3];
+    for (int i = 0; i < 2; i++) ankle[i] = g.lift[i] + blend * (land[i] - g.lift[i]);
+    ankle[0] -= 0.035 * ch;
+    ankle[1] -= 0.035 * sh;
+    ankle[2] = kAnkleHeight + tune[kSwingHeight] * std::sin(mjPI * phi) - 0.03 * phi * phi;
+    double hipX, hipY, knee;
+    legIK(z, sw, ankle, &hipX, &hipY, &knee);
+    cmd[kHipXR + oW].target = hipX;
+    cmd[kHipYR + oW].target = hipY;
+    cmd[kHipZR + oW].target = 0;
+    cmd[kKneeR + oW].target = knee;
+    for (int a = kHipXR; a <= kKneeR; a++) {
+      cmd[a + oW].kp *= tune[kSwingStiff];
+      cmd[a + oW].kd *= tune[kSwingStiff];
+    }
+    const double sgnW = sw == 0 ? 1 : -1;
+    cmd[kAnkYR + oW].target = jointPos(z, kKneeR + oW) - jointPos(z, kHipYR + oW) - s.pitch;
+    cmd[kAnkXR + oW].target = -(sgnW * s.roll + jointPos(z, kHipXR + oW));
+    if (&z == &zombies[0]) {
+      const double dbg[] = {(double)st, phi, sag, lat, vSag, vLat, hipX, hipY, s.pitch, s.roll, knee, ankle[2], tau[kHipYR + st * kLegStride], (double)z.footDown[0], (double)z.footDown[1], z.com[2]};
+      for (int k = 0; k < 16; k++) debugOut[k] = (float)dbg[k];
+    }
+  } else if (&z == &zombies[0]) {
+    const double dbg[] = {-1, w[0], z.com[0] - mid[0], z.com[1] - mid[1], z.vel[0], z.vel[1], tau[kAnkYR], tau[kAnkYL], s.pitch, s.roll, tau[kHipYR], tau[kHipYL], tau[kKneeR], (double)z.footDown[0], (double)z.footDown[1], z.com[2]};
+    for (int k = 0; k < 16; k++) debugOut[k] = (float)dbg[k];
+  }
+  for (int a = 0; a < kActCount; a++) cmd[a].ff += tau[a];
 }
 
 void control(Zombie& z) {
   const double dt = m->opt.timestep;
-  const double* R = d->xmat + 9 * z.torso;
-  const double* p = d->xpos + 3 * z.torso;
-  const double* v = d->qvel + z.dof;
-  const double tilt = std::acos(clamp(R[8], -1, 1));
-  const double speed = std::hypot(v[0], v[1]);
-  const double legs = std::fmin(limbStrength(z, kLegR), limbStrength(z, kLegL));
+  const Sense s = sense(z);
   z.t += dt;
   for (double& f : z.flinch) f *= std::exp(-dt / kFlinchTau);
   z.stagger = std::fmax(0, z.stagger - kStaggerDecay * dt);
-  const double reel = std::fmin(1, z.stagger);
 
+  const bool down = s.tilt > kFallTilt || s.height < kFallHeight;
   switch (z.brain) {
     case Brain::Walk:
-      if (tilt > kFallTilt || p[2] < kFallHeight) enter(z, Brain::Fallen);
+      if (down) enter(z, Brain::Fallen);
       break;
     case Brain::Fallen:
-      if (z.t > kSettleTime && speed < kSettleSpeed) enter(z, Brain::GettingUp);
+      if (z.t > kSettleTime && mju_norm3(z.vel) < kSettleSpeed) enter(z, Brain::Crawl);
       break;
     case Brain::GettingUp:
-      if (z.t > kGetUpRamp && tilt < kUprightTilt && p[2] > kStandHeight - 0.15) {
-        enter(z, Brain::Walk);
-      } else if (z.t > kGetUpTimeout) {
-        enter(z, Brain::Fallen);
-      }
-      break;
+    case Brain::Crawl:
     case Brain::Dead:
       break;
   }
 
-  double target[kActCount];
-  double gain = 1;
+  Muscle cmd[kActCount];
+  restPose(cmd);
   switch (z.brain) {
     case Brain::Walk:
-      z.phase = std::fmod(z.phase + 2 * mjPI * kStepHz * (0.5 + 0.5 * legs) * dt, 2 * mjPI);
-      z.balance = 1 - 0.7 * reel;
-      gaitPose(z, target);
+      z.tone = 1;
+      posture(cmd);
+      walk(z, s, cmd);
       break;
     case Brain::Fallen:
-      z.balance = 0;
-      gain = 0.15;
-      standPose(target);
+      z.tone = 0.15;
       break;
     case Brain::GettingUp:
-      z.balance = std::fmin(1, z.t / kGetUpRamp);
-      gain = 0.3 + 0.7 * z.balance;
-      standPose(target);
+    case Brain::Crawl:
+      z.tone = 0.3;
       break;
     case Brain::Dead:
-      z.balance = 0;
-      gain = 0;
-      standPose(target);
+      z.tone = 0;
       break;
   }
-  zombieArms(target);
 
   for (int a = 0; a < kActCount; a++) {
-    double limp = 1 - 0.85 * z.flinch[kActuators[a].limb];
-    setServo(z.act[a], kActuators[a], gain * z.strength[a] * limp, target[a]);
+    const double scale = z.tone * z.strength[a] * (1 - 0.85 * z.flinch[kActuators[a].limb]);
+    Muscle mu = cmd[a];
+    mu.kp *= scale;
+    mu.kd *= scale;
+    mu.ff *= scale;
+    drive(z.act[a], mu, scale * kActuators[a].maxTorque);
   }
+}
 
-  // Hand-of-god assist: external wrenches on torso and pelvis stand in for the balance and foot
-  // placement the procedural gait does not model. Scaled by balance, so a fallen zombie is a ragdoll.
-  double* xfTorso = d->xfrc_applied + 6 * z.torso;
-  double* xfPelvis = d->xfrc_applied + 6 * z.pelvis;
-  mju_zero(xfTorso, 6);
-  mju_zero(xfPelvis, 6);
-  if (z.balance <= 0) return;
-
-  const double mg = z.mass * kGravity;
-  double dx = player[0] - p[0], dy = player[1] - p[1];
-  double dist = std::hypot(dx, dy);
-  double vDes[2] = {0, 0};
-  if (z.brain == Brain::Walk && dist > 0.9) {
-    double s = kWalkSpeed * (0.35 + 0.65 * legs) * (1 - reel);
-    vDes[0] = s * dx / dist;
-    vDes[1] = s * dy / dist;
+// Marks which zombie feet touch anything that is not part of the same zombie.
+void senseFeet() {
+  for (Zombie& z : zombies) z.footDown[0] = z.footDown[1] = false;
+  for (int i = 0; i < d->ncon; i++) {
+    const int b1 = m->geom_bodyid[d->contact[i].geom[0]], b2 = m->geom_bodyid[d->contact[i].geom[1]];
+    if (bodyZombie[b1] == bodyZombie[b2]) continue;
+    if (bodyFoot[b1] >= 0) zombies[bodyZombie[b1]].footDown[bodyFoot[b1]] = true;
+    if (bodyFoot[b2] >= 0) zombies[bodyZombie[b2]].footDown[bodyFoot[b2]] = true;
   }
-  double f[3] = {z.mass * 4 * (vDes[0] - v[0]), z.mass * 4 * (vDes[1] - v[1]), 0};
-  double fn = std::hypot(f[0], f[1]), fmax = 0.35 * mg;
-  if (fn > fmax) mju_scl3(f, f, fmax / fn);
-  const bool rising = z.brain == Brain::GettingUp;
-  double lift = z.mass * (40 * (kStandHeight - p[2]) - 8 * v[2]) + (rising ? 0.9 : 0.3) * mg;
-  f[2] = clamp(lift, 0, (rising ? 1.3 : 0.5) * mg);
-  for (int i = 0; i < 3; i++) xfTorso[i] = xfPelvis[i] = 0.5 * z.balance * f[i];
-
-  double yaw = std::atan2(dy, dx);
-  uprightTorque(z.torso, yaw, kLean, z.balance * 0.6 * z.mass, xfTorso + 3);
-  uprightTorque(z.pelvis, yaw, 0, z.balance * 0.4 * z.mass, xfPelvis + 3);
 }
 
 void writeOutputs() {
@@ -332,15 +618,14 @@ void writeOutputs() {
     const Zombie& z = zombies[i];
     float* o = zombieState.data() + kSfStride * i;
     const double* p = d->xpos + 3 * z.torso;
-    const double* v = d->qvel + z.dof;
     o[kSfBrain] = (float)z.brain;
     o[kSfTime] = (float)z.t;
     o[kSfX] = (float)p[0];
     o[kSfY] = (float)p[1];
     o[kSfHeight] = (float)p[2];
-    o[kSfSpeed] = (float)std::hypot(v[0], v[1]);
+    o[kSfSpeed] = (float)std::hypot(z.vel[0], z.vel[1]);
     o[kSfTiltDeg] = (float)(std::acos(clamp(d->xmat[9 * z.torso + 8], -1, 1)) * 180 / mjPI);
-    o[kSfBalance] = (float)z.balance;
+    o[kSfTone] = (float)z.tone;
     for (int l = 0; l < kLimbCount; l++) o[kSfLimbStrength + l] = (float)limbStrength(z, (Limb)l);
     o[kSfFalls] = (float)z.falls;
     o[kSfGetUps] = (float)z.getups;
@@ -391,21 +676,37 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   double* q = d->qpos + z.qpos;
   q[0] = x;
   q[1] = y;
-  q[2] = kStandHeight + 0.02;
-  yawQuat(q + 3, yaw);
-  for (int a = 0; a < kActCount; a++) d->qpos[z.jq[a]] = m->qpos0[z.jq[a]];
+  q[2] = kStandHeight;
+  double qYaw[4], qPitch[4];
+  const double pitchAxis[3] = {0, 1, 0};
+  yawQuat(qYaw, yaw);
+  mju_axisAngle2Quat(qPitch, pitchAxis, tune[kHunch] + tune[kPelvisPitch]);
+  mju_mulQuat(q + 3, qYaw, qPitch);
+  double pose[kActCount];
+  standPose(pose);
+  for (int a = 0; a < kActCount; a++) d->qpos[z.jq[a]] = pose[a];
   mju_zero(d->qvel + z.dof, kZombieNv);
-  mju_zero(d->xfrc_applied + 6 * z.torso, 6);
-  mju_zero(d->xfrc_applied + 6 * z.pelvis, 6);
   for (double& s : z.strength) s = 1;
   for (double& f : z.flinch) f = 0;
   z.stagger = 0;
   z.brain = Brain::Walk;
   z.t = 0;
-  z.phase = 0;
-  z.balance = 1;
+  z.tone = 1;
+  z.gait = {false, 0, 0, {0, 0}};
+  z.heading = yaw;
   z.falls = 0;
   z.getups = 0;
+}
+
+// Call after mj_forward: drops the zombie so its soles touch the floor, and starts the COM
+// tracker at rest.
+void settle(Zombie& z) {
+  const double sole = std::fmin(d->xpos[3 * z.foot[0] + 2], d->xpos[3 * z.foot[1] + 2]) - 0.027;
+  d->qpos[z.qpos + 2] -= sole - 0.001;
+  mj_kinematics(m, d);
+  mj_comPos(m, d);
+  mju_copy3(z.com, d->subtree_com + 3 * z.torso);
+  mju_zero3(z.vel);
 }
 
 int resolve(const char* prefix, const char* name, mjtObj type) {
@@ -502,6 +803,7 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
   playerBody = mj_name2id(m, mjOBJ_BODY, "player");
   bodyZombie.assign(m->nbody, -1);
   bodyLimb.assign(m->nbody, -1);
+  bodyFoot.assign(m->nbody, -1);
   zombies.assign(nzombies, Zombie{});
   for (int i = 0; i < nzombies; i++) {
     Zombie& z = zombies[i];
@@ -509,15 +811,18 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
     std::snprintf(prefix, sizeof(prefix), "z%d_", i);
     z.torso = resolve(prefix, "torso", mjOBJ_BODY);
     z.pelvis = resolve(prefix, "pelvis", mjOBJ_BODY);
+    z.foot[0] = resolve(prefix, "foot_right", mjOBJ_BODY);
+    z.foot[1] = resolve(prefix, "foot_left", mjOBJ_BODY);
+    bodyFoot[z.foot[0]] = 0;
+    bodyFoot[z.foot[1]] = 1;
     z.qpos = m->jnt_qposadr[m->body_jntadr[z.torso]];
     z.dof = m->jnt_dofadr[m->body_jntadr[z.torso]];
     z.mass = m->body_subtreemass[z.torso];
     for (int a = 0; a < kActCount; a++) {
       z.act[a] = resolve(prefix, kActuators[a].name, mjOBJ_ACTUATOR);
-      int j = m->actuator_trnid[2 * z.act[a]];
-      z.jq[a] = m->jnt_qposadr[j];
-      z.jd[a] = m->jnt_dofadr[j];
-      z.strength[a] = 1;
+      z.jnt[a] = m->actuator_trnid[2 * z.act[a]];
+      z.jq[a] = m->jnt_qposadr[z.jnt[a]];
+      z.jd[a] = m->jnt_dofadr[z.jnt[a]];
       m->actuator_biastype[z.act[a]] = mjBIAS_AFFINE;
       m->actuator_ctrllimited[z.act[a]] = 0;
       m->actuator_forcelimited[z.act[a]] = 1;
@@ -527,9 +832,11 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
       bodyZombie[b] = i;
       bodyLimb[b] = bl.limb;
     }
-    z.brain = Brain::Walk;
-    z.balance = 1;
+    const double* q = m->qpos0 + z.qpos;
+    placeZombie(z, q[0], q[1], 2 * std::atan2(q[6], q[3]));
   }
+  mj_forward(m, d);
+  for (Zombie& z : zombies) settle(z);
   mj_forward(m, d);
 
   geomInfo.assign(kGeomInfoStride * m->ngeom, 0);
@@ -558,10 +865,13 @@ EMSCRIPTEN_KEEPALIVE void dw_set_player(double x, double y, double yaw) {
   yawQuat(d->mocap_quat + 4 * mocap, yaw);
 }
 
+// Split step so the controller reads this step's kinematics and contacts, not last step's.
 EMSCRIPTEN_KEEPALIVE void dw_step(int n) {
   for (int i = 0; i < n; i++) {
+    mj_step1(m, d);
+    senseFeet();
     for (Zombie& z : zombies) control(z);
-    mj_step(m, d);
+    mj_step2(m, d);
   }
   writeOutputs();
 }
@@ -598,7 +908,7 @@ EMSCRIPTEN_KEEPALIVE int dw_shoot(double ox, double oy, double oz, double dx, do
 }
 
 // Horizontal push on the nearest living zombie torso within range and in front of the player.
-// Returns the zombie index or -1.
+// Whether it falls is up to its stepping response. Returns the zombie index or -1.
 EMSCRIPTEN_KEEPALIVE int dw_shove(double impulse, double range) {
   double fx = std::cos(player[2]), fy = std::sin(player[2]);
   int best = -1;
@@ -617,14 +927,14 @@ EMSCRIPTEN_KEEPALIVE int dw_shove(double impulse, double range) {
   const Zombie& z = zombies[best];
   double j[3] = {impulse * fx, impulse * fy, 0.15 * impulse};
   applyImpulse(z.torso, d->xipos + 3 * z.torso, j);
-  hit(best, kTorso, impulse);
-  if (zombies[best].brain == Brain::Walk) enter(zombies[best], Brain::Fallen);
   writeOutputs();
   return best;
 }
 
 EMSCRIPTEN_KEEPALIVE void dw_respawn(int zi, double x, double y, double yaw) {
   placeZombie(zombies[zi], x, y, yaw);
+  mj_forward(m, d);
+  settle(zombies[zi]);
   mj_forward(m, d);
   writeOutputs();
 }
@@ -641,6 +951,12 @@ EMSCRIPTEN_KEEPALIVE double dw_zombie_external_wrench() {
 
 EMSCRIPTEN_KEEPALIVE double dw_zombie_mass(int zi) { return zombies[zi].mass; }
 
+// Dev lever: overrides one walking gain (see Tune) so tuning sweeps need no rebuild.
+EMSCRIPTEN_KEEPALIVE void dw_tune(int i, double v) {
+  if (i >= 0 && i < kTuneCount) tune[i] = v;
+}
+
+EMSCRIPTEN_KEEPALIVE const float* dw_debug() { return debugOut; }
 EMSCRIPTEN_KEEPALIVE const float* dw_last_hit() { return lastHit; }
 EMSCRIPTEN_KEEPALIVE int dw_ngeom() { return m->ngeom; }
 EMSCRIPTEN_KEEPALIVE int dw_nzombie() { return (int)zombies.size(); }
