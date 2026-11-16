@@ -2,9 +2,11 @@
 #include <emscripten/emscripten.h>
 #include <mujoco/mujoco.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -17,7 +19,8 @@ constexpr double kUprightTilt = 20.0 * mjPI / 180.0;
 constexpr double kWalkSpeed = 0.75;
 constexpr double kStepHz = 1.1;
 constexpr double kLean = 0.12;
-constexpr double kKnockdownImpulse = 12.0;
+constexpr double kFlinchTau = 0.18;
+constexpr double kStaggerDecay = 0.7;
 constexpr double kSettleTime = 1.5;
 constexpr double kSettleSpeed = 0.3;
 constexpr double kGetUpRamp = 1.5;
@@ -34,57 +37,67 @@ enum Act : int {
   kActCount
 };
 
+// maxTorque is an adult male's peak joint torque in N*m, rounded from isometric dynamometry
+// (e.g. Anderson et al. 2007, J Biomech 40:3105); the motors can never exceed it.
 struct ActuatorSpec {
   const char* name;
   Limb limb;
   double kp, kd;
+  double maxTorque;
 };
 
 constexpr ActuatorSpec kActuators[kActCount] = {
-    {"abdomen_z", kTorso, 4, 0.3},       {"abdomen_y", kTorso, 6, 0.4},
-    {"abdomen_x", kTorso, 6, 0.4},       {"hip_x_right", kLegR, 6, 0.4},
-    {"hip_z_right", kLegR, 4, 0.3},      {"hip_y_right", kLegR, 5, 0.3},
-    {"knee_right", kLegR, 6, 0.3},       {"ankle_y_right", kLegR, 8, 0.3},
-    {"ankle_x_right", kLegR, 6, 0.3},    {"hip_x_left", kLegL, 6, 0.4},
-    {"hip_z_left", kLegL, 4, 0.3},       {"hip_y_left", kLegL, 5, 0.3},
-    {"knee_left", kLegL, 6, 0.3},        {"ankle_y_left", kLegL, 8, 0.3},
-    {"ankle_x_left", kLegL, 6, 0.3},     {"shoulder1_right", kArmR, 3, 0.15},
-    {"shoulder2_right", kArmR, 3, 0.15}, {"elbow_right", kArmR, 3, 0.15},
-    {"shoulder1_left", kArmL, 3, 0.15},  {"shoulder2_left", kArmL, 3, 0.15},
-    {"elbow_left", kArmL, 3, 0.15},
+    {"abdomen_z", kTorso, 4, 0.3, 60},         {"abdomen_y", kTorso, 6, 0.4, 200},
+    {"abdomen_x", kTorso, 6, 0.4, 150},        {"hip_x_right", kLegR, 6, 0.4, 150},
+    {"hip_z_right", kLegR, 4, 0.3, 60},        {"hip_y_right", kLegR, 5, 0.3, 220},
+    {"knee_right", kLegR, 6, 0.3, 200},        {"ankle_y_right", kLegR, 8, 0.3, 150},
+    {"ankle_x_right", kLegR, 6, 0.3, 40},      {"hip_x_left", kLegL, 6, 0.4, 150},
+    {"hip_z_left", kLegL, 4, 0.3, 60},         {"hip_y_left", kLegL, 5, 0.3, 220},
+    {"knee_left", kLegL, 6, 0.3, 200},         {"ankle_y_left", kLegL, 8, 0.3, 150},
+    {"ankle_x_left", kLegL, 6, 0.3, 40},       {"shoulder1_right", kArmR, 3, 0.15, 70},
+    {"shoulder2_right", kArmR, 3, 0.15, 70},   {"elbow_right", kArmR, 3, 0.15, 60},
+    {"shoulder1_left", kArmL, 3, 0.15, 70},    {"shoulder2_left", kArmL, 3, 0.15, 70},
+    {"elbow_left", kArmL, 3, 0.15, 60},
 };
 
+constexpr double kBodyMass = 75.0;
+
+// massFraction is the segment's share of total body mass for an adult male (de Leva 1996,
+// J Biomech 29:1223); trunk thirds map to torso, waist_lower and pelvis.
 struct BodyLimb {
   const char* body;
   Limb limb;
+  double massFraction;
 };
 
 constexpr BodyLimb kBodyLimbs[] = {
-    {"torso", kTorso},           {"head", kHead},
-    {"waist_lower", kTorso},     {"pelvis", kTorso},
-    {"thigh_right", kLegR},      {"shin_right", kLegR},
-    {"foot_right", kLegR},       {"thigh_left", kLegL},
-    {"shin_left", kLegL},        {"foot_left", kLegL},
-    {"upper_arm_right", kArmR},  {"lower_arm_right", kArmR},
-    {"hand_right", kArmR},       {"upper_arm_left", kArmL},
-    {"lower_arm_left", kArmL},   {"hand_left", kArmL},
+    {"torso", kTorso, 0.1596},          {"head", kHead, 0.0694},
+    {"waist_lower", kTorso, 0.1633},    {"pelvis", kTorso, 0.1117},
+    {"thigh_right", kLegR, 0.1416},     {"shin_right", kLegR, 0.0433},
+    {"foot_right", kLegR, 0.0137},      {"thigh_left", kLegL, 0.1416},
+    {"shin_left", kLegL, 0.0433},       {"foot_left", kLegL, 0.0137},
+    {"upper_arm_right", kArmR, 0.0271}, {"lower_arm_right", kArmR, 0.0162},
+    {"hand_right", kArmR, 0.0061},      {"upper_arm_left", kArmL, 0.0271},
+    {"lower_arm_left", kArmL, 0.0162},  {"hand_left", kArmL, 0.0061},
 };
 
-// strengthMult scales every actuator in the limb per hit; knockdown weights the impulse that
-// counts toward the knockdown threshold (a shin hit shoves a leg, not the whole body).
+// strengthMult permanently scales every actuator in the limb per hit. stagger is added per N*s of
+// impulse; a zombie goes down when its decaying stagger reaches 1, so it reels from single shots
+// and falls from a burst. flinch briefly drops the hit limb's motors so the impulse visibly throws it.
 struct LimbDamage {
   double strengthMult;
-  double knockdown;
+  double stagger;
+  double flinch;
   bool lethal;
 };
 
 constexpr LimbDamage kLimbDamage[kLimbCount] = {
-    {0.0, 1.0, true},    // head
-    {0.85, 1.0, false},  // torso
-    {0.3, 0.4, false},   // right leg
-    {0.3, 0.4, false},   // left leg
-    {0.5, 0.3, false},   // right arm
-    {0.5, 0.3, false},   // left arm
+    {0.0, 0.0, 1.0, true},       // head
+    {0.85, 0.022, 0.9, false},   // torso
+    {0.3, 0.02, 1.0, false},     // right leg
+    {0.3, 0.02, 1.0, false},     // left leg
+    {0.5, 0.008, 1.0, false},    // right arm
+    {0.5, 0.008, 1.0, false},    // left arm
 };
 
 enum class Brain : int { Walk, Fallen, GettingUp, Dead };
@@ -103,6 +116,8 @@ struct Zombie {
   int qpos, dof;
   int jq[kActCount], jd[kActCount], act[kActCount];
   double strength[kActCount];
+  double flinch[kLimbCount];
+  double stagger;
   double mass;
   Brain brain;
   double t;
@@ -192,8 +207,8 @@ void setServo(int act, const ActuatorSpec& s, double scale, double target) {
   m->actuator_gainprm[mjNGAIN * act] = scale * s.kp;
   m->actuator_biasprm[mjNBIAS * act + 1] = -scale * s.kp / gear;
   m->actuator_biasprm[mjNBIAS * act + 2] = -scale * s.kd / gear;
-  m->actuator_forcerange[2 * act] = -scale;
-  m->actuator_forcerange[2 * act + 1] = scale;
+  m->actuator_forcerange[2 * act] = -scale * s.maxTorque / gear;
+  m->actuator_forcerange[2 * act + 1] = scale * s.maxTorque / gear;
   d->ctrl[act] = target;
 }
 
@@ -222,6 +237,9 @@ void control(Zombie& z) {
   const double speed = std::hypot(v[0], v[1]);
   const double legs = std::fmin(limbStrength(z, kLegR), limbStrength(z, kLegL));
   z.t += dt;
+  for (double& f : z.flinch) f *= std::exp(-dt / kFlinchTau);
+  z.stagger = std::fmax(0, z.stagger - kStaggerDecay * dt);
+  const double reel = std::fmin(1, z.stagger);
 
   switch (z.brain) {
     case Brain::Walk:
@@ -246,7 +264,7 @@ void control(Zombie& z) {
   switch (z.brain) {
     case Brain::Walk:
       z.phase = std::fmod(z.phase + 2 * mjPI * kStepHz * (0.5 + 0.5 * legs) * dt, 2 * mjPI);
-      z.balance = 1;
+      z.balance = 1 - 0.7 * reel;
       gaitPose(z, target);
       break;
     case Brain::Fallen:
@@ -267,7 +285,10 @@ void control(Zombie& z) {
   }
   zombieArms(target);
 
-  for (int a = 0; a < kActCount; a++) setServo(z.act[a], kActuators[a], gain * z.strength[a], target[a]);
+  for (int a = 0; a < kActCount; a++) {
+    double limp = 1 - 0.85 * z.flinch[kActuators[a].limb];
+    setServo(z.act[a], kActuators[a], gain * z.strength[a] * limp, target[a]);
+  }
 
   // Hand-of-god assist: external wrenches on torso and pelvis stand in for the balance and foot
   // placement the procedural gait does not model. Scaled by balance, so a fallen zombie is a ragdoll.
@@ -282,7 +303,7 @@ void control(Zombie& z) {
   double dist = std::hypot(dx, dy);
   double vDes[2] = {0, 0};
   if (z.brain == Brain::Walk && dist > 0.9) {
-    double s = kWalkSpeed * (0.35 + 0.65 * legs);
+    double s = kWalkSpeed * (0.35 + 0.65 * legs) * (1 - reel);
     vDes[0] = s * dx / dist;
     vDes[1] = s * dy / dist;
   }
@@ -340,22 +361,31 @@ void applyImpulse(int body, const double point[3], const double impulse[3]) {
   mj_freeStack(d);
 }
 
-void hit(int zi, Limb limb, double impulseMag) {
+enum HitFlag : int { kHitZombie = 1, kHitKilled = 2, kHitKnockdown = 4 };
+
+int hit(int zi, Limb limb, double impulseMag) {
   Zombie& z = zombies[zi];
-  if (z.brain == Brain::Dead) return;
+  if (z.brain == Brain::Dead) return kHitZombie;
   const LimbDamage& dmg = kLimbDamage[limb];
+  z.flinch[limb] = std::fmax(z.flinch[limb], dmg.flinch);
   if (dmg.lethal) {
     for (double& s : z.strength) s = 0;
     enter(z, Brain::Dead);
-    return;
+    return kHitZombie | kHitKilled;
   }
   for (int a = 0; a < kActCount; a++) {
     if (kActuators[a].limb == limb) z.strength[a] *= dmg.strengthMult;
   }
-  if (impulseMag * dmg.knockdown >= kKnockdownImpulse && z.brain != Brain::Fallen) {
+  z.stagger += impulseMag * dmg.stagger;
+  if (z.stagger >= 1 && z.brain == Brain::Walk) {
     enter(z, Brain::Fallen);
+    return kHitZombie | kHitKnockdown;
   }
+  return kHitZombie;
 }
+
+// Last shot, read by JS after dw_shoot: point[3], normal[3], body, zombie, limb, HitFlag bits.
+float lastHit[10];
 
 void placeZombie(Zombie& z, double x, double y, double yaw) {
   double* q = d->qpos + z.qpos;
@@ -368,6 +398,8 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   mju_zero(d->xfrc_applied + 6 * z.torso, 6);
   mju_zero(d->xfrc_applied + 6 * z.pelvis, 6);
   for (double& s : z.strength) s = 1;
+  for (double& f : z.flinch) f = 0;
+  z.stagger = 0;
   z.brain = Brain::Walk;
   z.t = 0;
   z.phase = 0;
@@ -380,6 +412,28 @@ int resolve(const char* prefix, const char* name, mjtObj type) {
   char full[128];
   std::snprintf(full, sizeof(full), "%s%s", prefix, name);
   return mj_name2id(m, type, full);
+}
+
+// Rescales each segment's geom density so segment masses follow kBodyLimbs; geometry and the
+// shape of each inertia tensor are unchanged.
+bool scaleToHumanMass(mjSpec* body) {
+  mjModel* ref = mj_compile(body, nullptr);
+  if (!ref) {
+    std::snprintf(error, sizeof(error), "humanoid compile failed: %s", mjs_getError(body));
+    return false;
+  }
+  for (mjsElement* el = mjs_firstElement(body, mjOBJ_GEOM); el; el = mjs_nextElement(body, el)) {
+    mjsGeom* geom = mjs_asGeom(el);
+    mjsBody* parent = mjs_getParent(el);
+    const std::string& name = *static_cast<std::string*>(mjs_getName(parent->element));
+    for (const BodyLimb& bl : kBodyLimbs) {
+      if (name != bl.body) continue;
+      int b = mj_name2id(ref, mjOBJ_BODY, bl.body);
+      geom->density *= bl.massFraction * kBodyMass / ref->body_mass[b];
+    }
+  }
+  mj_deleteModel(ref);
+  return true;
 }
 
 void destroy() {
@@ -413,6 +467,11 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
     std::memcpy(skin->rgba, rgba, sizeof(rgba));
   }
   while (mjsElement* key = mjs_firstElement(body, mjOBJ_KEY)) mjs_delete(body, key);
+  if (!scaleToHumanMass(body)) {
+    mj_deleteSpec(world);
+    mj_deleteSpec(body);
+    return -1;
+  }
 
   mjs_setDeepCopy(world, 1);
   mjsBody* worldBody = mjs_findBody(world, "world");
@@ -510,18 +569,30 @@ EMSCRIPTEN_KEEPALIVE void dw_step(int n) {
 // Hitscan; returns the hit body id or -1. Walls and crates stop the ray.
 EMSCRIPTEN_KEEPALIVE int dw_shoot(double ox, double oy, double oz, double dx, double dy, double dz,
                                   double impulse) {
-  double origin[3] = {ox, oy, oz}, dir[3] = {dx, dy, dz};
+  double origin[3] = {ox, oy, oz}, dir[3] = {dx, dy, dz}, normal[3] = {0, 0, 1};
   mju_normalize3(dir);
   int geom = -1;
-  double dist = mj_ray(m, d, origin, dir, nullptr, 1, playerBody, &geom, nullptr);
+  double dist = mj_ray(m, d, origin, dir, nullptr, 1, playerBody, &geom, normal);
+  std::fill(lastHit, lastHit + 10, -1.0f);
   if (geom < 0) return -1;
   int b = m->geom_bodyid[geom];
-  if (m->body_weldid[b] == 0) return b;
-  double point[3], j[3];
+  double point[3];
   mju_addScl3(point, origin, dir, dist);
+  for (int i = 0; i < 3; i++) {
+    lastHit[i] = (float)point[i];
+    lastHit[3 + i] = (float)normal[i];
+  }
+  lastHit[6] = (float)b;
+  lastHit[9] = 0;
+  if (m->body_weldid[b] == 0) return b;
+  double j[3];
   mju_scl3(j, dir, impulse);
   applyImpulse(b, point, j);
-  if (bodyZombie[b] >= 0) hit(bodyZombie[b], (Limb)bodyLimb[b], impulse);
+  if (bodyZombie[b] >= 0) {
+    lastHit[7] = (float)bodyZombie[b];
+    lastHit[8] = (float)bodyLimb[b];
+    lastHit[9] = (float)hit(bodyZombie[b], (Limb)bodyLimb[b], impulse);
+  }
   writeOutputs();
   return b;
 }
@@ -547,6 +618,7 @@ EMSCRIPTEN_KEEPALIVE int dw_shove(double impulse, double range) {
   double j[3] = {impulse * fx, impulse * fy, 0.15 * impulse};
   applyImpulse(z.torso, d->xipos + 3 * z.torso, j);
   hit(best, kTorso, impulse);
+  if (zombies[best].brain == Brain::Walk) enter(zombies[best], Brain::Fallen);
   writeOutputs();
   return best;
 }
@@ -557,6 +629,19 @@ EMSCRIPTEN_KEEPALIVE void dw_respawn(int zi, double x, double y, double yaw) {
   writeOutputs();
 }
 
+// Largest external force or torque on any zombie body this step; nonzero means a hidden hand.
+EMSCRIPTEN_KEEPALIVE double dw_zombie_external_wrench() {
+  double worst = 0;
+  for (int b = 0; b < m->nbody; b++) {
+    if (bodyZombie[b] < 0) continue;
+    for (int i = 0; i < 6; i++) worst = std::fmax(worst, std::fabs(d->xfrc_applied[6 * b + i]));
+  }
+  return worst;
+}
+
+EMSCRIPTEN_KEEPALIVE double dw_zombie_mass(int zi) { return zombies[zi].mass; }
+
+EMSCRIPTEN_KEEPALIVE const float* dw_last_hit() { return lastHit; }
 EMSCRIPTEN_KEEPALIVE int dw_ngeom() { return m->ngeom; }
 EMSCRIPTEN_KEEPALIVE int dw_nzombie() { return (int)zombies.size(); }
 EMSCRIPTEN_KEEPALIVE int dw_geom_info_stride() { return kGeomInfoStride; }

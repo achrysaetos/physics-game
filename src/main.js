@@ -70,7 +70,10 @@ const hud = document.getElementById('hud');
 const fps = { frames: 0, last: performance.now(), value: 0 };
 let lastEvent = '';
 
-window.__dw = { ready: false, backend, bench, player, stats: null, zombies: [], resetStats: () => worker.postMessage({ type: 'resetStats' }) };
+window.__dw = { ready: false, backend, bench, player, stats: null, zombies: [], resetStats: () => worker.postMessage({ type: 'resetStats' }),
+  shootBody: (name, impulse) => worker.postMessage({ type: 'shootBody', name, impulse, origin: [player.x, player.y, EYE_HEIGHT] }),
+  shove: () => worker.postMessage({ type: 'shove' }),
+  respawn: (x, y, yaw) => worker.postMessage({ type: 'respawn', zombie: 0, x, y, yaw }) };
 
 worker.onmessage = ({ data }) => {
   switch (data.type) {

@@ -1,12 +1,17 @@
 import createModule from '../wasm/deadweight.mjs';
 
-export const GUN_IMPULSE = 20;
+// Projectile momentum in N*s (mass * muzzle velocity): 9mm 124 gr at 360 m/s, and nine 00-buck
+// pellets at 400 m/s for a 12-gauge.
+export const PISTOL_IMPULSE = 0.008 * 360;
+export const SHOTGUN_IMPULSE = 9 * 0.0035 * 400;
+export const GUN_IMPULSE = PISTOL_IMPULSE;
 export const SHOVE_IMPULSE = 35;
 export const SHOVE_RANGE = 1.6;
 export const EYE_HEIGHT = 1.6;
 export const DT = 0.005;
 
 export const Brain = Object.freeze(['Walk', 'Fallen', 'GettingUp', 'Dead']);
+export const HitFlag = Object.freeze({ zombie: 1, killed: 2, knockdown: 4 });
 export const Limbs = Object.freeze(['head', 'torso', 'legR', 'legL', 'armR', 'armL']);
 
 // Mirrors StateField in core/deadweight.cc.
@@ -34,6 +39,10 @@ export async function loadCore() {
     setPlayer: (x, y, yaw) => M._dw_set_player(x, y, yaw),
     step: (n) => M._dw_step(n),
     shoot: (o, d, impulse) => M._dw_shoot(o[0], o[1], o[2], d[0], d[1], d[2], impulse),
+    lastHit() {
+      const h = f32(M._dw_last_hit(), 10);
+      return { point: [h[0], h[1], h[2]], normal: [h[3], h[4], h[5]], body: h[6], zombie: h[7], limb: h[8], flags: h[9] };
+    },
     shove: (impulse, range) => M._dw_shove(impulse, range),
     respawn: (i, x, y, yaw) => M._dw_respawn(i, x, y, yaw),
     bodyId: (name) => withString(name, (p) => M._dw_body_id(p)),
@@ -42,6 +51,8 @@ export async function loadCore() {
       return Array.from(M.HEAPF64.subarray(base, base + 3));
     },
     time: () => M._dw_time(),
+    externalWrench: () => M._dw_zombie_external_wrench(),
+    zombieMass: (i) => M._dw_zombie_mass(i),
     warnings: () => M._dw_warnings(),
     nonfinite: () => M._dw_nonfinite() !== 0,
     get ngeom() { return M._dw_ngeom(); },

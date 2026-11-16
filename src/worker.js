@@ -20,7 +20,11 @@ function stats() {
 function applyAction(a) {
   switch (a.type) {
     case 'player': core.setPlayer(a.x, a.y, a.yaw); break;
-    case 'shoot': return { type: 'hit', body: core.shoot(a.origin, a.dir, GUN_IMPULSE) };
+    case 'shoot': return { type: 'hit', body: core.shoot(a.origin, a.dir, a.impulse ?? GUN_IMPULSE) };
+    case 'shootBody': {
+      const t = core.bodyPos(core.bodyId(`z${a.zombie ?? 0}_${a.name}`));
+      return { type: 'hit', body: core.shoot(a.origin, t.map((v, k) => v - a.origin[k]), a.impulse ?? GUN_IMPULSE) };
+    }
     case 'shove': return { type: 'shoved', zombie: core.shove(SHOVE_IMPULSE, SHOVE_RANGE) };
     case 'respawn': core.respawn(a.zombie, a.x, a.y, a.yaw); break;
   }
