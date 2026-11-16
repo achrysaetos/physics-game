@@ -1,0 +1,32 @@
+<mujoco model="dead-weight-arena">
+  <option timestep="0.005" integrator="implicitfast"/>
+  <visual><map zfar="30"/></visual>
+
+  <default>
+    <default class="wall">
+      <geom type="box" rgba="0.42 0.40 0.38 1" condim="3" friction="0.8"/>
+    </default>
+    <default class="crate">
+      <geom type="box" rgba="0.55 0.40 0.22 1" condim="3" friction="0.8" density="300"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <geom name="floor" type="plane" size="20 20 0.1" rgba="0.22 0.24 0.22 1" condim="3"/>
+
+    <geom name="wall_n" class="wall" pos="0 16 1.5" size="16 0.25 1.5"/>
+    <geom name="wall_s" class="wall" pos="0 -16 1.5" size="16 0.25 1.5"/>
+    <geom name="wall_e" class="wall" pos="16 0 1.5" size="0.25 16 1.5"/>
+    <geom name="wall_w" class="wall" pos="-16 0 1.5" size="0.25 16 1.5"/>
+    <geom name="barrier_a" class="wall" pos="3 4.5 0.6" size="2 0.2 0.6" euler="0 0 20"/>
+    <geom name="barrier_b" class="wall" pos="-4 -3 0.6" size="0.2 2.5 0.6"/>
+
+    <body name="crate_a" pos="2.5 -3 0.35"><freejoint/><geom class="crate" size="0.35 0.35 0.35"/></body>
+    <body name="crate_b" pos="-2.5 3 0.3"><freejoint/><geom class="crate" size="0.3 0.3 0.3"/></body>
+    <body name="crate_c" pos="-2.5 3 0.9"><freejoint/><geom class="crate" size="0.3 0.3 0.3"/></body>
+
+    <body name="player" mocap="true" pos="0 0 0.9">
+      <geom name="player" type="capsule" size="0.3 0.6" group="3" rgba="0.2 0.4 0.9 1" condim="3"/>
+    </body>
+  </worldbody>
+</mujoco>
