@@ -89,7 +89,7 @@ struct LimbDamage {
 };
 
 constexpr LimbDamage kLimbDamage[kLimbCount] = {
-    {1.0, 0.0, 0.0, true},       // head
+    {0.0, 0.0, 0.0, true},       // head
     {0.85, 0.12, 0.35, false},   // torso
     {0.6, 0.06, 0.3, false},     // right leg
     {0.6, 0.06, 0.3, false},     // left leg
@@ -256,7 +256,7 @@ struct Intent {
   double hunch;      // abdomen flexion, rad
   double height;     // COM height, m
   double drift[2];   // world velocity added to the walk, m/s
-  double spare[2];   // per leg, 0 normal to 1 cannot bear weight
+  double spare[2];   // per leg, 0 normal to 1 favored as much as it can be
   Arm arm[2];
   double hand[2][3]; // world target for a Guard, Clutch or Brace hand
   double writhe;     // 0 still to 1 thrashing, on the ground
@@ -499,8 +499,8 @@ void legIK(const Zombie& z, int side, const double ankle[3], double* hipX, doubl
 // cycle sets the stance knee and the swing foot's clearance.
 void walk(Zombie& z, const Sense& s, const Intent& in, Muscle cmd[kActCount]) {
   const double dt = m->opt.timestep;
-  Gait& g = z.gait;
   const double T = tune[kStepTime];
+  Gait& g = z.gait;
   const double ch = std::cos(z.heading), sh = std::sin(z.heading);
   const double vSag = ch * z.vel[0] + sh * z.vel[1], vLat = -sh * z.vel[0] + ch * z.vel[1];
   double fc[2][3];
@@ -815,9 +815,9 @@ void crawl(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
   }
 }
 
-// ---- Pain behavior. Reflexes read the wounds and write an Intent; nothing here pushes the body
-// except through the joint motors. In the spirit of NaturalMotion's behavior layer: each reflex is
-// a small rule that sets goals and joint targets, and several run at once.
+// Pain behavior. Reflexes read the wounds and write an Intent; nothing here pushes the body except
+// through the joint motors. In the spirit of NaturalMotion's behavior layer: each reflex is a small
+// rule that sets goals and joint targets, and several run at once.
 
 void woundPoint(const Wound& w, double p[3], double n[3]) {
   const double* R = d->xmat + 9 * w.body;
@@ -834,12 +834,13 @@ double limbPain(const Zombie& z, Limb limb) {
   return sum;
 }
 
-double totalPain(const Zombie& z) {
+// 0 to 1: how hard it writhes on the ground, and how long it lies there before trying to move on.
+double anguish(const Zombie& z) {
   double sum = 0;
   for (const Wound& w : z.wounds) {
     if (w.body >= 0) sum += w.pain;
   }
-  return sum;
+  return sum / (1 + sum);
 }
 
 // Share of muscle force left after all the pain it has taken: blood loss and shock, not healed.
@@ -904,11 +905,8 @@ void brace(Zombie& z, const Sense&, Intent& in) {
   }
 }
 
-// On the ground it curls up and rocks while the pain is fresh, weaker with every wound.
-void writhe(Zombie& z, const Sense&, Intent& in) {
-  const double p = totalPain(z);
-  in.writhe = vitality(z) * p / (1 + p);
-}
+// On the ground it curls up and rocks while the pain is fresh.
+void writhe(Zombie& z, const Sense&, Intent& in) { in.writhe = anguish(z); }
 
 // A free hand goes to the worst wound it can reach and presses on it while it hurts. A hand never
 // clutches its own arm, and a hand already on a wound stays there. While a wound is fresh and bad,
@@ -1081,7 +1079,7 @@ void control(Zombie& z) {
       break;
     case Brain::Fallen:
       // It lies writhing for a while before it tries anything.
-      if (z.t > kSettleTime + 3 * vitality(z) * totalPain(z) / (1 + totalPain(z)) && mju_norm3(z.vel) < kSettleSpeed) {
+      if (z.t > kSettleTime + 3 * anguish(z) && mju_norm3(z.vel) < kSettleSpeed) {
         // Lying on its back with working legs, it tries the mocap get-up; otherwise it crawls.
         const double legs = std::fmin(z.strength[kKneeR], z.strength[kKneeL]);
         if (d->xmat[9 * z.torso + 6] > kSupine && legs >= kGetUpLegs && z.attempts < kGetUpTries) {
@@ -1123,7 +1121,7 @@ void control(Zombie& z) {
       arms(z, in, cmd);
       break;
     case Brain::Fallen:
-      z.tone = 1;
+      z.tone = vitality(z);
       fallen(z, in, cmd);
       arms(z, in, cmd);
       break;
