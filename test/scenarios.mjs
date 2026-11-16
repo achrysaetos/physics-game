@@ -1,0 +1,172 @@
+import { makeWorld } from './world.mjs';
+import { DT, EYE_HEIGHT, GUN_IMPULSE, SHOVE_IMPULSE, SHOVE_RANGE } from '../src/core.js';
+
+const core = await makeWorld(1);
+const results = [];
+const check = (name, ok, detail) => {
+  results.push(ok);
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}  ${detail}`);
+};
+const fmt = (x, d = 2) => Number(x).toFixed(d);
+
+function reset(x = 6, y = 0) {
+  core.setPlayer(0, 0, 0);
+  core.respawn(0, x, y, Math.atan2(-y, -x));
+}
+
+// Steps for `seconds`, calling onStep(t) every step with the zombie snapshot; returns the trace.
+function run(seconds, onStep) {
+  const trace = [];
+  const n = Math.round(seconds / DT);
+  for (let i = 0; i < n; i++) {
+    core.step(1);
+    const z = core.zombie(0);
+    trace.push(z);
+    onStep?.(z, i * DT);
+  }
+  return trace;
+}
+
+// Body frames sit at the proximal joint, so `drop` aims further down the limb.
+function shootBody(name, drop = 0) {
+  const target = core.bodyPos(core.bodyId(`z0_${name}`));
+  target[2] -= drop;
+  const origin = [0, 0, EYE_HEIGHT];
+  const dir = target.map((v, k) => v - origin[k]);
+  return core.shoot(origin, dir, GUN_IMPULSE);
+}
+
+function timeUntil(trace, pred) {
+  const i = trace.findIndex(pred);
+  return i < 0 ? Infinity : (i + 1) * DT;
+}
+
+function meanSpeed(trace) {
+  const a = trace[0], b = trace[trace.length - 1];
+  return Math.hypot(b.x - a.x, b.y - a.y) / (trace.length * DT);
+}
+
+{
+  reset(6, 0);
+  const d0 = Math.hypot(core.zombie(0).x, core.zombie(0).y);
+  const trace = run(6);
+  const z = trace[trace.length - 1];
+  const shrink = d0 - Math.hypot(z.x, z.y);
+  const minH = Math.min(...trace.map((s) => s.height));
+  const maxTilt = Math.max(...trace.map((s) => s.tiltDeg));
+  const allWalk = trace.every((s) => s.brain === 'Walk');
+  check('walk toward player', shrink >= 2 && allWalk && minH > 1.0,
+    `distance shrank ${fmt(shrink)} m in 6 s (need >= 2), min torso height ${fmt(minH)} m, max tilt ${fmt(maxTilt, 1)} deg, always Walk=${allWalk}`);
+}
+
+for (const kind of ['torso shot', 'shove']) {
+  reset(kind === 'shove' ? 3 : 5, 0);
+  run(1.5);
+  let hit;
+  if (kind === 'torso shot') {
+    hit = shootBody('torso') === core.bodyId('z0_torso');
+  } else {
+    const z = core.zombie(0);
+    core.setPlayer(z.x - 1.0, z.y, 0);
+    hit = core.shove(SHOVE_IMPULSE, SHOVE_RANGE) === 0;
+    core.setPlayer(0, 0, 0);
+  }
+  const trace = run(8);
+  const tFall = timeUntil(trace, (s) => s.brain === 'Fallen');
+  const minH = Math.min(...trace.map((s) => s.height));
+  const fallIdx = trace.findIndex((s) => s.brain === 'Fallen');
+  const tWalk = timeUntil(trace.slice(Math.max(fallIdx, 0)), (s) => s.brain === 'Walk') + Math.max(fallIdx, 0) * DT;
+  const z = trace[trace.length - 1];
+  check(`${kind} knockdown and recovery`, hit && tFall < 0.5 && minH < 0.5 && tWalk <= 5.5 && z.brain === 'Walk',
+    `hit=${hit}, Fallen after ${fmt(tFall)} s, min torso height ${fmt(minH)} m, back to Walk ${fmt(tWalk)} s after impact (target ~5), final state ${z.brain} height ${fmt(z.height)} m`);
+}
+
+{
+  reset(12, 0);
+  run(1.5);
+  const base = meanSpeed(run(4));
+  reset(12, 0);
+  run(1.5);
+  const hitOk = shootBody('shin_left', 0.1) === core.bodyId('z0_shin_left');
+  const after = run(8);
+  const settle = after.findLastIndex((s) => s.brain !== 'Walk') + 1;
+  const walking = after.slice(settle + Math.round(1 / DT));
+  const limp = walking.length > 0 ? meanSpeed(walking) : 0;
+  const z = after[after.length - 1];
+  const drop = 1 - limp / base;
+  check('knee shot limp', hitOk && z.strength.legL < 1 && drop >= 0.15 && z.brain === 'Walk',
+    `hit shin=${hitOk}, left leg strength ${fmt(z.strength.legL)}, right ${fmt(z.strength.legR)}, speed undamaged ${fmt(base)} m/s vs damaged ${fmt(limp)} m/s (drop ${fmt(100 * drop, 0)}%, need >= 15%), final state ${z.brain}`);
+}
+
+{
+  reset(5, 0);
+  run(1.5);
+  const hitOk = shootBody('head') === core.bodyId('z0_head');
+  const trace = run(4);
+  const z = trace[trace.length - 1];
+  const strengths = Object.values(z.strength);
+  check('headshot kills', hitOk && trace.every((s) => s.brain === 'Dead') && strengths.every((s) => s === 0),
+    `hit head=${hitOk}, state ${z.brain} for all 4 s=${trace.every((s) => s.brain === 'Dead')}, torso height ${fmt(z.height)} m, strengths ${strengths.map((s) => fmt(s)).join('/')}`);
+}
+
+{
+  const mulberry32 = (a) => () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const targets = ['torso', 'waist_lower', 'pelvis', 'thigh_right', 'thigh_left', 'shin_right', 'shin_left',
+    'foot_right', 'upper_arm_left', 'upper_arm_right', 'lower_arm_left'];
+  const SEQUENCES = 300;
+  let unstable = 0, fellSeqs = 0, recovered = 0, deaths = 0, falls = 0, getUps = 0, events = 0;
+  const failures = [];
+  const warn0 = core.warnings();
+  const t0 = performance.now();
+  for (let seed = 1; seed <= SEQUENCES; seed++) {
+    const rnd = mulberry32(seed);
+    const a = rnd() * 2 * Math.PI, r = 3 + rnd() * 5;
+    reset(r * Math.cos(a), r * Math.sin(a));
+    run(0.5 + rnd());
+    const nev = 1 + Math.floor(rnd() * 4);
+    for (let e = 0; e < nev; e++) {
+      const z = core.zombie(0);
+      if (rnd() < 0.6) {
+        const target = core.bodyPos(core.bodyId(`z0_${targets[Math.floor(rnd() * targets.length)]}`));
+        const ang = rnd() * 2 * Math.PI, dist = 2 + rnd() * 3;
+        const origin = [target[0] + dist * Math.cos(ang), target[1] + dist * Math.sin(ang), 0.8 + rnd() * 1.2];
+        core.setPlayer(origin[0], origin[1], ang + Math.PI);
+        core.shoot(origin, target.map((v, k) => v - origin[k]), GUN_IMPULSE * (0.5 + rnd()));
+      } else {
+        const ang = rnd() * 2 * Math.PI;
+        core.setPlayer(z.x + Math.cos(ang), z.y + Math.sin(ang), ang + Math.PI);
+        core.shove(SHOVE_IMPULSE * (0.5 + rnd()), SHOVE_RANGE);
+      }
+      events++;
+      core.setPlayer(0, 0, 0);
+      run(rnd() * 2.5);
+    }
+    run(9);
+    const z = core.zombie(0);
+    if (core.nonfinite()) unstable++;
+    falls += z.falls;
+    getUps += z.getUps;
+    if (z.brain === 'Dead') deaths++;
+    else if (z.falls > 0) {
+      fellSeqs++;
+      if (z.brain === 'Walk') recovered++;
+      else failures.push(`seed ${seed}: ${z.brain} h=${fmt(z.height)} tilt=${fmt(z.tiltDeg, 0)} legs ${fmt(z.strength.legR)}/${fmt(z.strength.legL)}`);
+    }
+  }
+  const warnings = core.warnings() - warn0;
+  const rate = fellSeqs ? recovered / fellSeqs : 1;
+  const secs = (performance.now() - t0) / 1000;
+  console.log(`      gauntlet: ${SEQUENCES} sequences, ${events} events, ${falls} falls, ${getUps} get-ups, ${deaths} deaths, ${fmt(secs, 1)} s wall`);
+  if (failures.length) console.log(`      not recovered: ${failures.slice(0, 8).join('; ')}${failures.length > 8 ? ' ...' : ''}`);
+  check('brawl gauntlet', unstable === 0 && warnings === 0 && rate >= 0.9,
+    `non-finite states ${unstable}, MuJoCo warnings ${warnings}, recovered to Walk ${recovered}/${fellSeqs} sequences that fell = ${fmt(100 * rate, 1)}% (target >= 90%)`);
+}
+
+const failed = results.filter((ok) => !ok).length;
+console.log(failed ? `${failed} of ${results.length} checks failed` : `all ${results.length} checks passed`);
+process.exit(failed ? 1 : 0);

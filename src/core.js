@@ -1,0 +1,62 @@
+import createModule from '../wasm/deadweight.mjs';
+
+export const GUN_IMPULSE = 20;
+export const SHOVE_IMPULSE = 35;
+export const SHOVE_RANGE = 1.6;
+export const EYE_HEIGHT = 1.6;
+export const DT = 0.005;
+
+export const Brain = Object.freeze(['Walk', 'Fallen', 'GettingUp', 'Dead']);
+export const Limbs = Object.freeze(['head', 'torso', 'legR', 'legL', 'armR', 'armL']);
+
+// Mirrors StateField in core/deadweight.cc.
+export const SF = Object.freeze({
+  brain: 0, time: 1, x: 2, y: 3, height: 4, speed: 5, tiltDeg: 6, balance: 7,
+  limbStrength: 8, falls: 14, getUps: 15,
+});
+
+export async function loadCore() {
+  const M = await createModule();
+  const withString = (s, fn) => {
+    const p = M.stringToNewUTF8(s);
+    try { return fn(p); } finally { M._free(p); }
+  };
+
+  // Views are re-created per call because memory growth detaches the old buffers.
+  const f32 = (ptr, n) => M.HEAPF32.subarray(ptr >> 2, (ptr >> 2) + n);
+
+  return {
+    init(arenaXml, zombieXml, nzombies) {
+      const ngeom = withString(arenaXml, (a) => withString(zombieXml, (z) => M._dw_init(a, z, nzombies)));
+      if (ngeom < 0) throw new Error(`dw_init: ${M.UTF8ToString(M._dw_error())}`);
+      return ngeom;
+    },
+    setPlayer: (x, y, yaw) => M._dw_set_player(x, y, yaw),
+    step: (n) => M._dw_step(n),
+    shoot: (o, d, impulse) => M._dw_shoot(o[0], o[1], o[2], d[0], d[1], d[2], impulse),
+    shove: (impulse, range) => M._dw_shove(impulse, range),
+    respawn: (i, x, y, yaw) => M._dw_respawn(i, x, y, yaw),
+    bodyId: (name) => withString(name, (p) => M._dw_body_id(p)),
+    bodyPos(id) {
+      const base = (M._dw_xpos() >> 3) + 3 * id;
+      return Array.from(M.HEAPF64.subarray(base, base + 3));
+    },
+    time: () => M._dw_time(),
+    warnings: () => M._dw_warnings(),
+    nonfinite: () => M._dw_nonfinite() !== 0,
+    get ngeom() { return M._dw_ngeom(); },
+    get nzombie() { return M._dw_nzombie(); },
+    geomInfo: () => f32(M._dw_geom_info(), M._dw_ngeom() * M._dw_geom_info_stride()),
+    pose: () => f32(M._dw_pose(), M._dw_ngeom() * M._dw_pose_stride()),
+    zombieState: () => f32(M._dw_zombie_state(), M._dw_nzombie() * M._dw_state_stride()),
+    zombie(i) {
+      const s = f32(M._dw_zombie_state() + 4 * i * M._dw_state_stride(), M._dw_state_stride());
+      return {
+        brain: Brain[s[SF.brain]], time: s[SF.time], x: s[SF.x], y: s[SF.y], height: s[SF.height],
+        speed: s[SF.speed], tiltDeg: s[SF.tiltDeg], balance: s[SF.balance],
+        strength: Object.fromEntries(Limbs.map((l, k) => [l, s[SF.limbStrength + k]])),
+        falls: s[SF.falls], getUps: s[SF.getUps],
+      };
+    },
+  };
+}

@@ -1,0 +1,15 @@
+{
+  "name": "dead-weight",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "scripts/build-wasm.sh",
+    "start": "node server.mjs",
+    "test": "node test/scenarios.mjs",
+    "bench": "NODE_PATH=$(npm root -g) node test/bench.mjs",
+    "screenshot": "NODE_PATH=$(npm root -g) node test/screenshot.mjs"
+  },
+  "dependencies": {
+    "three": "0.180.0"
+  }
+}
