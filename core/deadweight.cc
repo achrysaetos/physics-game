@@ -133,8 +133,8 @@ enum Tune : int {
 
 double tune[kTuneCount] = {
     0.3,   // kStepTime
-    0.08,  // kStepOffset
-    0.1,   // kStepWidth
+    0.11,  // kStepOffset
+    0.14,  // kStepWidth
     0.1,   // kSagCv
     0.1,   // kLatCv
     -0.35, // kStanceKnee
@@ -411,6 +411,8 @@ constexpr double kWalkCycle = (double)(sizeof(kClipWalk) / sizeof(kClipWalk[0]))
 
 // Hip to sole at full stretch, and how far the COM sits above the hip joints.
 constexpr double kLegReach = 0.8, kHipBelowCom = 0.07;
+// Walks up to this far from the player, slowing down over the kSlowDistance before it.
+constexpr double kStopDistance = 1.0, kSlowDistance = 1.0;
 // Share of the swing by which the foot is over its landing spot.
 constexpr double kSwingReach = 0.7;
 
@@ -439,7 +441,7 @@ void legIK(const Zombie& z, int side, const double ankle[3], double* hipX, doubl
 // shares weight between both feet; stepping is SIMBICON (Yin, Loken, van de Panne 2007): the
 // swing thigh's world angle gets feedback from the COM's offset and velocity relative to the
 // stance foot, so a push that moves the COM puts the next foot under it. The motion-capture walk
-// cycle sets the stance knee, the swing foot's clearance and the abdomen's twist and lean.
+// cycle sets the stance knee and the swing foot's clearance.
 void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
   const double dt = m->opt.timestep;
   const double T = tune[kStepTime];
@@ -456,7 +458,7 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     capture[i] = z.com[i] + z.vel[i] / omega0;
     mid[i] = 0.5 * (fc[0][i] + fc[1][i]);
   }
-  const bool wantsToWalk = s.dist > 1.0;
+  const bool wantsToWalk = s.dist > kStopDistance;
   const bool captureOutside = std::hypot(capture[0] - mid[0], capture[1] - mid[1]) > tune[kCaptureMargin];
   if (!g.stepping && (wantsToWalk || captureOutside)) {
     // Step with the foot carrying less weight; the other one is already loaded.
@@ -489,7 +491,9 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
 
   // Virtual force on the COM: hold height, and either track walking speed or sit over the feet.
   double F[3];
-  const double speed = wantsToWalk ? tune[kSpeed] : 0;
+  // Slows over the last stretch, as people do walking up to someone, instead of arriving at full
+  // speed and stumbling into them.
+  const double speed = tune[kSpeed] * clamp((s.dist - kStopDistance) / kSlowDistance, 0, 1);
   // Where the swing foot should land, relative to the COM in the heading frame: just behind the
   // capture point to keep walking, outside it for the lateral sway.
   const double outward = g.stance == 0 ? 1 : -1;
@@ -557,7 +561,6 @@ void walk(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     double clip[kClipWidth];
     sampleClip(kClipWalk, 0.5 * kWalkCycle * (st + phi), true, clip);
     cmd[kKneeR + oS].target = clip[kKneeR + oS];
-    for (int a : {kAbdZ, kAbdX}) cmd[a].target += clip[a];
     // Foot clearance as the clip has it: how much higher the swing ankle is than the stance one.
     const auto drop = [&](int o) {
       const double thigh = -clip[kHipYR + o], shin = thigh + clip[kKneeR + o];
