@@ -5,6 +5,12 @@ import createModule from '../wasm/deadweight.mjs';
 export const PISTOL_IMPULSE = 0.008 * 360;
 export const SHOTGUN_IMPULSE = 9 * 0.0035 * 400;
 export const GUN_IMPULSE = PISTOL_IMPULSE;
+// A shotgun blast is fired as separate pellets, each carrying its share of the momentum. spread is
+// the per-axis standard deviation of a pellet's direction in rad (00 buck, open cylinder choke).
+export const Weapons = Object.freeze({
+  pistol: { pellets: 1, impulse: PISTOL_IMPULSE, spread: 0, cooldown: 0.15 },
+  shotgun: { pellets: 9, impulse: SHOTGUN_IMPULSE / 9, spread: 0.014, cooldown: 0.8 },
+});
 export const SHOVE_IMPULSE = 35;
 export const SHOVE_RANGE = 1.6;
 export const EYE_HEIGHT = 1.6;
