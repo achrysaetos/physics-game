@@ -446,6 +446,7 @@ struct Zombie {
   double away[2];     // horizontal direction the last trunk shot travelled
   double spin;        // rad the chest turns, struck side back, while it stumbles
   double thrash[4];   // slow random drives of the writhing: trunk rock, right leg, left leg, curl
+  double wander[4];   // the random walks under them
   double bled;        // ml of blood lost
   double ooze;        // ml/s at full pressure from wounds that lost their slot to newer ones
   uint32_t noise;     // state of the zombie's own random sequence
@@ -469,7 +470,6 @@ struct Zombie {
   int strains;               // failed attempts to rise since it went down
   double grabAfter;          // z.t before which a tired grip will not close again
   double effort, build;      // how far, and over how many s, this attempt pushes
-  double tremorPhase;
   double breath;             // phase of the breathing cycle
   double stare[3];           // neck angles the head stays at once it is dying
   bool bledOut;              // died of blood loss: no death spasm, it is already still
@@ -2945,11 +2945,14 @@ void fallen(Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
     cmd[kKneeR + o].target = -1.2;
   }
   // People in pain thrash without a beat: each drive wanders on its own, so the legs kick and
-  // the trunk rocks at no steady rhythm and rarely together.
-  constexpr double kWander[4] = {0.35, 0.25, 0.25, 0.8};
+  // the trunk rocks at no steady rhythm and rarely together. Each is a random walk pulled back to
+  // rest, followed with a lag of half its time: the walk alone changes pace with every step's
+  // noise, and the limbs it drives buzz. The gain keeps the drive's spread at 1.
+  constexpr double kWander[4] = {0.35, 0.25, 0.25, 0.8}, kFollow = 0.5;
   const double dt = m->opt.timestep;
   for (int k = 0; k < 4; k++) {
-    z.thrash[k] += -z.thrash[k] * dt / kWander[k] + std::sqrt(2 * dt / kWander[k]) * gauss(z);
+    z.wander[k] += -z.wander[k] * dt / kWander[k] + std::sqrt(2 * dt / kWander[k]) * gauss(z);
+    z.thrash[k] += (std::sqrt(1 + kFollow) * z.wander[k] - z.thrash[k]) * dt / (kFollow * kWander[k]);
   }
   const double w = in.writhe;
   if (w <= 0) return;
@@ -2969,16 +2972,15 @@ void fallen(Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
   }
 }
 
-// Dying is not a switch: a brief spasm, then the muscles let go over a second and the knees fold.
+// Dying is not a switch: a brief stiffening, then the muscles let go over a second and the knees fold.
 constexpr double kSpasm = 0.25, kAgony = 1.2;
 double agonal(const Zombie& z, Muscle cmd[kActCount]) {
   if (z.bledOut) return 0;
   const double t = z.t;
   if (t < kSpasm) {
-    const double tremor = 0.12 * std::sin(2 * mjPI * 11 * t);
-    for (int a = 0; a < kActCount; a++) cmd[a].target = tremor;
+    for (int a = 0; a < kActCount; a++) cmd[a].target = 0;
     cmd[kAbdY].target = 0.4;
-    for (int a : {kElbR, kElbL}) cmd[a].target = -0.2 + tremor;
+    for (int a : {kElbR, kElbL}) cmd[a].target = -0.2;
     return 0.8;
   }
   if (t > kAgony) return 0;
@@ -3070,7 +3072,6 @@ void enterDown(Zombie& z, Down a) {
     z.strains++;
     z.effort = 0.55 + 0.4 * uniform(z);
     z.build = 0.8 + 0.8 * uniform(z);
-    z.tremorPhase = 2 * mjPI * uniform(z);
   }
   if (a == Down::Agonal) {
     for (int k = 0; k < 3; k++) z.stare[k] = jointPos(z, kNeckY + k);
@@ -3138,9 +3139,6 @@ void firm(Muscle cmd[kActCount]) {
   for (int a = 0; a < kActCount; a++) cmd[a] = {cmd[a].target, kActuators[a].kp, kActuators[a].kd, 0};
 }
 
-// A tremor in the straining muscles, 8 to 10 Hz.
-double tremor(const Zombie& z) { return std::sin(2 * mjPI * 9 * z.downT + z.tremorPhase) + 0.5 * std::sin(2 * mjPI * 6.3 * z.downT); }
-
 void downCurl(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
   const double rock = clamp(z.thrash[0], -1.5, 1.5);
   const auto set = [&](int a, double q, double g) { cmd[a] = {q, g * kActuators[a].kp, g * kActuators[a].kd, 0}; };
@@ -3161,7 +3159,7 @@ void downRest(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
   breathe(z, 0.3 + 0.6 * clamp(bloodLost(z) / kFadesAt, 0, 1), 1.0, false, cmd);
 }
 
-// Tries to get up and cannot: the arms press, the head comes up and the muscles shake, the body
+// Tries to get up and cannot: the arms press, the head comes up and the body
 // lifts partway off the floor and then it gives out and drops back. Face down it pushes up on its
 // hands, face up it curls up onto its elbows, on its side it props up on the arm underneath.
 void downStrain(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActCount]) {
@@ -3174,7 +3172,6 @@ void downStrain(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActC
   }
   const double u = std::fmin(1, t / z.build);
   const double effort = z.effort * u * u * (3 - 2 * u);
-  const double shake = t > 0.5 * z.build ? 0.06 * tremor(z) : 0;
   const double face = facing(z);
   const double* T = d->xmat + 9 * z.torso;
   // The arm on the floor side when lying on the side: gravity in the torso frame points to it.
@@ -3185,7 +3182,7 @@ void downStrain(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActC
   if (face < 0.3) {
     const bool prone = face < -0.4;
     for (int side = 0; side < 2; side++) {
-      const double reach = prone || side == low ? effort + shake : 0.2;
+      const double reach = prone || side == low ? effort : 0.2;
       pushArm(z, side, clamp(reach, 0, 1), cmd);
       legPose(side, 0.2, -0.7 * effort, -1.3 * effort, 0.6, cmd);
     }
@@ -3204,7 +3201,7 @@ void downStrain(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActC
       holdArm(z, side, tune[kArmStiff], cmd);
       legPose(side, 0.1, -0.9, -1.4, 0.4, cmd);
     }
-    cmd[kAbdY].target = -1.1 * effort + shake;
+    cmd[kAbdY].target = -1.1 * effort;
     cmd[kNeckY].target = 0.8 * effort;
     // Only the belly and neck carry the lift; the legs stay on the floor as the anchor.
     Support sup[1] = {{z.pelvis, 1}};
@@ -3252,7 +3249,7 @@ void downSide(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
   breathe(z, 0.4, 0.6, false, cmd);
 }
 
-// One arm reaches out along the floor toward the player, lifted and shaking, the head up and
+// One arm reaches out along the floor toward the player, lifted, the head up and
 // turned to watch.
 void downReach(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
   int side = 0;
@@ -3263,7 +3260,7 @@ void downReach(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
     if (armStrength(z, k) >= 0.75 && gap < best) side = k, best = gap;
   }
   const double* sh = d->xpos + 3 * z.shoulder[side];
-  const double lift = 0.05 + 0.1 * std::fmin(1, z.downT / 0.8) + 0.02 * tremor(z);
+  const double lift = 0.05 + 0.1 * std::fmin(1, z.downT / 0.8);
   double target[3] = {player[0] - sh[0], player[1] - sh[1], 0};
   mju_scl3(target, target, kArmReach / std::fmax(1e-6, std::hypot(target[0], target[1])));
   mju_addTo3(target, sh);
@@ -3758,6 +3755,7 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   z.stumble = 0;
   z.spin = 0;
   for (double& v : z.thrash) v = 0;
+  for (double& v : z.wander) v = 0;
   // Seeded from where it was put, so every zombie, and every life of one, writhes its own way.
   z.noise = 0x9e3779b9u * (uint32_t)(&z - zombies.data() + 1) ^ (uint32_t)(int32_t)(1000 * x) * 0x85ebca6bu ^ (uint32_t)(int32_t)(1000 * y) * 0xc2b2ae35u;
   if (z.noise == 0) z.noise = 1;
