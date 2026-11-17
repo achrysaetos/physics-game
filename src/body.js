@@ -136,15 +136,17 @@ function boneFrame(from, to, roll, parentFrame) {
   return new THREE.Matrix4().makeBasis(u, w, axis);
 }
 
-// The body asset, with the shoulders' fitted weights (scripts/fit-shoulders.mjs) over the
-// modelled ones: skinIndex and skinWeight skin the mesh, heaviest bone first, and fitIndex and
-// fitWeight shape the bind pose from MakeHuman's.
+// The body asset, with the shoulders' fitted weights (scripts/fit-shoulders.mjs) and the neck's
+// over the modelled ones, and the shoulders' and neck's correctives: skinIndex and skinWeight
+// skin the mesh, heaviest bone first, and fitIndex and fitWeight shape the bind pose from
+// MakeHuman's.
 export async function loadBodyAsset(base) {
-  const [meta, bin, shoulders, correctives] = await Promise.all([
+  const [meta, bin, shoulders, correctives, neck] = await Promise.all([
     fetch(new URL('body.json', base)).then((r) => r.json()),
     fetch(new URL('body.bin', base)).then((r) => r.arrayBuffer()),
     fetch(new URL('shoulders.json', base)).then((r) => (r.ok ? r.json() : null)),
     fetch(new URL('correctives.json', base)).then((r) => (r.ok ? r.json() : null)),
+    fetch(new URL('neck.json', base)).then((r) => (r.ok ? r.json() : null)),
   ]);
   const n = meta.vertices, t = meta.triangles;
   let o = 0;
@@ -155,13 +157,13 @@ export async function loadBodyAsset(base) {
     fitIndex: take(Uint8Array, 4 * n), fitWeight: take(Uint8Array, 4 * n), cloth: take(Uint8Array, n), hair: take(Uint8Array, n),
     index: (o += (4 - ((2 * n) % 4)) % 4, take(Uint32Array, 3 * t)),
     lods: meta.lodTriangles.map((n) => take(Uint32Array, 3 * n)),
-    helpers: shoulders?.helpers ?? [],
+    helpers: [...(shoulders?.helpers ?? []), { name: 'neck', between: ['torso', 'head'] }],
   };
-  asset.correctives = correctives && parseCorrectives(correctives, n);
+  const files = [correctives, neck].filter(Boolean);
+  asset.correctives = files.length ? parseCorrectives(files, n) : null;
   asset.shadowIndex = meta.shadowLod ? asset.lods.pop() : null;
   asset.skinIndex = Uint8Array.from(asset.fitIndex);
   asset.skinWeight = Uint8Array.from(asset.fitWeight);
-  jawToHead(asset);
   for (const [v, ...iw] of shoulders?.weights ?? []) {
     const order = [0, 1, 2, 3].sort((a, b) => iw[2 * b + 1] - iw[2 * a + 1]);
     order.forEach((j, k) => {
@@ -169,30 +171,41 @@ export async function loadBodyAsset(base) {
       asset.skinWeight[4 * v + k] = iw[2 * j + 1];
     });
   }
+  // After the shoulders: their fit started from the modelled weights and handed the lower neck,
+  // which it reaches, back its modelled split between head and chest.
+  const segs = meta.segments.map((s) => s.name);
+  neckWeights(asset, meta.joints, { head: segs.indexOf('head'), chest: segs.indexOf('torso'), neck: segs.length + asset.helpers.length - 1 });
   return asset;
 }
 
 // The modelled weights give skin to the nearest bone line, and the chest's line ends at the neck
 // joint just behind the chin, so the mouth and jaw went with the chest and folded through the
 // throat when the head bowed. The head takes all the skin above the line from the chin's
-// underside to the base of the skull, blending into the chest over the 5 cm of neck below it.
-function jawToHead(asset) {
-  const J = asset.meta.joints, segs = asset.meta.segments.map((s) => s.name);
-  const head = segs.indexOf('head'), chest = segs.indexOf('torso'), P = asset.position;
+// underside to the base of the skull. Below it the neck blends into the chest over band m,
+// through a helper bone that turns half as far as the head (src/zombies.js): a vertex x of the
+// way up goes (1-x)^2 with the chest, 2x(1-x) with the helper and x^2 with the head, so the neck
+// bends along an arc instead of folding where the chest's and head's chords cross. The share
+// that goes with the head (head plus half the helper) only grows, so applying it twice changes
+// nothing. bones: the indices of head, chest and the neck helper.
+export const NECK_BAND = 0.05;
+export function neckWeights({ position: P, skinIndex: I, skinWeight: W }, J, { head, chest, neck }, band = NECK_BAND) {
   const back = J.neck[0] - 0.05, slope = (J.head[2] - J.jaw[2]) / (back - J.jaw[0]);
-  const I = asset.skinIndex, W = asset.skinWeight;
   for (let v = 0; v < P.length / 3; v++) {
     let h = 0, rest = 0;
     for (let k = 0; k < 4; k++) {
-      if (I[4 * v + k] === head) h += W[4 * v + k];
-      else if (I[4 * v + k] !== chest) rest += W[4 * v + k];
+      const b = I[4 * v + k], w = W[4 * v + k] / 255;
+      if (b === head) h += w;
+      else if (b === neck) h += w / 2;
+      else if (b !== chest) rest += w;
     }
-    if (rest || h === 255) continue;
-    const x = Math.min(1, Math.max(0, 1 + (P[3 * v + 2] - (J.jaw[2] + slope * (P[3 * v] - J.jaw[0]))) / 0.05));
-    const share = Math.round(255 * x * x * (3 - 2 * x));
-    if (share <= h) continue;
-    I.set(2 * share > 255 ? [head, chest, 0, 0] : [chest, head, 0, 0], 4 * v);
-    W.set(2 * share > 255 ? [share, 255 - share, 0, 0] : [255 - share, share, 0, 0], 4 * v);
+    if (rest || h === 1) continue;
+    const t = Math.min(1, Math.max(0, 1 + (P[3 * v + 2] - (J.jaw[2] + slope * (P[3 * v] - J.jaw[0]))) / band));
+    const x = Math.max(h, t * t * (3 - 2 * t));
+    if (!x) continue;
+    const w = [[chest, (1 - x) ** 2], [neck, 2 * x * (1 - x)], [head, x * x]].map(([b, f]) => [b, Math.round(255 * f)]).sort((a, b) => b[1] - a[1]);
+    w[0][1] += 255 - w[0][1] - w[1][1] - w[2][1];
+    I.set([w[0][0], w[1][0], w[2][0], 0], 4 * v);
+    W.set([w[0][1], w[1][1], w[2][1], 0], 4 * v);
   }
 }
 

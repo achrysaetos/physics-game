@@ -3,7 +3,9 @@
 // tested against the nearest chest vertex's skinned surface, and the skinned mesh is cut by three
 // planes along the chest's midline: where an outline of head skin crosses an outline of chest
 // skin, one passes through the other.
-// usage: NODE_PATH=$(npm root -g) node test/neckclip.mjs [still.png]   (the worst frame, beside its cut)
+// usage: NODE_PATH=$(npm root -g) node test/neckclip.mjs [still.png] [frames.json]
+//   still.png: the worst frame, beside its cut; frames.json: every frame's bones and what was
+//   measured on it, in test/stretch.mjs's format, for scripts/fit-neck.mjs
 import { createRequire } from 'module';
 import { spawn } from 'child_process';
 
@@ -15,65 +17,20 @@ await new Promise((r) => setTimeout(r, 400));
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage({ viewport: { width: 640, height: 480 } });
-  const still = process.argv[2];
+  const [still, dump] = process.argv.slice(2);
   page.on('pageerror', (e) => console.log('page error:', e.message));
   await page.goto(`http://localhost:${port}/`);
   await page.waitForFunction(() => window.__dw?.ready && window.__dw.stats, null, { timeout: 60000 });
   await page.evaluate(() => { document.getElementById('hud').style.display = 'none'; document.getElementById('help').style.display = 'none'; });
-  await page.evaluate(() => {
-    const dw = window.__dw, B = dw.bodies(), S = dw.wounds().surface, seg = (n) => B.segments.indexOf(n);
-    const head = seg('head'), chest = seg('torso');
-    // The chin and jaw (the front of the head below the mouth) against the front of the chest
-    // below the collarbones; the neck between them is left out, where head and chest skin meet.
-    const all = [], P = S.pos;
-    for (let v = 0; v < S.nv; v++) if (S.skinIndex[4 * v] === head && S.skinWeight[4 * v] > 200) all.push(v);
-    const zs = all.map((v) => P[3 * v + 2]).sort((a, b) => a - b), xs = all.map((v) => P[3 * v]).sort((a, b) => a - b);
-    const chinTop = zs[0] + 0.07, front = xs[Math.floor(0.6 * xs.length)];
-    const heads = all.filter((v) => P[3 * v + 2] < chinTop && P[3 * v] > front);
-    const neckZ = zs[0];
-    const chests = [];
-    for (let v = 0; v < S.nv; v++) {
-      if (S.skinIndex[4 * v] === chest && S.skinWeight[4 * v] > 128 && P[3 * v + 2] < neckZ - 0.03 && S.nrm[3 * v] > 0.3) chests.push(v);
-    }
-    const V = dw.wounds().wounds[0].bind.constructor;
-    // Triangles of the neck region, each tagged head or chest by its first vertex's main bone.
-    const cut = [];
-    for (let t = 0; t < S.nt; t++) {
-      const v = S.idx[3 * t], z = P[3 * v + 2];
-      if (z < neckZ - 0.3 || z > neckZ + 0.15 || Math.abs(P[3 * v + 1]) > 0.1) continue;
-      let b = 0;
-      for (let k = 1; k < 4; k++) if (S.skinWeight[4 * v + k] > S.skinWeight[4 * v + b]) b = k;
-      b = S.skinIndex[4 * v + b];
-      if (b === head || b === chest) cut.push([t, b === head]);
-    }
-    // The cut at lateral offset y in the chest's frame: segments in (forward, up) chest coordinates.
-    window.__section = (y) => {
+  await page.evaluate(async () => {
+    const dw = window.__dw, B = dw.bodies(), S = dw.wounds().surface, N = await import('/test/neckcut.mjs');
+    const region = N.neckRegion(S, B.segments), { chest, neckZ } = region;
+    const V = dw.wounds().wounds[0].bind.constructor, _v = new V();
+    const skinning = () => {
       const sk = B.zombies[0].mesh.skeleton;
-      const toChest = sk.bones[chest].matrixWorld.clone().multiply(sk.boneInverses[chest]).invert();
-      const at = new Map(), local = (v) => at.get(v) ?? at.set(v, B.vertex(0, v, new V()).applyMatrix4(toChest)).get(v);
-      const segs = [];
-      for (const [t, isHead] of cut) {
-        const p = [0, 1, 2].map((c) => local(S.idx[3 * t + c])), pts = [];
-        for (let e = 0; e < 3; e++) {
-          const a = p[e], b = p[(e + 1) % 3], da = a.y - y, db = b.y - y;
-          if (da * db >= 0 || da === db) continue;
-          const f = da / (da - db);
-          pts.push([-(a.x + f * (b.x - a.x)), a.z + f * (b.z - a.z)]);
-        }
-        if (pts.length === 2) segs.push({ a: pts[0], b: pts[1], head: isHead });
-      }
-      // Proper crossings of head segments with chest segments; ones that only meet end to end are
-      // the seam where the neck's head skin joins its chest skin.
-      const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-      const near = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]) < 0.002;
-      const hs = segs.filter((s) => s.head), cs = segs.filter((s) => !s.head), hits = [];
-      for (const h of hs) for (const c of cs) {
-        if (near(h.a, c.a) || near(h.a, c.b) || near(h.b, c.a) || near(h.b, c.b)) continue;
-        const d1 = cross(c.a, c.b, h.a), d2 = cross(c.a, c.b, h.b), d3 = cross(h.a, h.b, c.a), d4 = cross(h.a, h.b, c.b);
-        if (d1 * d2 < 0 && d3 * d4 < 0) hits.push([(h.a[0] + h.b[0]) / 2, (h.a[1] + h.b[1]) / 2]);
-      }
-      return { segs, hits };
+      return sk.bones.map((b, k) => b.matrixWorld.clone().multiply(sk.boneInverses[k]).elements);
     };
+    const world = (v) => B.vertex(0, v, _v).toArray();
     window.__drawSection = (cuts) => {
       const c = document.createElement('canvas');
       c.width = 480; c.height = 480;
@@ -102,25 +59,12 @@ try {
       const at = (x, y, z) => new V(x, y, z).applyMatrix4(m).toArray();
       dw.view = { follow: false, eye: at(0.42, -0.22, neckZ - 0.12), look: at(0.02, 0, neckZ - 0.02) };
     };
+    // The worst frame's cuts are drawn from __cuts; the skinning matrices go to the frames dump.
     window.__clip = () => {
-      const sk = B.zombies[0].mesh.skeleton;
-      const m = sk.bones[chest].matrixWorld.clone().multiply(sk.boneInverses[chest]);
-      const cp = chests.map((v) => B.vertex(0, v, new V())), cn = chests.map((v) => new V().fromArray(S.nrm, 3 * v).transformDirection(m));
-      // Closest approach of the chin to the chest: the chin vertex's height over the nearest
-      // chest vertex's tangent plane, negative when it is inside.
-      let gap = Infinity;
-      for (const v of heads) {
-        const p = B.vertex(0, v, new V());
-        let best = Infinity, k = -1;
-        cp.forEach((c, j) => { const d = c.distanceToSquared(p); if (d < best) { best = d; k = j; } });
-        gap = Math.min(gap, p.clone().sub(cp[k]).dot(cn[k]));
-      }
-      const rel = sk.bones[chest].matrixWorld.clone().invert().multiply(sk.bones[head].matrixWorld);
-      window.__rest ??= rel.clone().invert();
-      const r = window.__rest.clone().multiply(rel).elements;
-      const bend = (Math.acos(Math.max(-1, Math.min(1, (r[0] + r[5] + r[10] - 1) / 2))) * 180) / Math.PI;
-      const crossings = [-0.04, 0, 0.04].reduce((n, y) => n + window.__section(y).hits.length, 0);
-      return { depth: -gap, bend, crossings };
+      const K = skinning(), c = N.clip(region, world, K);
+      window.__rest ??= K;
+      window.__cuts = c.cuts;
+      return { depth: c.depth, crossings: c.crossings, bend: (180 / Math.PI) * N.headTurn(region, window.__rest, K), bones: B.zombies[0].mesh.skeleton.bones.map((b) => Array.from(b.matrixWorld.elements)) };
     };
   });
   const film = (ms) => page.evaluate((m) => window.__dw.film(m), ms);
@@ -128,10 +72,13 @@ try {
   await film(1000);
   let worst = { depth: -Infinity }, rest = null, most = 0;
   const byTurn = [[0, 30], [30, 45], [45, 60], [60, 180]].map(([lo, hi]) => ({ lo, hi, frames: 0, crossed: 0 }));
+  const frames = [], measured = [];
   const watch = async (ms) => {
     for (let t = 0; t < ms; t += 50) {
       await film(50);
       const c = await page.evaluate(() => window.__clip());
+      frames.push(c.bones);
+      measured.push({ depth: c.depth, crossings: c.crossings, bend: c.bend });
       rest ??= c;
       if (c.bend < 60 && (c.crossings > (worst.crossings ?? -1) || (c.crossings === worst.crossings && c.depth > worst.depth))) {
         worst = c;
@@ -139,7 +86,7 @@ try {
           await page.evaluate(() => window.__throatView());
           await film(0);
           const shot = (await page.screenshot()).toString('base64');
-          const section = await page.evaluate(() => window.__drawSection([-0.04, 0, 0.04].map((y) => window.__section(y))));
+          const section = await page.evaluate(() => window.__drawSection(window.__cuts));
           worst.frame = { shot, section };
           await page.evaluate(() => { window.__dw.view = null; });
         }
@@ -169,6 +116,13 @@ try {
       return c.toDataURL('image/png').split(',')[1];
     }, worst.frame);
     (await import('fs')).writeFileSync(still, Buffer.from(png, 'base64'));
+  }
+  if (dump) {
+    const meta = await page.evaluate(() => {
+      const B = window.__dw.bodies(), sk = B.zombies[0].mesh.skeleton, S = window.__dw.wounds().surface;
+      return { joints: window.__dw.fit().joints.map((j) => [j.x, j.y, j.z]), segments: B.segments, boneInverses: sk.boneInverses.map((m) => Array.from(m.elements)), pos: Array.from(S.pos), nrm: Array.from(S.nrm), idx: Array.from(S.idx), skinIndex: Array.from(S.skinIndex), skinWeight: Array.from(S.skinWeight) };
+    });
+    (await import('fs')).writeFileSync(dump, JSON.stringify({ ...meta, frames, measured }));
   }
   const say = (c) => (c.depth > 0 ? `${(100 * c.depth).toFixed(1)} cm inside the chest` : `${(-100 * c.depth).toFixed(1)} cm clear of the chest`);
   console.log(`standing: chin ${say(rest)}, ${rest.crossings} crossings in the midline cuts`);

@@ -210,7 +210,7 @@ try {
   if (dump) {
     const meta = await page.evaluate(() => {
       const B = window.__dw.bodies(), sk = B.zombies[0].mesh.skeleton, S = window.__dw.wounds().surface;
-      return { joints: window.__dw.fit().joints.map((j) => [j.x, j.y, j.z]), segments: B.segments, boneInverses: sk.boneInverses.map((m) => Array.from(m.elements)), pos: Array.from(S.pos), idx: Array.from(S.idx), skinIndex: Array.from(S.skinIndex), skinWeight: Array.from(S.skinWeight) };
+      return { joints: window.__dw.fit().joints.map((j) => [j.x, j.y, j.z]), segments: B.segments, boneInverses: sk.boneInverses.map((m) => Array.from(m.elements)), pos: Array.from(S.pos), nrm: Array.from(S.nrm), idx: Array.from(S.idx), skinIndex: Array.from(S.skinIndex), skinWeight: Array.from(S.skinWeight) };
     });
     fs.writeFileSync(dump, JSON.stringify({ ...meta, frames, worst: worst.frame }));
     console.log(`frames ${dump}`);

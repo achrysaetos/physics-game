@@ -26,6 +26,7 @@ const { pos, idx, segments, joints, skinIndex, skinWeight } = scenes[0];
 const nv = pos.length / 3, nt = idx.length / 3, nb = scenes[0].boneInverses.length;
 const chest = segments.indexOf('torso');
 const arms = [segments.indexOf('upper_arm_right'), segments.indexOf('upper_arm_left')];
+const head = segments.indexOf('head'), neck = segments.indexOf('neck');
 const J = arms.map((a) => joints[a]);
 
 const basis = BASES[basisName];
@@ -45,7 +46,9 @@ for (let v = 0; v < nv; v++) {
     for (let k = 0; k < 4; k++) {
       const b = skinIndex[4 * v + k], w = skinWeight[4 * v + k] / 255;
       if (b === chest || b === arms[s] || segments[b] === `shoulder_${s ? 'left' : 'right'}`) mine += w;
-      if (b === arms[1 - s]) other += w;
+      // The neck and head are the neck's own (scripts/fit-neck.mjs): moved with an arm, the
+      // floor of the mouth sank through the skin under the chin.
+      if (b === arms[1 - s] || b === head || b === neck) other += w;
     }
     if (mine < 0.05 || other > 0) continue;
     if ((s === 0 && pos[3 * v + 1] > 0.02) || (s === 1 && pos[3 * v + 1] < -0.02)) continue;

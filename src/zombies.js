@@ -5,18 +5,22 @@
 import * as THREE from 'three';
 import { bodyGeometry } from './body.js';
 import { hairGeometry } from './hair.js';
-import { turn } from './correctives.js';
-import { attribute, uniform, positionLocal, vec3, mix } from 'three/tsl';
+import { turn, normalDeltas } from './correctives.js';
+import { attribute, uniform, positionLocal, normalLocal, vec3, float, select, abs, cross, max } from 'three/tsl';
 
 const ZOMBIE_GROUP = 1;
-// The shoulder correctives packed per vertex into vec4 attributes corr0, corr1, ...: nf
-// displacements of three components, then the side (0 right, 1 left).
+// The correctives packed per vertex into vec4 attributes corr0, corr1, ...: nf displacements of
+// three components, nf normal turns of two (src/correctives.js), then the pair of bones that
+// drives them (-1 for none).
 export function correctiveAttributes(C, verts) {
-  const per = 3 * C.nf + 1, count = Math.ceil(per / 4), n = verts.length;
+  const nf = C.nf, per = 5 * nf + 1, count = Math.ceil(per / 4), n = verts.length;
   const arrays = Array.from({ length: count }, () => new Float32Array(4 * n));
   verts.forEach((v, i) => {
-    if (!(C.side[v] >= 0)) return;
-    for (let c = 0; c < per; c++) arrays[c >> 2][4 * i + (c & 3)] = c < 3 * C.nf ? C.D[v * 3 * C.nf + c] : C.side[v];
+    const put = (c, x) => { arrays[c >> 2][4 * i + (c & 3)] = x; };
+    put(per - 1, v >= 0 ? C.pair[v] : -1);
+    if (!(C.pair[v] >= 0)) return;
+    for (let c = 0; c < 3 * nf; c++) put(c, C.D[v * 3 * nf + c]);
+    for (let c = 0; c < 2 * nf; c++) put(3 * nf + c, C.N[v * 2 * nf + c]);
   });
   return arrays.map((a, k) => [`corr${k}`, a]);
 }
@@ -50,12 +54,14 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
   const nb = fit.boneBody.length;
   const geometry = bodyGeometry(asset, fit);
   const C = asset.correctives;
+  if (C) C.N = normalDeltas(C, fit.position, fit.normal, asset.index);
   if (C) for (const [name, a] of correctiveAttributes(C, Array.from({ length: asset.meta.vertices }, (_, v) => v))) geometry.setAttribute(name, new THREE.BufferAttribute(a, 4));
-  // Each zombie's shoulder features, right side then left, as uniforms for its materials and as
-  // numbers for skinning on the CPU.
+  // Each zombie's corrective features, pair by pair, as uniforms for its materials and as numbers
+  // for skinning on the CPU.
   const turnBones = C ? C.between.map(([a, b]) => [fit.segments.indexOf(a), fit.segments.indexOf(b)]) : [];
-  const features = new Float32Array(nzombie * 2 * (C?.nf ?? 0));
-  const featureUniforms = Array.from({ length: nzombie }, () => (C ? [0, 1].map(() => Array.from({ length: C.nf }, () => uniform(0))) : null));
+  const np = turnBones.length;
+  const features = new Float32Array(nzombie * np * (C?.nf ?? 0));
+  const featureUniforms = Array.from({ length: nzombie }, () => (C ? turnBones.map(() => Array.from({ length: C.nf }, () => uniform(0))) : null));
   const over = (index) => {
     const g = new THREE.BufferGeometry();
     for (const [name, a] of Object.entries(geometry.attributes)) g.setAttribute(name, a);
@@ -124,10 +130,10 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
   const _turn = [0, 0, 0];
   function correctiveFeatures(zi, z, on) {
     const inv = fit.boneInverses;
-    turnBones.forEach(([a, b], side) => {
+    turnBones.forEach(([a, b], p) => {
       _ka.multiplyMatrices(z.bones[a].matrixWorld, inv[a]);
       _kb.multiplyMatrices(z.bones[b].matrixWorld, inv[b]);
-      const f = C.features(turn(_ka.elements, _kb.elements, _turn)), o = (2 * zi + side) * C.nf, u = featureUniforms[zi][side];
+      const f = C.features(turn(_ka.elements, _kb.elements, _turn)), o = (np * zi + p) * C.nf, u = featureUniforms[zi][p];
       for (let j = 0; j < C.nf; j++) u[j].value = features[o + j] = on ? f[j] : 0;
     });
   }
@@ -136,7 +142,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
   return {
     stats,
     zombies,
-    // False skins the shoulders without their correctives, to compare.
+    // False skins without the correctives, to compare.
     correcting: true,
     levels: [...LEVELS],
     hairReach: HAIR_REACH,
@@ -181,30 +187,41 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
       stats.updateMs = performance.now() - t0;
     },
 
-    // Makes material, drawn on zombie z's skinned meshes, move the shoulders by their correctives
-    // before skinning; its geometry must carry the corrective attributes.
+    // Makes material, drawn on zombie z's skinned meshes, move and turn the skin by its
+    // correctives before skinning; its geometry must carry the corrective attributes.
     correct(material, z) {
       if (!C) return;
-      const [right, left] = featureUniforms[z], per = 3 * C.nf + 1;
+      const u = featureUniforms[z], nf = C.nf, per = 5 * nf + 1;
       const comps = [];
       for (let k = 0; k < Math.ceil(per / 4); k++) { const a = attribute(`corr${k}`, 'vec4'); comps.push(a.x, a.y, a.z, a.w); }
-      const side = comps[3 * C.nf];
-      let disp = vec3(0, 0, 0);
-      for (let j = 0; j < C.nf; j++) disp = disp.add(vec3(comps[3 * j], comps[3 * j + 1], comps[3 * j + 2]).mul(mix(right[j], left[j], side)));
+      const pair = comps[per - 1];
+      // Each pair's share: 1 for the vertex's own pair, 0 for the others and for none.
+      const share = u.map((_, p) => max(float(0), float(1).sub(abs(pair.sub(p)))));
+      const f = Array.from({ length: nf }, (_, j) => u.reduce((acc, uj, p) => acc.add(uj[j].mul(share[p])), float(0)));
+      let disp = vec3(0, 0, 0), turnT = float(0), turnB = float(0);
+      for (let j = 0; j < nf; j++) {
+        disp = disp.add(vec3(comps[3 * j], comps[3 * j + 1], comps[3 * j + 2]).mul(f[j]));
+        turnT = turnT.add(comps[3 * nf + 2 * j].mul(f[j]));
+        turnB = turnB.add(comps[3 * nf + 2 * j + 1].mul(f[j]));
+      }
       const setup = material.setupPosition;
       material.setupPosition = function (builder) {
+        const n = normalLocal.normalize();
+        const a = select(abs(n.x).lessThan(0.9), vec3(1, 0, 0), vec3(0, 1, 0));
+        const t = a.sub(n.mul(a.dot(n))).normalize(), b = cross(n, t);
+        normalLocal.assign(n.add(t.mul(turnT)).add(b.mul(turnB)).normalize());
         positionLocal.addAssign(disp);
         return setup.call(this, builder);
       };
     },
     correctiveAttributes: C ? (verts) => correctiveAttributes(C, verts) : null,
 
-    // Bind-space position of vertex i of zombie z with its shoulder corrective for the pose now.
+    // Bind-space position of vertex i of zombie z with its corrective for the pose now.
     bindPosition(z, i, out) {
       out.fromArray(geometry.attributes.position.array, 3 * i);
-      const s = C ? C.side[i] : -1;
-      if (s < 0) return out;
-      const o = (2 * z + s) * C.nf, q = i * 3 * C.nf;
+      const p = C ? C.pair[i] : -1;
+      if (p < 0) return out;
+      const o = (np * z + p) * C.nf, q = i * 3 * C.nf;
       for (let j = 0; j < C.nf; j++) {
         const f = features[o + j];
         out.x += f * C.D[q + 3 * j];
@@ -215,7 +232,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     },
 
     // Where vertex i of zombie z is now, skinned on the CPU the way the GPU does it (without the
-    // shoulder correctives when corrected is false).
+    // correctives when corrected is false).
     vertex(z, i, out, corrected = true) {
       const { skinIndex, skinWeight } = asset;
       const sk = zombies[z].mesh.skeleton;
