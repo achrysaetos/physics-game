@@ -16,7 +16,7 @@ import { loadCore, DT, EYE_HEIGHT } from '../src/core.js';
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 const GEOM = { plane: 0, sphere: 2, capsule: 3, ellipsoid: 4, cylinder: 5, box: 6 };
 const text = async (name) => (await fetch(`../assets/${name}`)).text();
-const STAGES = ['Roll', 'AllFours', 'Lunge', 'HalfKneel', 'Rise'];
+const STAGES = ['Roll', 'AllFours', 'Lunge', 'HalfKneel', 'Rise', 'Kneel', 'Bear'];
 
 function geomMesh(info, o) {
   const [type, s0, s1, s2] = [info[o], info[o + 1], info[o + 2], info[o + 3]];
