@@ -148,6 +148,8 @@ struct Wound {
   double local[3], normal[3];   // hit point and outward normal in the body's frame
   double pain, age;
   double bleed;                 // ml/s at full blood pressure, before it clots
+  bool through;                 // the round left the body again, at exit
+  double exit[3];               // where it left, in the body's frame
 };
 
 // What each arm is doing; the reflexes pick one per step, later reflexes in the table win.
@@ -410,7 +412,7 @@ enum StateField : int {
   kSfFacing, // z component of the chest's forward axis: -1 face down, 1 face up
   kSfStep,   // step within the get-up stage
   kSfBlood,  // share of the blood volume lost
-  kSfBleed,  // ml/s it is bleeding now
+  kSfBleed,  // ml/s it is bleeding now; once dead, ml/s its wounds drain
   kSfAware,  // consciousness: 1 alert, 0 out
   kSfDown,   // what it does on the floor (Down) while Fallen, else -1
   kSfGrip,   // hands on the player's leg
@@ -2711,6 +2713,42 @@ void torsoPoint(const Zombie& z, const double local[3], double p[3]) {
   mju_addTo3(p, d->xpos + 3 * z.torso);
 }
 
+// Once the heart stops, blood leaves a wound only by its own weight: the column from the heart down
+// to the wound's lowest opening, the entry or, for a round that went through, the exit. Flow scales
+// with the pressure driving it, so a wound drains at its living rate times that column's pressure
+// over the mean arterial pressure (93 mmHg): 13% for an opening 15 cm below the heart, nothing for
+// one above it. It slows as the blood above the opening runs down, over kDrainTau: blood settles
+// through a corpse over tens of minutes (livor mortis shows within half an hour).
+constexpr double kMeanPressure = 12400, kBloodWeight = 1060 * kGravity;  // Pa, Pa per m of blood
+constexpr double kDrainTau = 300;
+constexpr double kHeart[3] = {0, 0.03, -0.08};  // in the torso frame, behind the sternum, left of it
+
+// Height in m of a wound's lowest opening below the heart; 0 when it is at or above it.
+double woundDepth(const Zombie& z, const Wound& w) {
+  const double* R = d->xmat + 9 * w.body;
+  double p[3], heart[3];
+  mju_mulMatVec3(p, R, w.local);
+  double low = p[2];
+  if (w.through) {
+    mju_mulMatVec3(p, R, w.exit);
+    low = std::fmin(low, p[2]);
+  }
+  low += d->xpos[3 * w.body + 2];
+  torsoPoint(z, kHeart, heart);
+  return std::fmax(0, heart[2] - low);
+}
+
+// ml/s the dead body drains: z.t is the time since its heart stopped.
+double drainRate(const Zombie& z) {
+  double sum = 0;
+  for (const Wound& w : z.wounds) {
+    if (w.body < 0) continue;
+    const double clot = kBodyLimbs[bodySite[w.body]].clot;
+    sum += w.bleed * (clot > 0 ? std::exp(-w.age / clot) : 1) * kBloodWeight * woundDepth(z, w) / kMeanPressure;
+  }
+  return sum * std::exp(-z.t / kDrainTau) * (1 - bloodLost(z));
+}
+
 // Startle: within a tenth of a second of any hit the head ducks, the knees dip and both hands come
 // up in front of the face.
 void startle(Zombie& z, const Sense&, Intent& in) {
@@ -3363,6 +3401,8 @@ void control(Zombie& z) {
       z.bledOut = true;
       enter(z, Brain::Dead);
     }
+  } else {
+    z.bled += drainRate(z) * dt;
   }
 
   const bool down = s.tilt > kFallTilt || s.height < kFallHeight;
@@ -3534,7 +3574,7 @@ void writeOutputs() {
     o[kSfFacing] = (float)d->xmat[9 * z.torso + 6];
     o[kSfStep] = (float)z.sub;
     o[kSfBlood] = (float)bloodLost(z);
-    o[kSfBleed] = (float)(z.brain == Brain::Dead ? 0 : bleedRate(z));
+    o[kSfBleed] = (float)(z.brain == Brain::Dead ? drainRate(z) : bleedRate(z));
     o[kSfAware] = (float)(z.brain == Brain::Dead ? 0 : consciousness(z));
     o[kSfDown] = z.brain == Brain::Fallen ? (float)z.down : -1;
     int grip = 0;
@@ -3560,6 +3600,28 @@ void applyImpulse(int body, const double point[3], const double impulse[3]) {
 
 enum HitFlag : int { kHitZombie = 1, kHitKilled = 2, kHitKnockdown = 4 };
 
+// Where a round along dir through point leaves the body: the first of its geoms met coming back
+// along the line from 0.7 m beyond. A pellet (under kPelletSize rounds of impulse) stops in a
+// segment as thick as a thigh or the trunk, as buckshot does, though not in the head.
+constexpr double kPelletSize = 0.75, kStopsPellet = 0.05;
+bool exitPoint(int body, const double point[3], const double dir[3], double size, double out[3]) {
+  const int g0 = m->body_geomadr[body], g1 = g0 + m->body_geomnum[body];
+  double thick = 0;
+  for (int g = g0; g < g1; g++) thick = std::fmax(thick, m->geom_size[3 * g]);
+  if (size < kPelletSize && thick >= kStopsPellet && bodyLimb[body] != kHead) return false;
+  double back[3], from[3];
+  mju_scl3(back, dir, -1 / mju_norm3(dir));
+  mju_addScl3(from, point, back, -0.7);
+  double best = -1;
+  for (int g = g0; g < g1; g++) {
+    const double t = mju_rayGeom(d->geom_xpos + 3 * g, d->geom_xmat + 9 * g, m->geom_size + 3 * g, from, back, m->geom_type[g], nullptr);
+    if (t >= 0 && (best < 0 || t < best)) best = t;
+  }
+  if (best < 0 || best > 0.69) return false;
+  mju_addScl3(out, from, back, best);
+  return true;
+}
+
 // Records the wound where the round went in and sets off the reflexes that answer it.
 // A round landing close to an open wound on the same body, as shotgun pellets do, deepens it.
 // size is the round's impulse in units of kRoundImpulse.
@@ -3575,8 +3637,15 @@ void wound(Zombie& z, int body, const double point[3], const double normal[3], c
   }
   const double bleed = kBodyLimbs[bodySite[body]].bleed * size;
   if (slot >= 0) {
-    z.wounds[slot].pain += pain;
-    z.wounds[slot].bleed += bleed;
+    Wound& w = z.wounds[slot];
+    w.pain += pain;
+    w.bleed += bleed;
+    double exitAt[3];
+    if (!w.through && exitPoint(body, point, dir, size, exitAt)) {
+      w.through = true;
+      mju_sub3(rel, exitAt, d->xpos + 3 * body);
+      mju_mulMatTVec3(w.exit, R, rel);
+    }
   } else {
     slot = 0;
     for (int i = 0; i < kMaxWounds; i++) {
@@ -3597,6 +3666,12 @@ void wound(Zombie& z, int body, const double point[3], const double normal[3], c
     w.pain = pain;
     w.age = 0;
     w.bleed = bleed;
+    double exitAt[3];
+    w.through = exitPoint(body, point, dir, size, exitAt);
+    if (w.through) {
+      mju_sub3(rel, exitAt, d->xpos + 3 * body);
+      mju_mulMatTVec3(w.exit, R, rel);
+    }
     for (int side = 0; side < 2; side++) {
       if (z.clutch[side] == slot) z.clutch[side] = -1;
     }
@@ -3620,10 +3695,12 @@ void wound(Zombie& z, int body, const double point[3], const double normal[3], c
 
 int hit(int zi, int body, const double point[3], const double normal[3], const double dir[3], double impulseMag) {
   Zombie& z = zombies[zi];
-  if (z.brain == Brain::Dead) return kHitZombie;
   const Limb limb = (Limb)bodyLimb[body];
   const LimbDamage& dmg = kLimbDamage[limb];
-  if (dmg.lethal) {
+  // A corpse takes its wounds too: they drain like any other.
+  if (z.brain == Brain::Dead || dmg.lethal) {
+    wound(z, body, point, normal, dir, 0, impulseMag / kRoundImpulse);
+    if (z.brain == Brain::Dead) return kHitZombie;
     enter(z, Brain::Dead);
     return kHitZombie | kHitKilled;
   }
@@ -3658,7 +3735,7 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   mju_zero(d->qvel + z.dof, kZombieNv);
   for (double& s : z.strength) s = 1;
   z.stagger = 0;
-  for (Wound& w : z.wounds) w = {-1, {0, 0, 0}, {0, 0, 0}, 0, 0, 0};
+  for (Wound& w : z.wounds) w = {-1, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, false, {0, 0, 0}};
   z.bled = 0;
   z.ooze = 0;
   z.startle = 0;

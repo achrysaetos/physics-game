@@ -416,6 +416,39 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
     `after the first second the head turns at most ${fmt(turnSpread)} deg on the neck in any second of the agony (need < 10); after death bodies move at most ${fmt(1000 * stillAfter, 1)} mm/s (need < 5)`);
 }
 
+// Dead, a body drains by its own weight: a round fired down through the chest of a corpse on the
+// floor opens it below the heart as well as on top, and it drains, slower by the minute; buckshot
+// that stops in the chest opens it only on top, above the heart, and adds nothing. Each against the
+// same corpse with only the head wound that killed it.
+{
+  const corpse = async (shot) => {
+    const core = await scene(4);
+    shoot(core, 'head', null, PISTOL_IMPULSE);
+    core.step(steps(6));
+    const p = part(core, 'torso');
+    let hitTorso = true;
+    for (const [impulse, n] of shot) {
+      for (let k = 0; k < n; k++) {
+        core.shoot([p[0], p[1], p[2] + 1.5], [0, 0, -1], impulse);
+        hitTorso &&= core.lastHit().body === core.bodyId('z0_torso');
+      }
+    }
+    const before = state(core).blood;
+    core.step(steps(5));
+    const early = state(core).bleed;
+    core.step(steps(110));
+    const late = state(core).bleed;
+    core.step(steps(5));
+    return { ml: (state(core).blood - before) * 5000, early, late, hitTorso, dead: core.zombie(0).brain === 'Dead' };
+  };
+  const head = await corpse([]);
+  const through = await corpse([[PISTOL_IMPULSE, 1]]);
+  const pellets = await corpse([[SHOTGUN_IMPULSE / 9, 9]]);
+  const gain = through.ml - head.ml, stopped = pellets.ml - head.ml;
+  check('a corpse drains through its lowest wound', head.dead && through.hitTorso && pellets.hitTorso && gain >= 5 && Math.abs(stopped) < 1 && through.late < 0.8 * through.early,
+    `over 2 min after a round down through the chest ${fmt(gain, 1)} ml more than the head wound alone (${fmt(head.ml, 1)} ml; need >= 5), draining ${fmt(through.early, 2)} ml/s at 5 s and ${fmt(through.late, 2)} ml/s at 115 s; nine pellets stopped in the top of the chest ${fmt(stopped, 1)} ml (need < 1)`);
+}
+
 {
   const core = await scene(8);
   shoot(core, 'thigh_left', 'shin_left', PISTOL_IMPULSE);

@@ -3613,6 +3613,38 @@ int floorCmd(int first, int n) {
   return 0;
 }
 
+// Blood a body drains after death, over seeds 1..n: shot (pistol or shotgun, chest or belly), killed
+// by a round to the head 3 s later, then left 5 min. Prints ml drained in the first minute and in
+// all, and how many of its wounds open below the heart.
+int drainCmd(int n) {
+  initWorld(1);
+  const Zombie& z = zombies[0];
+  for (int seed = 1; seed <= n; seed++) {
+    uint32_t a = seed;
+    auto rnd = [&] { return mulberry(a) / 4294967296.0; };
+    const double ang = rnd() * 2 * mjPI, r = 3 + rnd() * 3, walk = 1 + rnd();
+    const char* body = rnd() < 0.5 ? "z0_torso" : "z0_waist_lower";
+    const double impulse = seed % 2 ? kShotgun : 2.88;
+    dw_set_player(0, 0, 0);
+    dw_respawn(0, r * std::cos(ang), r * std::sin(ang), ang + mjPI);
+    dw_step((int)std::lround(walk / 0.005));
+    shootAt(body, impulse);
+    dw_step(600);
+    shootAt("z0_head", 2.88);
+    const double atDeath = z.bled;
+    double minute = 0;
+    for (int i = 0; i < 300 * 200; i++) {
+      dw_step(1);
+      if (i == 60 * 200) minute = z.bled - atDeath;
+    }
+    int open = 0, low = 0;
+    for (const Wound& w : z.wounds) open += w.body >= 0, low += w.body >= 0 && woundDepth(z, w) > 0;
+    std::printf("seed %2d %-7s %-11s brain %d: lost %4.0f ml alive, drained %3.0f ml in 1 min, %3.0f ml in 5 min; %d of %d wounds open below the heart\n", seed,
+                impulse > 3 ? "shotgun" : "pistol", body + 3, (int)z.brain, atDeath, minute, z.bled - atDeath, low, open);
+  }
+  return 0;
+}
+
 // Reference poses for the trainer's motion prior, one line each: source, mirrored, time, then qpos
 // of the zombie placed on the floor. The baked clips (core/getup.h) at their own rate and the CMU
 // subject 140 get-ups (optimize/data) at half theirs, each also mirrored.
@@ -3743,6 +3775,7 @@ int bench() {
 int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "parity") return parity();
+  if (cmd == "drain") return drainCmd(argc > 2 ? std::atoi(argv[2]) : 12);
   if (cmd == "floor" && argc > 3) return floorCmd(std::atoi(argv[2]), std::atoi(argv[3]));
   if (cmd == "agony") return agonyCmd(argc > 2 ? std::atof(argv[2]) : 0.3);
   if (cmd == "rom") return romCmd(argc > 2 ? std::atoi(argv[2]) : 20);
