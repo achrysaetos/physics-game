@@ -14,6 +14,7 @@
   "skinIndex u8x4",
   "skinWeight u8x4",
   "cloth u8",
+  "hair cover u8",
   "pad to 4 bytes",
   "index u32x3",
   "lodIndex u32x3 per lodTriangles entry"

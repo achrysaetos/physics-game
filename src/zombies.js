@@ -4,6 +4,7 @@
 // lowest level always casts the shadow: in SHADOW_LAYER it is seen only by the sun's camera.
 import * as THREE from 'three';
 import { bodyGeometry } from './body.js';
+import { hairGeometry, hairMaterial } from './hair.js';
 
 const ZOMBIE_GROUP = 1;
 // Distance in meters at which each detail level takes over: full, then the asset's lods in order.
@@ -38,6 +39,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     return g.setIndex(new THREE.BufferAttribute(index, 1));
   })];
   const lowest = geometries.length - 1;
+  const hairGeom = hairGeometry(asset, fit), hairMat = hairMaterial(null);
   const bodySegments = [];
 
   const zombies = [];
@@ -66,7 +68,12 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
       return m;
     });
     meshes[lowest].layers.set(SHADOW_LAYER);
-    zombies.push({ mesh: meshes[0], meshes, level: 0, bones, boneGeom });
+    const hair = new THREE.SkinnedMesh(hairGeom, hairMat);
+    hair.bind(skeleton, new THREE.Matrix4());
+    hair.frustumCulled = false;
+    hair.receiveShadow = true;
+    scene.add(hair);
+    zombies.push({ mesh: meshes[0], meshes, hair, level: 0, bones, boneGeom });
   }
 
   const _q = new THREE.Quaternion(), _p = new THREE.Vector3(), _s = new THREE.Vector3(1, 1, 1);
@@ -106,6 +113,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
         z.level = level;
         const seen = frustum.intersectsSphere(_sphere);
         z.meshes.forEach((m, k) => { if (k < lowest) m.visible = seen && k === level; });
+        z.hair.visible = seen && level < lowest;
         z.meshes[lowest].layers.set(seen && level === lowest ? 0 : SHADOW_LAYER);
       }
       stats.updateMs = performance.now() - t0;

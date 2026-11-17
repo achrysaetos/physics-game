@@ -146,8 +146,8 @@ export async function loadBodyAsset(base) {
   return {
     meta,
     position: take(Float32Array, 3 * n), normal: take(Float32Array, 3 * n), uv: take(Float32Array, 2 * n),
-    skinIndex: take(Uint8Array, 4 * n), skinWeight: take(Uint8Array, 4 * n), cloth: take(Uint8Array, n),
-    index: (o += (4 - (n % 4)) % 4, take(Uint32Array, 3 * t)),
+    skinIndex: take(Uint8Array, 4 * n), skinWeight: take(Uint8Array, 4 * n), cloth: take(Uint8Array, n), hair: take(Uint8Array, n),
+    index: (o += (4 - ((2 * n) % 4)) % 4, take(Uint32Array, 3 * t)),
     lods: meta.lodTriangles.map((n) => take(Uint32Array, 3 * n)),
   };
 }

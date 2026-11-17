@@ -4,7 +4,7 @@
 // usage: node scripts/build-body.mjs [base.obj]   (downloads the mesh when no path is given)
 import fs from 'fs';
 import path from 'path';
-import { bakeTextures, makeShader, makeRelief } from './bake-skin.mjs';
+import { bakeTextures, makeShader, makeRelief, makeHair } from './bake-skin.mjs';
 import { lodIndex } from './body-lod.mjs';
 
 const OUT = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'assets', 'visual');
@@ -335,9 +335,11 @@ const LODS = [0.45, 0.2];
 const lods = LODS.map((keep) => lodIndex(geo.pos, geo.uv, geo.tris, (t) => geo.group[geo.tris[3 * t]] === 'body', keep));
 
 const n = geo.src.length;
-const parts = [geo.pos, normals, geo.uv, skin.index, skin.weight, cloth, geo.tris, ...lods];
+const hairAt = makeHair(J);
+const hair = Uint8Array.from({ length: n }, (_, i) => (geo.group[i] === 'body' ? Math.round(255 * hairAt([restPos[3 * i], restPos[3 * i + 1], restPos[3 * i + 2]])) : 0));
+const parts = [geo.pos, normals, geo.uv, skin.index, skin.weight, cloth, hair, geo.tris, ...lods];
 const bytes = parts.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength));
-bytes.splice(6, 0, Buffer.alloc((4 - (n % 4)) % 4));
+bytes.splice(7, 0, Buffer.alloc((4 - ((2 * n) % 4)) % 4));
 const bin = Buffer.concat(bytes);
 const eyes = { right: J['r-eye'], left: J['l-eye'] };
 fs.mkdirSync(OUT, { recursive: true });
@@ -348,7 +350,7 @@ fs.writeFileSync(path.join(OUT, 'body.json'), JSON.stringify({
   vertices: n,
   triangles: geo.tris.length / 3,
   lodTriangles: lods.map((l) => l.length / 3),
-  layout: ['position f32x3', 'normal f32x3', 'uv f32x2', 'skinIndex u8x4', 'skinWeight u8x4', 'cloth u8', 'pad to 4 bytes', 'index u32x3', 'lodIndex u32x3 per lodTriangles entry'],
+  layout: ['position f32x3', 'normal f32x3', 'uv f32x2', 'skinIndex u8x4', 'skinWeight u8x4', 'cloth u8', 'hair cover u8', 'pad to 4 bytes', 'index u32x3', 'lodIndex u32x3 per lodTriangles entry'],
   segments: S.map(({ name, from, to, roll }) => ({ name, from, to, roll })),
   joints: J,
   eyes,
