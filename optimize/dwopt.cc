@@ -1861,6 +1861,60 @@ int tuckCmd(const std::string& startsPath, int idx, double hip, double knee, dou
   return 0;
 }
 
+// test/scenarios.mjs "brawl gauntlet": random shots and shoves, then 9 s to recover.
+int gauntletCmd(int first, int n) {
+  initWorld(1);
+  const Zombie& z = zombies[0];
+  int fellSeqs = 0, recovered = 0, deaths = 0, unstable = 0;
+  const int warn0 = dw_warnings();
+  auto run = [](double sec) { dw_step((int)std::lround(sec / 0.005)); };
+  for (int seed = first; seed < first + n; seed++) {
+    uint32_t st = seed;
+    auto rnd = [&] { return mulberry(st) / 4294967296.0; };
+    const double a = rnd() * 2 * mjPI, r = 3 + rnd() * 5;
+    dw_set_player(0, 0, 0);
+    dw_respawn(0, r * std::cos(a), r * std::sin(a), std::atan2(-r * std::sin(a), -r * std::cos(a)));
+    run(0.5 + rnd());
+    const int nev = 1 + (int)(rnd() * 4);
+    for (int e = 0; e < nev; e++) {
+      const double zx = (float)d->xpos[3 * z.torso], zy = (float)d->xpos[3 * z.torso + 1];
+      if (rnd() < 0.6) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "z0_%s", kTargets[(int)(rnd() * 11)]);
+        const double* p = d->xpos + 3 * dw_body_id(name);
+        const double t[3] = {p[0], p[1], p[2]};
+        const double ang = rnd() * 2 * mjPI, dist = 2 + rnd() * 3;
+        const double o[3] = {t[0] + dist * std::cos(ang), t[1] + dist * std::sin(ang), 0.8 + rnd() * 1.2};
+        dw_set_player(o[0], o[1], ang + mjPI);
+        dw_shoot(o[0], o[1], o[2], t[0] - o[0], t[1] - o[1], t[2] - o[2], 2.88 * (0.5 + rnd()));
+      } else {
+        const double ang = rnd() * 2 * mjPI;
+        dw_set_player(zx + std::cos(ang), zy + std::sin(ang), ang + mjPI);
+        dw_shove(35 * (0.5 + rnd()), 1.6);
+      }
+      dw_set_player(0, 0, 0);
+      run(rnd() * 2.5);
+    }
+    const double before = std::hypot(d->xpos[3 * z.torso], d->xpos[3 * z.torso + 1]);
+    run(9);
+    const double closed = before - std::hypot(d->xpos[3 * z.torso], d->xpos[3 * z.torso + 1]);
+    unstable += dw_nonfinite() != 0;
+    if (z.brain == Brain::Dead) {
+      deaths++;
+    } else if (z.falls > 0) {
+      fellSeqs++;
+      const bool ok = z.brain == Brain::Walk || closed >= 0.5;
+      recovered += ok;
+      if (!ok && std::getenv("DW_VERBOSE"))
+        std::printf("seed %d: brain %d stage %d h %.2f closed %.2f knees %.2f/%.2f\n", seed, (int)z.brain, (int)z.stage, d->xpos[3 * z.torso + 2], closed,
+                    z.strength[kKneeR], z.strength[kKneeL]);
+    }
+  }
+  std::printf("gauntlet: recovered %d/%d = %.1f%%, deaths %d, non-finite %d, warnings %d\n", recovered, fellSeqs, 100.0 * recovered / std::max(1, fellSeqs), deaths,
+              unstable, dw_warnings() - warn0);
+  return 0;
+}
+
 int bench() {
   initWorld(1);
   dw_respawn(0, 4, 0, mjPI);
@@ -1878,6 +1932,7 @@ int main(int argc, char** argv) {
   if (cmd == "parity") return parity();
   if (cmd == "bench") return bench();
   if (cmd == "tuck" && argc > 6) return tuckCmd(argv[2], std::atoi(argv[3]), std::atof(argv[4]), std::atof(argv[5]), std::atof(argv[6]));
+  if (cmd == "gauntlet" && argc > 3) return gauntletCmd(std::atoi(argv[2]), std::atoi(argv[3]));
   if (cmd == "legshot") return legshotCmd();
   if (cmd == "knockdown" && argc > 3) return knockdownCmd(std::atoi(argv[2]), std::atoi(argv[3]));
   if (cmd == "plan" && argc > 5) return planCmd(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]));
