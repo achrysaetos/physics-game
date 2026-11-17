@@ -26,7 +26,7 @@ Each lab replays a test's scene natively in seconds. Set `DW_ROOT` to the repo r
 | `dwopt roll <starts> <s>` | harvested lying states | how many roll face down; with `DW_STAGE=<n>`, how many stand from that get-up stage |
 | `dwopt tuck <starts> <i> <hip> <knee> <push>` | one lying state | hip and chest height under a held tuck pose |
 | `dwopt crouch <starts> <i> <pitch> <hip> <knee> <rise>` | a teleported crouch | whether the walk's balance stands it up |
-| `dwopt light <first> <n>` | `test/reflexes.mjs` light knockdowns (shove or trip at full strength) | per seed: stood time, peaks, brain and stage timeline |
+| `dwopt light <first> <n>` | `test/reflexes.mjs` light knockdowns (shove or trip at full strength) | per seed: stood time, peaks, how far into the get-up reference it got (`ref`), brain and stage timeline |
 | `dwopt down <seed> <s> <near>` | `test/reflexes.mjs` shotgun knockdowns, player at the origin or `near` m off | each floor activity as it starts, with blood, consciousness and grip; `DW_FORCE=<n>` holds one activity, `DW_TRACE=<t>` prints breathing from `t` |
 | `dwopt drag <starts> <s>` | harvested lying states | army-crawl speed toward the player (`DW_SPLIT=0/1` halves, `DW_FULL=1` full strength) |
 
@@ -38,6 +38,8 @@ Each lab replays a test's scene natively in seconds. Set `DW_ROOT` to the repo r
 | `dwopt bake <out.h> Name=<keys or tsv>...` | key files or retargeted mocap (`optimize/data/getup-*.tsv`) | writes the reference table (`core/getup.h`) after checking the left-right mirror |
 | `dwopt refframes <clip> <mirror> <every>` | a baked reference, posed frame by frame | stick frames for `view.py` |
 | `dwopt trackref <clip> <mirror> <from> <idx> [s]` | the tracked get-up (`trackStep`) from `<from>`; `DW_T0` is where in the reference it starts | COM, chest and reference clock per 0.25 s; `DW_FRAMES` draws it; build with `DWFLAGS=-DWBC_DEBUG` for support, contacts and point goals |
+
+`node test/trackcost.mjs [down] [s]` (with `TUNE=kTrackEvery=4,...`) shoves `down` of 20 zombies over at once and prints the wasm step cost by how many run the tracked get-up.
 
 `<from>` is `supine`, `prone`, `ref:<clip>,<t>` (a baked reference's pose at t, at rest on the floor), `pose:<pelvis lean>,<hip_y>,<knee>,<ankle_y>,<abdomen_y>` (dropped onto the
 floor at that pose) or a starts file. From a starts file the muscles take that start's tone and

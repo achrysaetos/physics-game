@@ -154,7 +154,7 @@ struct Wound {
 enum class Arm : int { Reach, Guard, Clutch, Brace, Limp };
 
 enum class Brain : int { Walk, Fallen, GettingUp, Crawl, Dead };
-enum class Stage : int { Roll, AllFours, Lunge, HalfKneel, Rise, Kneel, Bear };
+enum class Stage : int { Roll, AllFours, Lunge, HalfKneel, Rise, Kneel, Bear, Track };
 // What it is doing while it lies on the floor (Brain::Fallen); see kDownSpecs.
 enum class Down : int { Writhe, Curl, Rest, Strain, Side, Reach, Grab, Drag, Agonal, kCount };
 constexpr int kDownCount = (int)Down::kCount;
@@ -273,24 +273,39 @@ enum Tune : int {
   kWbcDamp,       // share of each muscle's damping kept as implicit damping under the QP
   kWbcSlideReg,   // how much more a force on a part that is not planted costs
   kWbcLiftReg,    // x the force cost on a hand, knee or foot the motion lifts
+  kWbcFlatW,      // weight that keeps a planted foot on its sole
+  kWbcFlatKp,     // 1/s^2
   kTrackComW,     // tracked get-up: weight of the COM goal
+  kTrackComZW,    // weight of its height
+  kTrackRiseStep, // m of height asked for beyond where it is
   kTrackComKp,    // 1/s^2
-  kTrackRotW,     // weight of the chest's orientation
+  kTrackRotW,     // weight of the chest's orientation while lying
+  kTrackRotUpW,   // ...once the COM is up
+  kTrackLowCom,   // m of reference COM height below which the trunk weight is the lying one
+  kTrackPelvisW,  // weight of the pelvis's orientation
   kTrackRotKp,    // 1/s^2
   kTrackPostureW, // weight of the joint posture
   kTrackPostureKp,
   kTrackPointW,   // weight of hands, knees and feet not yet planted
   kTrackSlow,     // the reference plays this many times slower than the person moved
-  kTrackComLag,   // m of COM lag at which the reference's clock starts to slow
-  kTrackRotLag,   // rad of chest lag likewise
+  kTrackRotLag,   // rad the chest may lag the reference before the reference waits
   kTrackGiveUp,   // s stalled before it gives the attempt up
   kTrackAhead,    // s ahead at which a part still holding the body counts as support
   kTrackMargin,   // m the COM goal keeps inside the support
+  kTrackCentre,   // share of the way the COM goal moves to the middle of the support
   kTrackEase,     // s over which the COM goal eases to a new spot over the floor
-  kTrackRiseLag,  // m the COM may hang below the reference's before the reference waits
+  kTrackLand,     // s a part may be due on the floor before the reference waits for it
+  kTrackArmW,     // posture weight of an arm that holds nothing up
+  kTrackHandover, // s the reference waits for the COM to move over the next support
+  kTrackLatest,   // s into the reference a get-up may start, still on the floor
+  kTrackHandoff,  // s into the reference where the walk's balance takes over
   kTrackPlaced,   // m from its spot within which a hand, knee or foot on the floor counts as placed
   kTrackStepUp,   // m a hand, knee or foot down in the wrong spot lifts to move
-  kTrackSwingLag, // m off its path at which a lifted hand, knee or foot stops the reference
+  kTrackFree,     // s into the reference before which the clock never waits: the roll and push-up need momentum
+  kTrackResync,   // rad the chest may lag the reference there before the reference goes back to the body
+  kTrackRolled,   // s into the reference where the roll should have brought the body face down
+  kTrackEvery,    // steps per whole-body solve while tracking
+  kTrackSlots,    // zombies that may run the tracked rise at once
   kTuneCount
 };
 
@@ -407,24 +422,39 @@ double tune[kTuneCount] = {
     0.3,    // kWbcDamp
     30,     // kWbcSlideReg
     100,    // kWbcLiftReg
+    10,     // kWbcFlatW
+    100,    // kWbcFlatKp
     10,     // kTrackComW
+    3,      // kTrackComZW
+    0.05,   // kTrackRiseStep
     25,     // kTrackComKp
-    3,      // kTrackRotW
+    30,     // kTrackRotW
+    3,      // kTrackRotUpW
+    0.3,    // kTrackLowCom
+    3,      // kTrackPelvisW
     40,     // kTrackRotKp
     0.3,    // kTrackPostureW
     40,     // kTrackPostureKp
     3,      // kTrackPointW
-    1.5,    // kTrackSlow
-    0.3,    // kTrackComLag
-    0.5,    // kTrackRotLag
+    1,      // kTrackSlow
+    1,      // kTrackRotLag
     2.0,    // kTrackGiveUp
     0.3,    // kTrackAhead
     0.04,   // kTrackMargin
+    0.5,    // kTrackCentre
     0.2,    // kTrackEase
-    0.05,   // kTrackRiseLag
+    0.15,   // kTrackLand
+    3,      // kTrackArmW
+    0.5,    // kTrackHandover
+    2.8,    // kTrackLatest
+    4.9,    // kTrackHandoff
     0.2,    // kTrackPlaced
     0.08,   // kTrackStepUp
-    0.2,    // kTrackSwingLag
+    3.4,    // kTrackFree
+    1.0,    // kTrackResync
+    1.6,    // kTrackRolled
+    4,      // kTrackEvery
+    2,      // kTrackSlots
 };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
@@ -509,9 +539,12 @@ struct Zombie {
   int refClip;      // get-up reference it tracks (kRefClips), mirrored left for right
   bool refMirror;
   double refT;      // s into the reference
-  double refStall;  // s it has been held back to a crawl of the reference's pace
-  unsigned refPlaced;  // kBodyLimbs bits down where the reference puts them
+  double refStall;  // s the reference has waited for the body
+  unsigned refStance;  // kBodyLimbs bits planted last step
+  double refHand;   // s the COM has been short of the support it is to move onto
   double refGoal[2];  // COM goal over the floor, eased toward where the reference puts it
+  int refHold;      // steps left on which the last solve's torques are held instead of solving again
+  bool refWaiting;  // the reference waited on the last solve
 };
 
 // One muscle's command for this step: PD toward target plus a feedforward torque (N*m).
@@ -1409,6 +1442,7 @@ struct WbcGoal {
   unsigned load;    // bit per kBodyLimbs index: sites the floor may push on
   unsigned stance;  // of those, the ones planted: friction holds them and they must not slide
   unsigned lift;    // of those, the ones on their way up: the floor pushes on them only as a last resort
+  unsigned flat;    // feet to keep flat on their soles
   WbcPoint pts[kWbcPoints];
   int npts;
 };
@@ -1593,6 +1627,21 @@ int wbc(Zombie& z, const WbcGoal& g, Muscle cmd[kActCount]) {
     const double kd = 2 * std::sqrt(g.rotKp);
     for (int i = 0; i < 3; i++) a[i] = g.rotKp * e[i] - kd * v[i];
     const double w[3] = {wRot[b], wRot[b], wRot[b]};
+    task(Jz, nz, a, w, 3);
+  }
+  for (int s : {6, 9}) {
+    if (!(g.flat >> s & 1)) continue;
+    const int body = z.site[s];
+    mj_jacBody(m, d, nullptr, jacr, body);
+    local(jacr);
+    const double* R = d->xmat + 9 * body;
+    const double up[3] = {R[2], R[5], R[8]}, world[3] = {0, 0, 1};
+    double e[3], v[3], a[3];
+    mju_cross(e, up, world);
+    rate(v);
+    const double kd = 2 * std::sqrt(tune[kWbcFlatKp]);
+    for (int i = 0; i < 3; i++) a[i] = tune[kWbcFlatKp] * e[i] - kd * v[i];
+    const double w[3] = {tune[kWbcFlatW], tune[kWbcFlatW], 0};
     task(Jz, nz, a, w, 3);
   }
   for (int k = 0; k < g.npts; k++) {
@@ -2268,7 +2317,7 @@ int siteMirror(int s) {
 }
 
 struct RefPose {
-  double q[kActCount], qd[kActCount], torso[4], com[3], site[kSites][3];
+  double q[kActCount], qd[kActCount], torso[4], pelvis[4], com[3], site[kSites][3];
   unsigned touch;
 };
 
@@ -2288,6 +2337,8 @@ void refSample(int clip, bool mirror, double t, RefPose& out) {
   }
   for (int k = 0; k < 4; k++) ta[k] = A.torso[k], tb[k] = B.torso[k];
   slerp(ta, tb, u, torso);
+  for (int k = 0; k < 4; k++) ta[k] = A.pelvis[k], tb[k] = B.pelvis[k];
+  slerp(ta, tb, u, out.pelvis);
   for (int k = 0; k < 3; k++) out.com[k] = A.com[k] + u * (B.com[k] - A.com[k]);
   for (int s = 0; s < kSites; s++)
     for (int k = 0; k < 3; k++) out.site[s][k] = A.site[s][k] + u * (B.site[s][k] - A.site[s][k]);
@@ -2301,6 +2352,8 @@ void refSample(int clip, bool mirror, double t, RefPose& out) {
   mirrorPose(q, torso, out.q, out.torso);
   mirrorPose(out.qd, torso, qd, unused);
   mju_copy(out.qd, qd, kActCount);
+  out.pelvis[1] = -out.pelvis[1];
+  out.pelvis[3] = -out.pelvis[3];
   out.com[1] = -out.com[1];
   double site[kSites][3];
   unsigned touch = 0;
@@ -2316,17 +2369,16 @@ void refSample(int clip, bool mirror, double t, RefPose& out) {
 }
 
 // Turn about the vertical that best lays the reference's trunk onto the body's.
-double refHeading(const Zombie& z, const RefPose& ref) {
-  double Rt[9], Rp[9], N[4] = {0, 0, 0, 0};
-  mju_quat2Mat(Rt, ref.torso);
-  // The pelvis follows the chest through the abdomen; the chest alone sets the heading.
-  (void)Rp;
-  const double* A = d->xmat + 9 * z.torso;
+// The turn about the vertical that best carries the reference's `want` orientation onto the body's.
+double refHeading(const double want[4], int body) {
+  double R[9], N[4];
+  mju_quat2Mat(R, want);
+  const double* A = d->xmat + 9 * body;
   // N = R_ref R_act' restricted to the xy block.
   for (int i = 0; i < 2; i++)
     for (int j = 0; j < 2; j++) {
       double v = 0;
-      for (int k = 0; k < 3; k++) v += Rt[3 * i + k] * A[3 * j + k];
+      for (int k = 0; k < 3; k++) v += R[3 * i + k] * A[3 * j + k];
       N[2 * i + j] = v;
     }
   return std::atan2(N[1] - N[2], N[0] + N[3]);
@@ -2408,6 +2460,7 @@ void intoSupport(const double (*pts)[2], int n, double margin, double p[2]) {
 }
 
 constexpr double kRefContact = 0.05;  // a body part this near the floor can bear weight
+constexpr double kRefReach = 0.12;  // a reference part on the floor that is this low is put down, not just leaving
 constexpr int kRefPointSites[kWbcPoints] = {12, 15, 5, 8, 6, 9};  // hands, shins (knees), feet
 
 void trackBegin(Zombie& z, int clip, bool mirror, double t0) {
@@ -2415,187 +2468,230 @@ void trackBegin(Zombie& z, int clip, bool mirror, double t0) {
   z.refMirror = mirror;
   z.refT = t0;
   z.refStall = 0;
-  z.refPlaced = ~0u;
+  z.refStance = 0;
+  z.refHand = 0;
   z.refGoal[0] = z.com[0];
   z.refGoal[1] = z.com[1];
+  z.refHold = (int)(&z - zombies.data()) % (int)tune[kTrackEvery];  // spreads the solves over steps
+  z.refWaiting = false;
   for (double& t : z.wbcTau) t = 0;
 }
 
+// The support polygon of the given parts as the floor sees them now.
+int supportPoints(const Zombie& z, unsigned parts, double (*pts)[2]) {
+  WbcContact sup[kWbcContacts];
+  const int n = wbcContacts(z, parts, parts, sup, kRefContact);
+  for (int k = 0; k < n; k++) pts[k][0] = sup[k].p[0], pts[k][1] = sup[k].p[1];
+  return n;
+}
+
+// The moment up to `latest` in the reference whose trunk lies most like the body's; returns how unlike.
+double refSeek(const Zombie& z, bool mirror, double latest, double& at) {
+  double best = 1e9;
+  at = 0;
+  for (double t = 0; t <= latest; t += 0.1) {
+    RefPose ref;
+    refSample(0, mirror, t, ref);
+    double qy[4], q[4], e[3];
+    yawQuat(qy, refHeading(ref.torso, z.torso));
+    mju_mulQuat(q, qy, ref.torso);
+    quatError(q, d->xquat + 4 * z.torso, e);
+    const double cost = mju_norm3(e) + 2 * std::fabs(ref.com[2] - z.com[2]);
+    if (cost < best) best = cost, at = t;
+  }
+  return best;
+}
+
 // One step of the tracked get-up; false when the attempt is given up.
+//
+// The reference gives the joints' posture and the chest's orientation. Where the hands, knees and
+// feet go is read off the body itself: each goes where the reference puts it relative to the hips
+// (legs) or chest (arms), so a body lying a little differently reaches from where it is. The COM
+// goes where the support allows. The clock runs on time, so rolls and pushes keep their momentum;
+// it waits only at a handover: a part the motion needs on the floor is not down yet, or weight is
+// about to come off a part while the COM is not yet over what stays.
 bool trackStep(Zombie& z, Muscle cmd[kActCount]) {
   const double dt = m->opt.timestep;
-  RefPose ref;
+  // The solve runs every few steps; between solves the joints keep its torques.
+  if (z.refHold > 0) {
+    z.refHold--;
+    for (int a = 0; a < kActCount; a++) {
+      const double scale = std::fmax(1e-3, z.tone * z.strength[a]);
+      const double kd = tune[kWbcDamp] * kActuators[a].kd;
+      cmd[a] = {jointPos(z, a), 0, kd, z.wbcTau[a] / scale + kd * d->qvel[z.jd[a]]};
+    }
+    if (!z.refWaiting) z.refT += dt / tune[kTrackSlow];
+    z.refStall = z.refWaiting ? z.refStall + dt : 0;
+    return z.refStall < tune[kTrackGiveUp];
+  }
+  z.refHold = (int)tune[kTrackEvery] - 1;
+  RefPose ref, soon, landed, earlier;
   refSample(z.refClip, z.refMirror, z.refT, ref);
-  const double yaw = refHeading(z, ref);
-  double com[3], site[kSites][3];
-  rotateZ(yaw, ref.com, com);
+  refSample(z.refClip, z.refMirror, z.refT + tune[kTrackAhead], soon);
+  refSample(z.refClip, z.refMirror, z.refT - tune[kTrackLand], landed);
+  refSample(z.refClip, z.refMirror, z.refT - 4 * tune[kTrackLand], earlier);
+  // The arms reach where the chest faces, the legs where the hips face: either may twist.
+  const double yaw = refHeading(ref.torso, z.torso), hipYaw = refHeading(ref.pelvis, z.pelvis);
+  double site[kSites][3];
   for (int s = 0; s < kSites; s++) rotateZ(yaw, ref.site[s], site[s]);
-  // Body parts that bear weight in the reference and touch the floor now carry the goals over;
-  // one that touches far from where the others put it is still on its way there, and does not.
-  double shift[2] = {0, 0}, low[kSites];
-  bool placed[kSites];
+  double low[kSites], goal[kSites][3];
+  unsigned down = 0;
   for (int s = 0; s < kSites; s++) {
     low[s] = siteLowNow(z.site[s]);
-    placed[s] = (ref.touch >> s & 1) && low[s] < kRefContact;
+    if (low[s] < kRefContact) down |= 1u << s;
+    const int anchor = s >= 10 ? 0 : 3;  // arms from the chest, the rest from the pelvis
+    const double* at = d->xpos + 3 * z.site[anchor];
+    double rel[3];
+    mju_sub3(rel, ref.site[s], ref.site[anchor]);
+    rotateZ(anchor ? hipYaw : yaw, rel, rel);
+    for (int i = 0; i < 2; i++) goal[s][i] = at[i] + rel[i];
+    goal[s][2] = site[s][2];
   }
-  RefPose soon;
-  refSample(z.refClip, z.refMirror, z.refT + tune[kTrackAhead], soon);
-  // Measured from what already holds it: a part just landed has yet to show it landed where it should.
-  unsigned held = 0;
-  for (int s = 0; s < kSites; s++)
-    if (placed[s] && z.refPlaced >> s & 1) held |= 1u << s;
-  {
-    double sum[2] = {0, 0}, n = 0;
-    for (int s = 0; s < kSites; s++) {
-      if (!(held >> s & 1)) continue;
-      const double* p = d->xpos + 3 * z.site[s];
-      for (int i = 0; i < 2; i++) sum[i] += p[i] - site[s][i];
-      n++;
-    }
-    for (int i = 0; i < 2; i++) shift[i] = n > 0 ? sum[i] / n : z.com[i] - com[i];
-  }
-  z.refPlaced = 0;
-  for (int s = 0; s < kSites; s++) {
+  // A part landing far from where the body would put it is in the wrong spot: it lifts and moves.
+  unsigned misplaced = 0;
+  for (int s : kRefPointSites) {
     const double* p = d->xpos + 3 * z.site[s];
-    if (placed[s] && !(held >> s & 1) && std::hypot(p[0] - site[s][0] - shift[0], p[1] - site[s][1] - shift[1]) > tune[kTrackPlaced])
-      placed[s] = false;
-    if (placed[s]) z.refPlaced |= 1u << s;
+    if (z.refT >= tune[kTrackFree] && !(z.refStance >> s & 1) && std::hypot(p[0] - goal[s][0], p[1] - goal[s][1]) > tune[kTrackPlaced]) misplaced |= 1u << s;
   }
+  // Once planted it stays planted while the reference has it down: the body moves over it.
+  const unsigned stance = down & ref.touch & ~misplaced;
+  z.refStance = stance;
 
   WbcGoal g{};
-  for (int i = 0; i < 3; i++) g.com[i] = com[i] + (i < 2 ? shift[i] : 0);
-  // Where the COM sits between the parts that hold it, not how far it is from their average:
-  // a shorter step than the reference's puts the weight between the feet where they did land.
-  {
-    double P[3][3] = {}, rhs[3] = {com[0], com[1], 1}, y[3];
-    int ids[kSites], n = 0;
-    for (int s = 0; s < kSites; s++)
-      if (held >> s & 1) ids[n++] = s;
-    for (int a = 0; a < n; a++) {
-      const double v[3] = {site[ids[a]][0], site[ids[a]][1], 1};
-      for (int i = 0; i < 3; i++)
-        for (int j = 0; j < 3; j++) P[i][j] += v[i] * v[j];
-    }
-    double A[9];
-    for (int i = 0; i < 3; i++)
-      for (int j = 0; j < 3; j++) A[3 * i + j] = P[i][j] + (i == j ? 1e-3 : 0);
-    if (n >= 3 && mju_cholFactor(A, 3, 0) == 3) {
-      mju_cholSolve(y, A, rhs, 3);
-      double at[2] = {0, 0}, ref2[2] = {0, 0};
-      for (int a = 0; a < n; a++) {
-        const double w = y[0] * site[ids[a]][0] + y[1] * site[ids[a]][1] + y[2];
-        const double* p = d->xpos + 3 * z.site[ids[a]];
-        for (int i = 0; i < 2; i++) at[i] += w * p[i], ref2[i] += w * site[ids[a]][i];
-      }
-      for (int i = 0; i < 2; i++) g.com[i] = at[i] + com[i] - ref2[i];
-    }
+  // The COM over what will hold it a moment from now, but not before that is down.
+  double pts[kWbcContacts][2];
+  const unsigned ready = down & ~misplaced, next = soon.touch & ~ready ? stance : ready & soon.touch;
+  const int ns = supportPoints(z, next ? next : stance, pts);
+  double over[2] = {z.com[0], z.com[1]};
+  intoSupport(pts, ns, 0, over);
+  const double outside = std::hypot(over[0] - z.com[0], over[1] - z.com[1]);
+  g.com[0] = z.com[0];
+  g.com[1] = z.com[1];
+  intoSupport(pts, ns, tune[kTrackMargin], g.com);
+  // ...and toward its middle, where a push either way still has room.
+  if (ns > 0) {
+    double mid[2] = {0, 0};
+    for (int k = 0; k < ns; k++) mid[0] += pts[k][0] / ns, mid[1] += pts[k][1] / ns;
+    for (int i = 0; i < 2; i++) g.com[i] += tune[kTrackCentre] * (mid[i] - g.com[i]);
   }
-  // Over what will still hold it a moment from now: weight comes off a hand or knee before it lifts.
-  {
-    unsigned down = 0;
-    for (int s = 0; s < kSites; s++)
-      if (low[s] < kRefContact) down |= 1u << s;
-    // ...but not before what takes the weight next is down.
-    const unsigned keep = soon.touch & ~down ? ref.touch & down : ref.touch & soon.touch & down;
-    WbcContact sup[kWbcContacts];
-    double pts[kWbcContacts][2];
-    const int ns = wbcContacts(z, keep, keep, sup, kRefContact);
-    for (int k = 0; k < ns; k++) pts[k][0] = sup[k].p[0], pts[k][1] = sup[k].p[1];
-#ifdef WBC_DEBUG
-    static int tk = 0;
-    if (++tk % 25 == 0) {
-      std::printf("    support %x: ref %x soon %x |", keep, ref.touch, soon.touch);
-      for (int k = 0; k < ns; k++) std::printf(" %s(%.2f,%.2f)", kBodyLimbs[bodySite[sup[k].body]].body, pts[k][0], pts[k][1]);
-      std::printf("\n");
-    }
-#endif
-    intoSupport(pts, ns, tune[kTrackMargin], g.com);
-    // A new support set moves the goal at once; the body follows a goal that eases there.
-    const double ease = clamp(dt / tune[kTrackEase], 0, 1);
-    for (int i = 0; i < 2; i++) g.com[i] = z.refGoal[i] += ease * (g.com[i] - z.refGoal[i]);
-  }
+  const double ease = clamp(dt / tune[kTrackEase], 0, 1);
+  for (int i = 0; i < 2; i++) g.com[i] = z.refGoal[i] += ease * (g.com[i] - z.refGoal[i]);
+  // Height is asked for a little at a time: a big height error would otherwise outweigh balance.
+  g.com[2] = z.com[2] + clamp(ref.com[2] - z.com[2], -tune[kTrackRiseStep], tune[kTrackRiseStep]);
   g.comW[0] = g.comW[1] = tune[kTrackComW];
-  g.comW[2] = tune[kTrackComW];
+  g.comW[2] = tune[kTrackComZW];
   g.comKp = tune[kTrackComKp];
-  double qy[4], qt[4];
+  double qy[4];
   yawQuat(qy, yaw);
-  mju_mulQuat(qt, qy, ref.torso);
-  mju_copy4(g.torso, qt);
-  g.torsoW = tune[kTrackRotW];
+  mju_mulQuat(g.torso, qy, ref.torso);
+  mju_mulQuat(g.pelvis, qy, ref.pelvis);
+  // Strong on the floor, where turning the trunk is what rolls the body; light once up on its limbs.
+  g.torsoW = ref.com[2] < tune[kTrackLowCom] ? tune[kTrackRotW] : tune[kTrackRotUpW];
+  g.pelvisW = tune[kTrackPelvisW];
   g.rotKp = tune[kTrackRotKp];
-  const double pace = 1 / tune[kTrackSlow];
   for (int a = 0; a < kActCount; a++) {
     g.q[a] = ref.q[a];
-    g.qd[a] = 0;
     g.postureW[a] = tune[kTrackPostureW];
   }
+  // An arm that is not holding the body up keeps to the reference's pose instead of drifting.
+  for (int side = 0; side < 2; side++)
+    if (!(ref.touch >> (side ? 15 : 12) & 1))
+      for (int a : kArmActs[side]) g.postureW[a] = tune[kTrackArmW];
   g.postureKp = tune[kTrackPostureKp];
-  g.load = g.stance = g.lift = 0;
-  for (int s = 0; s < kSites; s++) {
+  for (int s = 0; s < kSites; s++)
     if (low[s] < kWbcNear) g.load |= 1u << s;
-    if (placed[s]) g.stance |= 1u << s;
-  }
-  // A hand, knee or foot the motion lifts: the plan takes its weight off before it goes.
-  for (int s : kRefPointSites)
-    if (!(ref.touch >> s & 1)) g.lift |= 1u << s;
-  for (int k = 0; k < kWbcPoints; k++) {
-    const int s = kRefPointSites[k];
-    if (placed[s]) continue;
+  g.stance = stance;
+  g.flat = stance & (1u << 6 | 1u << 9);
+  for (int s : kRefPointSites) {
+    if (stance >> s & 1) continue;
     WbcPoint& pt = g.pts[g.npts++];
     pt.site = s;
-    mju_zero3(pt.local);
-    for (int i = 0; i < 3; i++) pt.p[i] = site[s][i] + (i < 2 ? shift[i] : 0);
-    mju_zero3(pt.v);
+    mju_copy3(pt.p, goal[s]);
     pt.w = tune[kTrackPointW];
-    // Down in the wrong spot: lift it clear and set it down again rather than drag it.
-    const double* p = d->xpos + 3 * z.site[s];
-    const double off = std::hypot(p[0] - pt.p[0], p[1] - pt.p[1]);
-    if (ref.touch >> s & 1 && off > 0.5 * tune[kTrackPlaced]) {
-      pt.p[2] += tune[kTrackStepUp] * std::fmin(1, off / tune[kTrackPlaced]);
+    // Off the floor in the reference, or down in the wrong spot: its weight comes off, and a
+    // misplaced one lifts clear to move rather than drag.
+    if (!(ref.touch >> s & 1)) {
       g.lift |= 1u << s;
+    } else if (down >> s & 1) {
+      g.lift |= 1u << s;
+      pt.p[2] += tune[kTrackStepUp];
+    } else {
+      pt.p[2] -= kRefContact;  // reach for the floor, not for a spot above it
     }
   }
   if (wbc(z, g, cmd) < 0) return false;
 
-  // The clock: full pace while the body keeps within reach of the reference, stopped when it lags.
+  // The clock waits at a handover.
+  bool wait = false;
+  // Only a part just put down is waited for; one that should have been down all along is not news.
+  const unsigned needed = landed.touch & ref.touch & ~earlier.touch & ~stance;
+  for (int s : kRefPointSites)
+    if (needed >> s & 1 && site[s][2] < kRefReach) wait = true;
+  // Weight comes off a part once the COM is over what stays, or once it has tried a while.
+  if (ref.touch & ~soon.touch & stance && outside > tune[kTrackMargin]) {
+    z.refHand += dt;
+    if (z.refHand < tune[kTrackHandover]) wait = true;
+  } else {
+    z.refHand = 0;
+  }
   double e[3];
   quatError(g.torso, d->xquat + 4 * z.torso, e);
-  double lag = std::fmax(std::hypot(g.com[0] - z.com[0], g.com[1] - z.com[1]) / tune[kTrackComLag], mju_norm3(e) / tune[kTrackRotLag]);
-  lag = std::fmax(lag, (g.com[2] - z.com[2]) / tune[kTrackRiseLag]);
-  // A hand, knee or foot the reference has down must be down where it belongs before the motion
-  // goes on: people plant the foot before they take the hands off the floor.
-  for (int k = 0; k < g.npts; k++) {
-    const WbcPoint& pt = g.pts[k];
-    const double* p = d->xpos + 3 * z.site[pt.site];
-    if (ref.touch >> pt.site & 1)
-      lag = std::fmax(lag, std::hypot(std::hypot(p[0] - pt.p[0], p[1] - pt.p[1]), std::fmax(0, low[pt.site])) / tune[kTrackPlaced]);
-    else
-      lag = std::fmax(lag, mju_dist3(p, pt.p) / tune[kTrackSwingLag]);
-  }
-  const double rate = clamp(1.5 - lag, 0, 1);
+  if (mju_norm3(e) > tune[kTrackRotLag]) wait = true;
 #ifdef WBC_DEBUG
   static int tick = 0;
   if (++tick % 25 == 0) {
     std::printf("    sat:");
     for (int a = 0; a < kActCount; a++)
       if (std::fabs(z.wbcTau[a]) > 0.9 * z.tone * z.strength[a] * kActuators[a].maxTorque) std::printf(" %s", kActuators[a].name);
-    std::printf("  at limit:");
-    for (int a = 0; a < kActCount; a++) {
-      const double* r = m->jnt_range + 2 * z.jnt[a];
-      const double q = d->qpos[z.jq[a]];
-      if (q < r[0] + 0.05 || q > r[1] - 0.05) std::printf(" %s(%.0f want %.0f)", kActuators[a].name, q * 57.3, g.q[a] * 57.3);
-    }
     std::printf("\n");
-    for (int k = 0; k < g.npts; k++) {
-      const double* p = d->xpos + 3 * z.site[g.pts[k].site];
-      std::printf("    pt %s want %.2f %.2f %.2f have %.2f %.2f %.2f\n", kBodyLimbs[g.pts[k].site].body, g.pts[k].p[0], g.pts[k].p[1], g.pts[k].p[2], p[0], p[1], p[2]);
+    {
+      WbcContact cc[kWbcContacts];
+      const int nc = wbcContacts(z, g.load, g.stance, cc);
+      std::printf("    contacts:");
+      for (int k = 0; k < nc; k++) std::printf(" %s(%.2f,%.2f,%.3f)", m->names + m->name_bodyadr[cc[k].body], cc[k].p[0], cc[k].p[1], cc[k].p[2]);
+      std::printf("\n");
     }
-    std::printf("    ref %.2f com goal %.2f %.2f %.2f have %.2f %.2f %.2f rot err %.2f stance %x load %x pts %d\n", z.refT, g.com[0], g.com[1], g.com[2], z.com[0], z.com[1], z.com[2], mju_norm3(e), g.stance, g.load, g.npts);
+    std::printf("    ref %.2f com goal %.2f %.2f %.2f have %.2f %.2f %.2f out %.2f rot %.2f down %x stance %x needed %x wait %d\n", z.refT, g.com[0], g.com[1],
+                g.com[2], z.com[0], z.com[1], z.com[2], outside, mju_norm3(e), down, stance, needed, wait);
+    for (int s : kRefPointSites) {
+      const double* p = d->xpos + 3 * z.site[s];
+      std::printf("      %s %s want %.2f %.2f %.2f have %.2f %.2f %.2f\n", stance >> s & 1 ? "st" : "pt", kBodyLimbs[s].body, goal[s][0], goal[s][1], goal[s][2], p[0], p[1], p[2]);
+    }
   }
 #endif
-  z.refT += rate * pace * dt;
-  z.refStall = rate < 0.2 ? z.refStall + dt : 0;
+  // The roll and push-up run on time; when the trunk has fallen too far behind (a roll that fell
+  // back, a push-up that sagged) the reference goes back to where the body is and tries again.
+  if (z.refT < tune[kTrackFree]) {
+    wait = false;
+    if (z.refT > tune[kTrackRolled] && mju_norm3(e) > tune[kTrackResync]) {
+      double t;
+      refSeek(z, z.refMirror, tune[kTrackFree], t);
+      z.refT = t;
+      z.refStance = 0;
+    }
+  }
+  z.refWaiting = wait;
+  if (!wait) z.refT += dt / tune[kTrackSlow];
+  z.refStall = wait ? z.refStall + dt : 0;
   return z.refStall < tune[kTrackGiveUp];
+}
+
+// Starts the tracked get-up where the reference's trunk lies most like the body's, rolling to
+// whichever side that is.
+void trackFromHere(Zombie& z) {
+  double best = 1e9, t0 = 0;
+  bool mirror = false;
+  for (int mi = 0; mi < 2; mi++) {
+    double t;
+    const double cost = refSeek(z, mi, tune[kTrackLatest], t);
+    if (cost < best) best = cost, t0 = t, mirror = mi;
+  }
+  trackBegin(z, 0, mirror, t0);
+}
+
+void stageTrack(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActCount]) {
+  if (!trackStep(z, cmd)) z.stageT = 1e9;  // gives the attempt up
+  for (int a = 0; a < kActCount; a++) tau[a] = 0;
 }
 
 Stage readPose(const Zombie& z) {
@@ -2696,7 +2792,7 @@ struct StageSpec {
   double timeout;  // s before it gives this attempt up
 };
 const StageSpec kStages[] = {
-    {stageRoll, 6}, {stageAllFours, 4}, {stageLunge, 3}, {stageHalfKneel, 4}, {stageRise, 3}, {stageKneel, 9}, {stageBear, 5},
+    {stageRoll, 6}, {stageAllFours, 4}, {stageLunge, 3}, {stageHalfKneel, 4}, {stageRise, 3}, {stageKneel, 9}, {stageBear, 5}, {stageTrack, 1e8},
 };
 
 void enterStage(Zombie& z, Stage st) {
@@ -2750,6 +2846,24 @@ bool advance(Zombie& z, const Sense& s) {
         return true;
       }
       break;
+    }
+    case Stage::Track: {
+      // Squatting on its feet with the hands off the floor: the walk's balance stands it up.
+      double feet[2];
+      for (int i = 0; i < 2; i++) feet[i] = 0.5 * (d->xpos[3 * z.foot[0] + i] + d->xpos[3 * z.foot[1] + i]);
+      const bool over = std::hypot(z.com[0] - feet[0], z.com[1] - feet[1]) < tune[kBearOver];
+      if (z.refT >= tune[kTrackHandoff] && over && z.footDown[0] && z.footDown[1]) {
+        z.gait = {false, 0, 0, {0, 0}};
+        z.riseT = 0;
+        z.riseFrom = z.com[2];
+        enter(z, Brain::Walk);
+        return true;
+      }
+      if (z.stageT > 1e8) {
+        z.stageTries = kGetUpTries;
+        return false;
+      }
+      return true;
     }
     case Stage::Kneel:
       if (z.stageT > tune[kKneelTime] + tune[kKneelHold]) {
@@ -3526,9 +3640,14 @@ void control(Zombie& z) {
           armFromPose(z, 0);
           armFromPose(z, 1);
           if (std::fmin(z.strength[kKneeR], z.strength[kKneeL]) >= kGetUpLegs) {
+            // The tracked rise solves a whole-body QP; only so many run at once, the rest lie a while longer.
+            int tracking = 0;
+            for (const Zombie& o : zombies) tracking += o.brain == Brain::GettingUp && o.stage == Stage::Track;
+            if (tracking >= (int)tune[kTrackSlots]) break;
             enter(z, Brain::GettingUp);
             z.stageTries = 0;
-            enterStage(z, readPose(z));
+            enterStage(z, Stage::Track);
+            trackFromHere(z);
           } else {
             enter(z, Brain::Crawl);
           }
