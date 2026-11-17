@@ -66,6 +66,21 @@ const SCENES = {
     events: [...start, { t: 1.5, type: 'shoot', body: 'shin_left', impulse: PISTOL_IMPULSE }],
     frames: range(3.5, 0.15, 12), title: `pistol ${PISTOL_IMPULSE} N*s to the left shin at 1.50 s; limping from 3.5 s, 0.15 s apart`,
   },
+  'stay-down': {
+    ...side, eye: [0.9, -2.4, 1.4], lookZ: 0.2,
+    events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }],
+    frames: range(3, 1.5, 12), title: `shotgun ${SHOTGUN_IMPULSE} N*s to the chest at 1.50 s; on the floor, 1.5 s apart`,
+  },
+  grab: {
+    follow: true, eye: [1.2, -2.0, 1.6], lookZ: 0.2, showPlayer: true,
+    events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }, { t: 4, type: 'player', x: 3.2, y: 0.3 }],
+    frames: range(4, 0.5, 12), title: 'shotgun to the chest at 1.5 s; at 4 s the player steps up beside it; 0.5 s apart',
+  },
+  'bleed-out': {
+    ...side, eye: [0.9, -2.0, 1.2], lookZ: 0.15,
+    events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }],
+    frames: range(120, 8, 12), title: 'shotgun to the chest at 1.5 s, untreated; 120 s to 208 s, 8 s apart',
+  },
   'legs-down': {
     ...side,
     events: [...start, ...['shin_left', 'shin_right', 'thigh_left'].map((body) => ({ t: 1, type: 'shoot', body, impulse: PISTOL_IMPULSE }))],

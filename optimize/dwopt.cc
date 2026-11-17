@@ -1903,6 +1903,11 @@ int downCmd(int seed, double seconds, double near) {
       enterDown(zombies[0], (Down)(int)env("DW_FORCE", 0));
     if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 100) == 0) dumpFrame(i * 0.005);
     dw_step(1);
+    if (std::getenv("DW_TRACE") && i * 0.005 > env("DW_TRACE", 0) && i % 10 == 0) {
+      const double* h = d->xpos + 3 * dw_body_id("z0_head");
+      std::printf("  t %.2f down %d len %.3f abdY %.2f (%.0f Nm) neckY %.2f tone %.2f breath %.2f\n", i * 0.005, (int)z.down, mju_dist3(h, d->xpos + 3 * z.pelvis),
+                  jointPos(z, kAbdY), d->actuator_force[z.act[kAbdY]] * m->actuator_gear[6 * z.act[kAbdY]], jointPos(z, kNeckY), z.tone, z.breath);
+    }
     const int label = z.brain == Brain::Fallen ? (int)z.down : 100 + (int)z.brain;
     chest = std::fmax(chest, d->xpos[3 * z.torso + 2]);
     if (label != last && !std::getenv("DW_FRAMES")) {
@@ -2008,6 +2013,57 @@ int gauntletCmd(int first, int n) {
   return 0;
 }
 
+// Army crawl from every harvested start that lies face down, at the start's own strength: the
+// player stands 4 m away along the way the head points, and the zombie drags itself for `seconds`.
+// Prints the mean speed toward the player and the share that got at least 0.3 m closer.
+int dragCmd(const std::string& startsPath, double seconds) {
+  initWorld(1, "/optimize/floor.xml");
+  const std::vector<Start> starts = readStarts(startsPath);
+  Zombie& z = zombies[0];
+  int tried = 0, moved = 0, prone = 0;
+  double total = 0;
+  for (const Start& st : starts) {
+    dw_respawn(0, 0, 0, 0);
+    loadStart(d, st);
+    if (!faceDown(z)) continue;
+    // DW_SPLIT=0 or 1 keeps every other prone start, so a search can train on one half and be
+    // judged on the other.
+    if (std::getenv("DW_SPLIT") && (prone++ & 1) != (int)env("DW_SPLIT", 0)) continue;
+    tried++;
+    mju_copy(z.strength, st.strength, kActCount);
+    z.trauma = (1 / st.tone - 1) / tune[kDrain];
+    if (std::getenv("DW_FULL")) {
+      for (double& s : z.strength) s = 1;
+      z.trauma = 0;
+    }
+    const double* head = d->xpos + 3 * dw_body_id("z0_head");
+    const double* pel = d->xpos + 3 * z.pelvis;
+    double dir[2] = {head[0] - pel[0], head[1] - pel[1]};
+    const double n = std::hypot(dir[0], dir[1]);
+    dir[0] /= n, dir[1] /= n;
+    dw_set_player(pel[0] + 4 * dir[0], pel[1] + 4 * dir[1], 0);
+    mj_forward(m, d);
+    for (int i = 0; i < 3; i++) z.com[i] = d->subtree_com[3 * z.torso + i];
+    const double start = std::hypot(player[0] - z.com[0], player[1] - z.com[1]);
+    enter(z, Brain::Fallen);
+    enterDown(z, Down::Drag);
+    z.downFor = 1e9;
+    for (int i = 0; i < (int)(seconds / kDt); i++) {
+      if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 100) == 0 && tried == 1 + (int)env("DW_IDX", 0)) dumpFrame(i * kDt);
+      dw_step(1);
+      z.downT = 0;
+      if (z.down != Down::Drag) enterDown(z, Down::Drag), z.downFor = 1e9;
+    }
+    const double gain = start - std::hypot(player[0] - z.com[0], player[1] - z.com[1]);
+    total += gain;
+    moved += gain >= 0.3;
+    if (std::getenv("DW_VERBOSE")) std::printf("%s: %.2f m closer, facing %.2f\n", st.tag.c_str(), gain, facing(z));
+  }
+  if (std::getenv("DW_FRAMES")) return 0;
+  std::printf("dragged: %d/%d got >= 0.3 m closer in %.0f s, mean %.1f cm/s\n", moved, tried, seconds, 100 * total / std::max(1, tried) / seconds);
+  return 0;
+}
+
 // Rolling onto the front from every harvested start that is not already face down: the core's own
 // crawl brain, which rolls first. Prints how many end face down within `seconds`.
 int rollCmd(const std::string& startsPath, double seconds) {
@@ -2027,6 +2083,10 @@ int rollCmd(const std::string& startsPath, double seconds) {
     tried++;
     mju_copy(z.strength, st.strength, kActCount);
     z.trauma = (1 / st.tone - 1) / tune[kDrain];
+    if (std::getenv("DW_FULL")) {
+      for (double& s : z.strength) s = 1;
+      z.trauma = 0;
+    }
     if (stage >= 0) {
       armFromPose(z, 0);
       armFromPose(z, 1);
@@ -2079,6 +2139,7 @@ int main(int argc, char** argv) {
   if (cmd == "roll" && argc > 3) return rollCmd(argv[2], std::atof(argv[3]));
   if (cmd == "legshot") return legshotCmd();
   if (cmd == "knockdown" && argc > 3) return knockdownCmd(std::atoi(argv[2]), std::atoi(argv[3]));
+  if (cmd == "drag" && argc > 3) return dragCmd(argv[2], std::atof(argv[3]));
   if (cmd == "down" && argc > 4) return downCmd(std::atoi(argv[2]), std::atof(argv[3]), std::atof(argv[4]));
   if (cmd == "light" && argc > 3) return knockdownCmd(std::atoi(argv[2]), std::atoi(argv[3]), true);
   if (cmd == "plan" && argc > 5) return planCmd(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]));

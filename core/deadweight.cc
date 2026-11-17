@@ -77,28 +77,34 @@ constexpr double kBodyMass = 75.0;
 // and belly wounds bleed inside, where nothing presses them shut). Chosen so an untreated shotgun
 // blast to the chest kills in about three minutes, a 9mm round to it in about a quarter of an
 // hour, and a round through a limb clots before it costs a fifth of the blood.
+// friction is its sliding friction on the floor: clothes on concrete about 0.45, bare skin about
+// 0.8, palms and shoe soles about 1. MuJoCo takes the larger of the two surfaces' values, so the
+// floor is set to kFloorFriction, the lowest of them.
 struct BodyLimb {
   const char* body;
   Limb limb;
   double massFraction;
   double bleed, clot;
+  double friction;
 };
 
 constexpr BodyLimb kBodyLimbs[] = {
-    {"torso", kTorso, 0.1596, 4.0, 0},            {"head", kHead, 0.0694, 2.0, 0},
-    {"waist_lower", kTorso, 0.1633, 3.0, 0},      {"pelvis", kTorso, 0.1117, 2.5, 0},
-    {"thigh_right", kLegR, 0.1416, 1.5, 300},     {"shin_right", kLegR, 0.0433, 0.6, 180},
-    {"foot_right", kLegR, 0.0137, 0.3, 120},      {"thigh_left", kLegL, 0.1416, 1.5, 300},
-    {"shin_left", kLegL, 0.0433, 0.6, 180},       {"foot_left", kLegL, 0.0137, 0.3, 120},
-    {"upper_arm_right", kArmR, 0.0271, 1.0, 240}, {"lower_arm_right", kArmR, 0.0162, 0.5, 180},
-    {"hand_right", kArmR, 0.0061, 0.3, 120},      {"upper_arm_left", kArmL, 0.0271, 1.0, 240},
-    {"lower_arm_left", kArmL, 0.0162, 0.5, 180},  {"hand_left", kArmL, 0.0061, 0.3, 120},
+    {"torso", kTorso, 0.1596, 4.0, 0, 0.45},            {"head", kHead, 0.0694, 2.0, 0, 0.8},
+    {"waist_lower", kTorso, 0.1633, 3.0, 0, 0.45},      {"pelvis", kTorso, 0.1117, 2.5, 0, 0.45},
+    {"thigh_right", kLegR, 0.1416, 1.5, 300, 0.45},     {"shin_right", kLegR, 0.0433, 0.6, 180, 0.7},
+    {"foot_right", kLegR, 0.0137, 0.3, 120, 1.0},      {"thigh_left", kLegL, 0.1416, 1.5, 300, 0.45},
+    {"shin_left", kLegL, 0.0433, 0.6, 180, 0.7},       {"foot_left", kLegL, 0.0137, 0.3, 120, 1.0},
+    {"upper_arm_right", kArmR, 0.0271, 1.0, 240, 0.45}, {"lower_arm_right", kArmR, 0.0162, 0.5, 180, 0.8},
+    {"hand_right", kArmR, 0.0061, 0.3, 120, 1.0},      {"upper_arm_left", kArmL, 0.0271, 1.0, 240, 0.45},
+    {"lower_arm_left", kArmL, 0.0162, 0.5, 180, 0.8},  {"hand_left", kArmL, 0.0061, 0.3, 120, 1.0},
 };
 
 // Blood volume of a 75 kg man, about 70 ml/kg. Thresholds on the share lost follow the ATLS
 // hemorrhage classes: past 15% the muscles start to fail, past 30% the mind clouds, by 40% it is
 // unconscious, and at half it dies. A wound bleeds in proportion to the blood left, as the
 // pressure falls with the volume.
+constexpr double kFloorFriction = 0.45;
+
 constexpr double kBloodVolume = 5000;
 constexpr double kWeakensAt = 0.15, kFadesAt = 0.30, kAgonalAt = 0.375, kOutAt = 0.40, kDiesAt = 0.5;
 // A hand pressed on a wound slows its bleeding by this share.
@@ -243,6 +249,19 @@ enum Tune : int {
   kBearCarry,     // share of the virtual-force torques used then
   kKneelHold,     // s it stays down on the knee before it rises
   kRollDone,      // chest facing (its forward axis' up component) low enough to stop rolling and tuck
+  kDragPeriod,    // s per army-crawl cycle (both arms)
+  kDragReach,     // share of a cycle an arm spends reaching forward
+  kDragAhead,     // m ahead of the shoulder the elbow plants
+  kDragBehind,    // m behind the shoulder the elbow is dragged to
+  kDragHand,      // m the hand lies ahead of the elbow
+  kDragPull,      // pull on a planted forearm, share of body weight
+  kDragPress,     // press of a planted forearm into the floor, share of body weight
+  kDragShove,     // backward shove of a pushing knee, share of body weight
+  kDragKneePress, // press of a pushing knee into the floor, share of body weight
+  kDragHipX,      // hip ab/adduction with the knee drawn up
+  kDragHipY,      // hip flexion with the knee drawn up
+  kDragHipZ,      // hip rotation with the knee drawn up
+  kDragKnee,      // knee flexion with the knee drawn up
   kTuneCount
 };
 
@@ -338,6 +357,19 @@ double tune[kTuneCount] = {
     1.0,   // kBearCarry
     2.5,   // kKneelHold
     -0.5,  // kRollDone
+    1.143,   // kDragPeriod
+    0.3825,   // kDragReach
+    0.3768,  // kDragAhead
+    0.2222,   // kDragBehind
+    0.2078,  // kDragHand
+    0.3091,  // kDragPull
+    0.3793,   // kDragPress
+    0.1435,   // kDragShove
+    0.07986,  // kDragKneePress
+    -0.55,  // kDragHipX
+    1.759,   // kDragHipY
+    -1,  // kDragHipZ
+    1.68,   // kDragKnee
 };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
@@ -353,9 +385,10 @@ enum StateField : int {
   kSfAware,  // consciousness: 1 alert, 0 out
   kSfDown,   // what it does on the floor (Down) while Fallen, else -1
   kSfGrip,   // hands on the player's leg
-  kSfStride = 24
+  kSfSevere, // 1: hurt too badly to get up, it stays down; 0: it can rise
+  kSfStride = 28
 };
-static_assert(kSfGrip < kSfStride, "state block overflow");
+static_assert(kSfSevere < kSfStride, "state block overflow");
 
 struct Gait {
   bool stepping;   // false: both feet planted
@@ -1883,6 +1916,13 @@ void playerAnkle(const double from[3], double out[3]) {
   out[2] = kAnkle;
 }
 
+// Distance from p to the surface of the player's capsule (its axis runs from kPlayerRadius to
+// 1.8 - kPlayerRadius above the floor).
+double playerGap(const double p[3]) {
+  const double zc = clamp(p[2], kPlayerRadius, 1.8 - kPlayerRadius);
+  return std::hypot(p[0] - player[0], p[1] - player[1], p[2] - zc) - kPlayerRadius;
+}
+
 // The arm whose hand can reach the player's ankle, nearest first; -1 if neither can.
 int grabbingArm(const Zombie& z, int skip = -1) {
   int best = -1;
@@ -1921,6 +1961,7 @@ void enterDown(Zombie& z, Down a) {
   if (a == Down::Agonal) {
     for (int k = 0; k < 3; k++) z.stare[k] = jointPos(z, kNeckY + k);
   }
+  if (a == Down::Side) z.rollSide = -1;
   for (int side = 0; side < 2; side++) {
     if (spec.arms[side]) armFromPose(z, side);
   }
@@ -1937,7 +1978,8 @@ void chooseDown(Zombie& z, const Sense& s) {
   w[(int)Down::Side] = face > 0.4 ? 0.8 : 0;
   w[(int)Down::Reach] = armsWork ? (s.dist < 6 ? 1.0 : 0.2) * c : 0;
   w[(int)Down::Drag] = armsWork && face < -0.3 && s.dist > 1.2 ? 1.6 * c : 0;
-  w[(int)z.down] *= 0.25;
+  w[(int)z.down] *= 0.2;
+  w[(int)z.lastDown] *= 0.5;
   double total = 0;
   for (int k = 0; k < kDownCount; k++) total += w[k] *= z.mood[k];
   double pick = total * uniform(z);
@@ -1953,7 +1995,7 @@ void breathe(Zombie& z, double rate, double depth, bool gasp, Muscle cmd[kActCou
   z.breath = std::fmod(z.breath + rate * m->opt.timestep, 1);
   const double ph = z.breath;
   const double pulse = gasp ? (ph < 0.2 ? std::pow(std::sin(mjPI * ph / 0.2), 2) : 0) : std::pow(std::sin(mjPI * ph), 2);
-  cmd[kAbdY].target += 0.35 * depth * pulse;
+  cmd[kAbdY].target -= (gasp ? 0.5 : 0.15) * depth * pulse;
   cmd[kNeckY].target -= 0.3 * depth * pulse;
   for (int a : {kClavXR, kClavXL}) cmd[a].target += 0.25 * depth * pulse;
   for (int a : {kAbdY, kNeckY, kClavXR, kClavXL}) {
@@ -1971,6 +2013,11 @@ void lookAtPlayer(const Zombie& z, double lift, Muscle cmd[kActCount]) {
   set(kNeckZ, clamp(std::atan2(local[1], local[0]), -1.2, 1.2));
   set(kNeckY, -lift);
   set(kNeckX, 0);
+}
+
+// Full muscle stiffness back, over the slack body the floor activities start from.
+void firm(Muscle cmd[kActCount]) {
+  for (int a = 0; a < kActCount; a++) cmd[a] = {cmd[a].target, kActuators[a].kp, kActuators[a].kd, 0};
 }
 
 // A tremor in the straining muscles, 8 to 10 Hz.
@@ -2016,9 +2063,7 @@ void downStrain(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActC
   const int low = -T[7] > 0 ? 1 : 0;
   double F[3], goal[3] = {z.com[0], z.com[1], z.com[2] + 0.3};
   comForce(z, goal, 20, F);
-  for (int a = 0; a < kActCount; a++) {
-    if (a < kSh1R || a >= kNeckY) cmd[a] = {cmd[a].target, kActuators[a].kp, kActuators[a].kd, 0};
-  }
+  firm(cmd);
   if (face < 0.3) {
     const bool prone = face < -0.4;
     for (int side = 0; side < 2; side++) {
@@ -2054,8 +2099,22 @@ void downStrain(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActC
 
 // Off its back onto its side, and stays there, top knee drawn forward, lower arm under the head.
 void downSide(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
+  firm(cmd);
   if (facing(z) > 0.35) {
     rollOver(z, cmd);
+    return;
+  }
+  if (facing(z) < -0.35) {
+    // Off the front: one arm presses the floor and that side's knee draws up, tipping the body
+    // onto its other side.
+    if (z.rollSide < 0) z.rollSide = uniform(z) < 0.5 ? 0 : 1;
+    const int push = z.rollSide;
+    pushArm(z, push, 1, cmd);
+    armFromPose(z, 1 - push);
+    holdArm(z, 1 - push, 0.5, cmd);
+    legPose(push, -0.5, -1.4, -1.6, 0.3, cmd);
+    cmd[kHipZR + push * kLegStride].target = -0.6;
+    cmd[kAbdZ].target = (push == 0 ? -1 : 1) * 0.5;
     return;
   }
   z.rollSide = -1;
@@ -2111,11 +2170,16 @@ void downGrab(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
       continue;
     }
     double a[3], local[3];
-    playerAnkle(d->xpos + 3 * z.shoulder[side], a);
-    // Two centimeters inside the leg, so the palm presses on it.
-    a[0] += 0.02 * (player[0] - a[0]) / kPlayerRadius;
-    a[1] += 0.02 * (player[1] - a[1]) / kPlayerRadius;
-    a[2] += side == second ? 0.12 : 0;
+    const double* sh = d->xpos + 3 * z.shoulder[side];
+    playerAnkle(sh, a);
+    // Two centimeters inside the leg, so the palm presses on it; then it tugs back toward itself
+    // and claws in again, each arm on its own wandering beat.
+    const double tug = clamp(0.5 + 0.6 * z.thrash[side == 0 ? 3 : 0], 0, 1);
+    double back[3] = {sh[0] - a[0], sh[1] - a[1], 0};
+    mju_scl3(back, back, 1 / std::fmax(1e-6, mju_norm3(back)));
+    a[0] += 0.02 * (player[0] - a[0]) / kPlayerRadius + 0.14 * tug * back[0];
+    a[1] += 0.02 * (player[1] - a[1]) / kPlayerRadius + 0.14 * tug * back[1];
+    a[2] += (side == second ? 0.12 : 0) + 0.05 * tug;
     torsoLocal(z, a, local);
     armIK(z, side, local);
     holdArm(z, side, tune[kArmStiff], cmd);
@@ -2123,55 +2187,71 @@ void downGrab(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
   lookAtPlayer(z, 0.6, cmd);
 }
 
-// Army crawl, face down: one forearm reaches ahead toward the player and plants, then pulls the
-// body up to it while the other leg, knee drawn out to the side, pushes off the floor; then the
-// other side. Hands and knees press down so they grip and the belly slides.
-void downDrag(Zombie& z, const Sense& s, Muscle cmd[kActCount], double*) {
+// Army crawl, face down. One forearm reaches ahead toward the player and plants, pressed into the
+// floor so it grips, then drags back to the ribs and pulls the body up to it; meanwhile the other
+// leg draws its knee up and out along the floor, then shoves back against it. Then the other side.
+// Clothes slide on the floor and palms, forearms and knees grip, which is all that moves it.
+void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
+  firm(cmd);
   if (facing(z) > -0.2) {
     rollOver(z, cmd);
     return;
   }
   z.rollSide = -1;
-  const double period = 2.2 + 0.6 * z.mood[(int)Down::Drag];
+  const double period = tune[kDragPeriod] * (0.8 + 0.3 * z.mood[(int)Down::Drag]);
   z.crawlPhase = std::fmod(z.crawlPhase + m->opt.timestep / period, 1);
   const double yaw = std::atan2(player[1] - z.com[1], player[0] - z.com[0]);
+  const double back[3] = {-std::cos(yaw), -std::sin(yaw), 0};
   const bool legs = std::fmin(limbStrength(z, kLegR), limbStrength(z, kLegL)) >= 0.4;
   for (int side = 0; side < 2; side++) {
     const double ph = std::fmod(z.crawlPhase + 0.5 * side, 1);
     const double out = side == 0 ? -1 : 1;
     const double* sh = d->xpos + 3 * z.shoulder[side];
-    // Reach for the first third of the cycle, pull for the rest.
-    const bool reaching = ph < 0.33;
-    const double fwd = reaching ? -0.05 + 0.5 * ph / 0.33 : 0.45 - 0.55 * (ph - 0.33) / 0.67;
-    double hand[3];
-    offset(sh, yaw, fwd, out * 0.15, 0, hand);
-    hand[2] = reaching ? 0.08 + 0.1 * std::sin(mjPI * ph / 0.33) : 0.0;
-    double local[3];
+    const double share = tune[kDragReach];
+    const bool reaching = ph < share;
+    const double v = reaching ? ph / share : (ph - share) / (1 - share);
+    // Elbow from beside the ribs to well ahead of the shoulder and back; the hand lies ahead of it.
+    const double span = tune[kDragAhead] + tune[kDragBehind];
+    const double fwd = reaching ? -tune[kDragBehind] + span * v : tune[kDragAhead] - span * v;
+    double elbow[3], hand[3], local[3], elbowLocal[3];
+    offset(sh, yaw, fwd, out * 0.12, 0, elbow);
+    elbow[2] = reaching ? 0.04 + 0.08 * std::sin(mjPI * v) : 0.0;
+    offset(elbow, yaw, tune[kDragHand], -out * 0.05, 0, hand);
     torsoLocal(z, hand, local);
-    const double elbow[3] = {0.2, out * 0.25, -0.1};
-    armIK(z, side, local, elbow);
+    torsoLocal(z, elbow, elbowLocal);
+    double rel[3];
+    mju_sub3(rel, elbowLocal, m->body_pos + 3 * z.shoulder[side]);
+    armIK(z, side, local, rel);
     holdArm(z, side, tune[kArmStiff], cmd);
     if (!reaching) {
-      const double press[3] = {0, 0, -0.15 * z.mass * kGravity};
-      for (int a : kArmActs[side]) cmd[a].ff += pushTorque(z, a, d->xpos + 3 * z.hand[side], press);
+      // Press the forearm down to grip, and drag it back.
+      const double* fore = d->xpos + 3 * z.hand[side];
+      double F[3];
+      mju_scl3(F, back, tune[kDragPull] * z.mass * kGravity);
+      F[2] = -tune[kDragPress] * z.mass * kGravity;
+      for (int a : kArmActs[side]) cmd[a].ff += pushTorque(z, a, fore, F);
     }
-    // The leg on the other side draws its knee up and out while this arm reaches, and pushes while
-    // it pulls.
     const int leg = 1 - side;
-    if (legs) {
-      const double draw = reaching ? ph / 0.33 : 1 - (ph - 0.33) / 0.67;
-      legPose(leg, -0.6 * draw, -1.2 * draw, -1.8 * draw, 0.6, cmd);
-      const int o = leg * kLegStride;
-      for (int a = kHipXR + o; a <= kKneeR + o; a++) cmd[a].kp *= 1.5, cmd[a].kd *= 1.5;
+    if (!legs) continue;
+    // Knee up and out while this arm reaches, shoving back against the floor while it pulls.
+    const double draw = reaching ? v : 1 - v;
+    legPose(leg, tune[kDragHipX] * draw, -tune[kDragHipY] * draw, -tune[kDragKnee] * draw, 0.4, cmd);
+    const int o = leg * kLegStride;
+    cmd[kHipZR + o].target = tune[kDragHipZ] * draw;
+    if (!reaching) {
+      double F[3];
+      mju_scl3(F, back, tune[kDragShove] * z.mass * kGravity);
+      F[2] = -tune[kDragKneePress] * z.mass * kGravity;
+      const double* knee = d->xanchor + 3 * z.jnt[kKneeR + o];
+      for (int a = kHipXR + o; a <= kHipYR + o; a++) cmd[a].ff += pushTorque(z, a, knee, F);
     }
   }
   if (!legs) {
     for (int side = 0; side < 2; side++) legPose(side, 0, 0, -0.2, 0.6, cmd);
   }
   cmd[kAbdY].target = 0;
-  cmd[kAbdZ].target = 0.25 * std::sin(2 * mjPI * z.crawlPhase);
+  cmd[kAbdZ].target = 0.2 * std::sin(2 * mjPI * z.crawlPhase);
   lookAtPlayer(z, 0.6, cmd);
-  (void)s;
 }
 
 // Dying of blood loss: the gasps come further apart and weaker, the limbs twitch less, the eyes
@@ -2186,6 +2266,14 @@ void downAgonal(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
     cmd[kElbR + 3 * side].target += twitch * clamp(z.thrash[2 - side], -1, 1);
   }
   breathe(z, 1 / (1.5 + 10 * u), 1.6 * (1 - 0.7 * u), true, cmd);
+}
+
+// Muscle drive for actuator a: the body's tone, except that a dying body's gasps come from the
+// brainstem and drive the breathing muscles harder than the limbs have left, fading as it dies.
+double toneFor(const Zombie& z, int a) {
+  if (z.brain != Brain::Fallen || z.down != Down::Agonal || (a != kAbdY && a != kNeckY && a != kClavXR && a != kClavXL)) return z.tone;
+  const double u = clamp((bloodLost(z) - kAgonalAt) / (kDiesAt - kAgonalAt), 0, 1);
+  return std::fmax(z.tone, 0.7 * (1 - u));
 }
 
 using DownFn = void (*)(Zombie&, const Sense&, Muscle*, double*);
@@ -2329,7 +2417,7 @@ void control(Zombie& z) {
   }
 
   for (int a = 0; a < kActCount; a++) {
-    const double scale = z.tone * z.strength[a];
+    const double scale = toneFor(z, a) * z.strength[a];
     Muscle mu = cmd[a];
     mu.kp *= scale;
     mu.kd *= scale;
@@ -2382,11 +2470,9 @@ void writeOutputs() {
     o[kSfAware] = (float)(z.brain == Brain::Dead ? 0 : consciousness(z));
     o[kSfDown] = z.brain == Brain::Fallen ? (float)z.down : -1;
     int grip = 0;
-    for (int side = 0; side < 2; side++) {
-      const double* h = d->xpos + 3 * z.hand[side];
-      grip += h[2] < 0.5 && std::hypot(h[0] - player[0], h[1] - player[1]) < kPlayerRadius + kHandRadius + 0.06;
-    }
+    for (int side = 0; side < 2; side++) grip += playerGap(d->xpos + 3 * z.hand[side]) < kHandRadius + 0.03;
     o[kSfGrip] = (float)grip;
+    o[kSfSevere] = z.brain == Brain::Dead || !fitToRise(z) ? 1 : 0;
   }
 }
 
@@ -2573,6 +2659,7 @@ bool scaleToHumanMass(mjSpec* body) {
       if (name != bl.body) continue;
       int b = mj_name2id(ref, mjOBJ_BODY, bl.body);
       geom->density *= bl.massFraction * kBodyMass / ref->body_mass[b];
+      geom->friction[0] = bl.friction;
     }
   }
   mj_deleteModel(ref);
@@ -2690,6 +2777,7 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
     return -1;
   }
 
+  if (mjsElement* floor = mjs_findElement(world, mjOBJ_GEOM, "floor")) mjs_asGeom(floor)->friction[0] = kFloorFriction;
   mjs_setDeepCopy(world, 1);
   mjsBody* worldBody = mjs_findBody(world, "world");
   mjsBody* torso = mjs_findBody(body, "torso");

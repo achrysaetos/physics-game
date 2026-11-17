@@ -12,6 +12,7 @@
 // renders frames at exact sim times from a fixed camera.
 import * as THREE from 'three';
 import { loadCore, DT, EYE_HEIGHT } from '../src/core.js';
+import { parseCore } from './state.mjs';
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 const GEOM = { plane: 0, sphere: 2, capsule: 3, ellipsoid: 4, cylinder: 5, box: 6 };
@@ -56,12 +57,20 @@ window.film = async (script) => {
     if (mesh) scene.add(mesh);
     meshes.push(mesh);
   }
+  // The player is a collision capsule the game does not draw; scenes that need its legs show it.
+  const playerMesh = script.showPlayer ? new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 1.2, 6, 14).rotateX(Math.PI / 2),
+    new THREE.MeshStandardMaterial({ color: 0x3a5a9a, roughness: 0.6, transparent: true, opacity: 0.55 })) : null;
+  if (playerMesh) scene.add(playerMesh);
+  const { fields: SFX, down: DOWN } = parseCore(await (await fetch('../core/deadweight.cc')).text());
   const camera = new THREE.PerspectiveCamera(script.fov ?? 50, script.width / script.height, 0.05, 100);
 
   const zpos = (n) => core.bodyPos(core.bodyId(`z0_${n}`));
   const act = {
     tune: (e) => core.tune(e.i, e.v),
-    player: (e) => core.setPlayer(e.x, e.y, e.yaw ?? 0),
+    player: (e) => {
+      core.setPlayer(e.x, e.y, e.yaw ?? 0);
+      playerMesh?.position.set(e.x, e.y, 0.9);
+    },
     respawn: (e) => core.respawn(0, e.x, e.y, e.yaw),
     shoot: (e) => {
       const a = zpos(e.body), b = e.child ? zpos(e.child) : a;
@@ -105,8 +114,10 @@ window.film = async (script) => {
       camera.position.set(...eye);
       camera.lookAt(...look);
       renderer.render(scene, camera);
-      const stage = core.zombieState()[16];
-      frames.push({ t, url: renderer.domElement.toDataURL('image/jpeg', 0.85), brain: z.brain === 'GettingUp' ? STAGES[stage] : z.brain });
+      const st = core.zombieState();
+      const what = z.brain === 'GettingUp' ? STAGES[st[SFX.stage]] : z.brain === 'Fallen' ? DOWN[st[SFX.down]] : z.brain;
+      const blood = st[SFX.blood] > 0.005 ? ` blood -${(100 * st[SFX.blood]).toFixed(0)}%` : '';
+      frames.push({ t, url: renderer.domElement.toDataURL('image/jpeg', 0.85), brain: `${what}${blood}${st[SFX.grip] ? ' GRIP' : ''}` });
     }
     core.step(1);
     t += DT;

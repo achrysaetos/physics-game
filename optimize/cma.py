@@ -4,7 +4,8 @@ Each candidate is a set of DW_TUNE overrides; it is scored over training knockdo
 tests never use, so the tests' seeds 1-12 stay held out. State is checkpointed every generation and
 a rerun resumes from it.
 CMA_LAB=legshot scores the one-knee drop after leg shots instead; CMA_LAB=roll scores rolling onto
-the front from the harvested starts.
+the front from the harvested starts; CMA_LAB=drag scores army-crawl speed on half the prone starts;
+CMA_LAB=light scores standing up after light knockdowns (dwopt light).
 usage: python3 optimize/cma.py <params file> <run dir> [generations] [seed0] [seeds]
 """
 import json
@@ -45,10 +46,23 @@ def evaluate(binary, spec, seed0, n):
         out = subprocess.run([binary, 'legshot'], env=env, capture_output=True, text=True).stdout
         held = [(float(a), float(b)) for a, b in KNEEL.findall(out)]
         return -sum(min(a, 2) + 0.3 * min(b, 2) for a, b in held), sum(a >= 1 for a, _ in held)
+    if LAB == 'drag':
+        env['DW_SPLIT'] = '0'
+        out = subprocess.run([binary, 'drag', f'{ROOT}/optimize/data/starts.txt', '15'], env=env, capture_output=True, text=True).stdout
+        m = re.search(r'dragged: (\d+)/(\d+) got >= 0.3 m closer in \d+ s, mean (-?[\d.]+) cm/s', out)
+        return -float(m.group(3)), int(m.group(1))
     if LAB == 'roll':
         out = subprocess.run([binary, 'roll', f'{ROOT}/optimize/data/starts.txt', '5'], env=env, capture_output=True, text=True).stdout
         m = re.search(r'rolled face down: (\d+)/(\d+), mean time ([\d.]+)', out)
         return -(int(m.group(1)) + (5 - float(m.group(3))) / 5), int(m.group(1))
+    if LAB == 'light':
+        out = subprocess.run([binary, 'light', str(seed0), str(n)], env=env, capture_output=True, text=True).stdout
+        score, stood = 0.0, 0
+        for m in LINE.finditer(out):
+            up = m.group(3) is not None
+            stood += up
+            score += float(m.group(4)) + float(m.group(5)) + (10 + (12 - float(m.group(3))) / 4 if up else 0)
+        return -score, stood
     out = subprocess.run([binary, 'knockdown', str(seed0), str(n)], env=env, capture_output=True, text=True).stdout
     score, stood = 0.0, 0
     for m in LINE.finditer(out):

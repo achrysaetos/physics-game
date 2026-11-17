@@ -2,7 +2,8 @@
 // is the reaction alone. Prints one line per check; exits nonzero if any fails.
 import { makeWorld } from './world.mjs';
 import { DT, EYE_HEIGHT, PISTOL_IMPULSE, SHOTGUN_IMPULSE } from '../src/core.js';
-import { knockdown } from './getup.mjs';
+import { knockdown, knockdownPlan, lightKnockdown } from './getup.mjs';
+import { loadCoreEnums } from './state.mjs';
 import { tuneOverrides } from './tune.mjs';
 
 const fmt = (x, d = 0) => Number(x).toFixed(d);
@@ -345,6 +346,211 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
     if (r.stood <= 12) stood++;
   }
   check('back on its feet after a shotgun knockdown', stood >= 0.5 * n, `stood within 12 s on muscle alone in ${stood} of ${n} knockdowns (need half)`);
+}
+
+// Wounds bleed, and the blood lost takes the muscles, then the mind, then the life.
+const { fields: SFX, down: DOWN } = await loadCoreEnums();
+const state = (core) => {
+  const s = core.zombieState();
+  return { blood: s[SFX.blood], bleed: s[SFX.bleed], aware: s[SFX.aware], down: s[SFX.down] >= 0 ? DOWN[s[SFX.down]] : null, grip: s[SFX.grip], severe: s[SFX.severe], facing: s[SFX.facing], tone: s[SFX.tone] };
+};
+// Height of the shoulders off the floor: the chest body's frame sits at the shoulder line.
+const chestZ = (core) => part(core, 'torso')[2];
+// Head turned left on the neck, deg, against the chest.
+const neckTurnDeg = (core) => {
+  const R = frame(core, body(core, 'head').g).R, c = chest(core);
+  const hx = [R[0][0], R[1][0], R[2][0]];
+  return (Math.atan2(dot(hx, c.left), dot(hx, c.fwd)) * 180) / Math.PI;
+};
+// Every body of the zombie, for how much it moves.
+const BODIES = ['torso', 'head', 'waist_lower', 'pelvis', 'thigh_right', 'shin_right', 'foot_right', 'thigh_left', 'shin_left', 'foot_left',
+  'upper_arm_right', 'lower_arm_right', 'hand_right', 'upper_arm_left', 'lower_arm_left', 'hand_left'];
+const bodies = (core) => BODIES.map((n) => part(core, n));
+const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.length;
+
+{
+  // An untreated shotgun blast to the chest, the player standing off.
+  const core = await scene(3);
+  shoot(core, 'torso', 'waist_lower', SHOTGUN_IMPULSE);
+  let outAt = -1, deadAt = -1, bloodAtDeath = 0, tone20 = 0, toneLate = 1, prev = null, prevT = 0;
+  const agonal = { pitch: [], move: [], turn: [] };
+  let stillAfter = 0;
+  for (let i = 1; i <= steps(320); i++) {
+    core.step(1);
+    const t = i * DT, z = core.zombie(0), st = state(core);
+    if (at(t, 20)) tone20 = st.tone;
+    if (at(t, 100)) toneLate = st.tone;
+    if (outAt < 0 && st.aware <= 0) outAt = t;
+    if (deadAt < 0 && z.brain === 'Dead') { deadAt = t; bloodAtDeath = st.blood; }
+    if (st.down === 'Agonal' && i % 4 === 0) {
+      agonal.pitch.push([t, neckFlexDeg(core)]);
+      agonal.turn.push([t, neckTurnDeg(core)]);
+    }
+    if (i % steps(1) === 0) {
+      const b = bodies(core);
+      if (prev && st.down === 'Agonal') agonal.move.push([t, motion(b, prev)]);
+      if (prev && deadAt > 0 && t > deadAt + 3) stillAfter = Math.max(stillAfter, motion(b, prev));
+      prev = b;
+      prevT = t;
+    }
+    if (deadAt > 0 && t > deadAt + 8) break;
+  }
+  check('chest blast bleeds out in minutes', deadAt >= 120 && deadAt <= 300 && Math.abs(bloodAtDeath - 0.5) < 0.01,
+    `unconscious at ${fmt(outAt)} s, dead at ${fmt(deadAt)} s having lost ${fmt(100 * bloodAtDeath)}% of its blood (need death in 120 to 300 s)`);
+  check('blood loss takes the strength, then the mind', toneLate < 0.8 * tone20 && outAt > 0 && outAt < deadAt,
+    `muscle tone ${fmt(tone20, 2)} at 20 s, ${fmt(toneLate, 2)} at 100 s; out at ${fmt(outAt)} s, before death at ${fmt(deadAt)} s`);
+  // Gasps: the head jerking back on the neck, 10 deg or more below its pitch of the half second
+  // before, during the agony.
+  const gasps = [];
+  const P = agonal.pitch, back = Math.round(0.5 / (4 * DT));
+  for (let k = back; k < P.length; k++) {
+    const base = Math.max(...P.slice(k - back, k).map((l) => l[1]));
+    if (base - P[k][1] >= 10 && (!gasps.length || P[k][0] - gasps[gasps.length - 1] > 1)) gasps.push(P[k][0]);
+  }
+  const gaps = gasps.slice(1).map((t, k) => t - gasps[k]);
+  const half = Math.floor(gaps.length / 2);
+  const mean = (a) => a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+  const early = mean(gaps.slice(0, half)), late = mean(gaps.slice(half));
+  const M = agonal.move, third = Math.floor(M.length / 3);
+  const moveEarly = mean(M.slice(0, third).map((m) => m[1])), moveLate = mean(M.slice(-third).map((m) => m[1]));
+  // A fixed gaze: the head may settle as the neck goes slack, but it does not turn to look; no
+  // second of the agony turns it more than a few degrees.
+  const T = agonal.turn, win = Math.round(1 / (4 * DT));
+  let turnSpread = 0;
+  for (let k = 0; k + win < T.length; k += win) {
+    const w = T.slice(k, k + win).map((v) => v[1]);
+    turnSpread = Math.max(turnSpread, Math.max(...w) - Math.min(...w));
+  }
+  console.log(`INFO  head turn on the neck through the agony: ${T.filter((_, k) => k % (10 * win) === 0).map((v) => `${fmt(v[0])}s ${fmt(v[1])}`).join(', ')} deg`);
+  check('dying: the gasps slow and the body weakens', gaps.length >= 4 && late > 1.4 * early && moveLate < 0.6 * moveEarly,
+    `${gasps.length} gasps in the agony, ${fmt(early, 1)} s apart early and ${fmt(late, 1)} s apart late; bodies moved ${fmt(100 * moveEarly, 1)} cm/s early, ${fmt(100 * moveLate, 1)} cm/s late`);
+  check('dying: the gaze stays fixed, then all is still', turnSpread < 10 && stillAfter < 0.005,
+    `the head turns at most ${fmt(turnSpread)} deg on the neck in any second of the agony (need < 10); after death bodies move at most ${fmt(1000 * stillAfter, 1)} mm/s (need < 5)`);
+}
+
+{
+  const core = await scene(8);
+  shoot(core, 'thigh_left', 'shin_left', PISTOL_IMPULSE);
+  let peak = 0;
+  for (let i = 1; i <= steps(600); i++) {
+    core.step(1);
+    if (i % 200 === 0) peak = Math.max(peak, state(core).bleed);
+  }
+  const st = state(core), z = core.zombie(0);
+  check('a limb wound clots', z.brain !== 'Dead' && st.blood < 0.15 && st.bleed < 0.15 * peak,
+    `pistol round through the thigh: after 10 min it is alive (${z.brain}), lost ${fmt(100 * st.blood)}% of its blood, bleeding ${fmt(st.bleed, 2)} ml/s (peak ${fmt(peak, 2)})`);
+}
+
+{
+  const core = await scene(8);
+  shoot(core, 'torso', 'waist_lower', PISTOL_IMPULSE);
+  let downAt = -1, deadAt = -1;
+  for (let i = 1; i <= steps(1500) && deadAt < 0; i++) {
+    core.step(1);
+    const b = core.zombie(0).brain;
+    if (downAt < 0 && b !== 'Walk') downAt = i * DT;
+    if (b === 'Dead') deadAt = i * DT;
+  }
+  check('a pistol round to the chest kills slowly', downAt > 300 && deadAt > downAt && deadAt < 1500,
+    `walks on until it collapses at ${fmt(downAt / 60, 1)} min, dead at ${fmt(deadAt / 60, 1)} min (need collapse after 5 min, death before 25)`);
+}
+
+// Badly hurt on the floor: shotgun knockdowns, the player where it was shot from.
+{
+  const runs = [];
+  const core = await world(1);
+  for (let seed = 1; seed <= 8; seed++) {
+    const p = knockdownPlan(seed);
+    core.setPlayer(0, 0, 0);
+    core.respawn(0, p.x, p.y, p.yaw);
+    core.step(steps(p.walk));
+    const t0 = part(core, p.body);
+    core.shoot([0, 0, EYE_HEIGHT], sub(t0, [0, 0, EYE_HEIGHT]), SHOTGUN_IMPULSE);
+    const seq = [];
+    let stood = false, rise = 0, floor = 1, side = false, reach = 0, prev = null, still = 0, last = null, closed = 0;
+    let dragFrom = null;
+    const toPlayer = () => Math.hypot(core.zombie(0).x, core.zombie(0).y);
+    for (let i = 1; i <= steps(60); i++) {
+      core.step(1);
+      const t = i * DT, z = core.zombie(0), st = state(core);
+      stood ||= z.brain === 'Walk' && z.height > 1.0;
+      if (st.down !== last) {
+        if (last === 'Drag' && dragFrom !== null) closed += dragFrom - toPlayer();
+        if (st.down) seq.push(st.down);
+        dragFrom = st.down === 'Drag' ? toPlayer() : null;
+        if (st.down === 'Strain') floor = chestZ(core);
+        last = st.down;
+      }
+      if (st.down === 'Strain') rise = Math.max(rise, chestZ(core) - floor);
+      if (st.down === 'Side' && Math.abs(st.facing) < 0.35) side = true;
+      if (st.down === 'Reach') {
+        const h = [part(core, 'hand_right'), part(core, 'hand_left')], sh = [part(core, 'upper_arm_right'), part(core, 'upper_arm_left')];
+        const gain = Math.max(...[0, 1].map((k) => Math.hypot(...sh[k].slice(0, 2)) - Math.hypot(...h[k].slice(0, 2))));
+        reach = Math.max(reach, gain);
+      }
+      if (t > 3 && i % steps(10) === 0) {
+        const b = bodies(core);
+        if (prev && motion(b, prev) < 0.02) still++;
+        prev = b;
+      }
+    }
+    if (last === 'Drag' && dragFrom !== null) closed += dragFrom - toPlayer();
+    runs.push({ seed, seq, stood, rise, side, reach, still, closed });
+  }
+  const n = runs.length;
+  check('shotgun knockdown: stays down and struggles', runs.every((r) => !r.stood && r.still === 0),
+    `${runs.filter((r) => !r.stood).length} of ${n} stayed down for 60 s; 10 s spans in which the body moved < 2 cm on average: ${runs.map((r) => r.still).join('/')} (need 0)`);
+  check('on the floor: tries to rise and fails', runs.filter((r) => r.rise >= 0.06).length >= n / 2 && runs.every((r) => !r.stood),
+    `chest lifted ${runs.map((r) => fmt(100 * r.rise)).join('/')} cm off its resting height in its attempts (need >= 6 cm in half), none stood`);
+  check('on the floor: rolls onto its side', runs.some((r) => r.side), `on its side while rolling in ${runs.filter((r) => r.side).length} of ${n}`);
+  check('on the floor: reaches toward the player', runs.filter((r) => r.reach >= 0.3).length >= n / 2,
+    `a hand got ${runs.map((r) => fmt(100 * r.reach)).join('/')} cm nearer the player than its shoulder (need >= 30 in half)`);
+  const looped = (s) => [1, 2, 3].some((p) => s.some((_, k) => k + 3 * p <= s.length && s.slice(k, k + 3 * p).every((a, j) => a === s[k + (j % p)])));
+  const distinct = new Set(runs.map((r) => r.seq.join(' '))).size;
+  check('on the floor: no two alike, no loop', distinct === n && runs.every((r) => !looped(r.seq) && new Set(r.seq).size >= 4),
+    `${distinct} distinct sequences of ${n}; looping ${runs.filter((r) => looped(r.seq)).length}; e.g. ${runs[0].seq.slice(0, 9).join(' ')}`);
+  const dragged = runs.reduce((a, r) => a + r.closed, 0);
+  console.log(`INFO  dragging: ${runs.map((r) => fmt(100 * r.closed)).join('/')} cm closed on the player while dragging, ${fmt(100 * dragged / n)} cm per minute on average`);
+}
+
+{
+  // The player steps up beside a downed one: it grabs for the ankle.
+  const core = await scene(4);
+  shoot(core, 'torso', 'waist_lower', SHOTGUN_IMPULSE);
+  core.step(steps(4));
+  const sh = part(core, 'upper_arm_right'), c = part(core, 'torso');
+  const away = norm([sh[0] - c[0], sh[1] - c[1], 0]);
+  core.setPlayer(sh[0] + 0.65 * away[0], sh[1] + 0.65 * away[1], 0);
+  let gripAt = -1, gap = 1, gripping = 0;
+  for (let i = 1; i <= steps(3); i++) {
+    core.step(1);
+    const st = state(core);
+    if (st.grip > 0) gripping += DT;
+    if (gripAt < 0 && st.grip > 0) gripAt = i * DT;
+    // The player is a capsule of radius 0.3 m whose axis runs from 0.3 to 1.5 m up.
+    const p = [sh[0] + 0.65 * away[0], sh[1] + 0.65 * away[1]];
+    for (const hn of ['hand_right', 'hand_left']) {
+      const h = part(core, hn);
+      const zc = Math.min(1.5, Math.max(0.3, h[2]));
+      gap = Math.min(gap, Math.hypot(h[0] - p[0], h[1] - p[1], h[2] - zc) - 0.3 - HAND_RADIUS);
+    }
+  }
+  check('player within reach: it grabs the ankle', gripAt > 0 && gripAt < 1.5 && gap < 0.03,
+    `a hand on the leg ${fmt(gripAt, 2)} s after the player stepped in (need < 1.5), palm ${fmt(100 * gap, 1)} cm from the leg at its closest, on it ${fmt(100 * gripping / 3)}% of 3 s`);
+}
+
+{
+  let stood = 0, n = 0;
+  const times = [];
+  const core = await world(1);
+  for (let seed = 1; seed <= 20; seed++) {
+    const r = lightKnockdown(core, seed);
+    if (r.fellAt < 0) continue;
+    n++;
+    if (r.stood <= 8) stood++, times.push(r.stood);
+  }
+  check('lightly hurt: back on its feet', stood >= 0.7 * n,
+    `stood within 8 s in ${stood} of ${n} shove and trip knockdowns at full or nearly full strength (need 70%), in ${times.map((t) => fmt(t, 1)).join('/')} s`);
 }
 
 {

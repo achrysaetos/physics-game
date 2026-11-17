@@ -3,7 +3,7 @@
 // to their feet on muscle alone.
 // usage: node test/getup.mjs [runs] [seed] [verbose]
 import { makeWorld } from './world.mjs';
-import { DT, EYE_HEIGHT, SHOTGUN_IMPULSE } from '../src/core.js';
+import { DT, EYE_HEIGHT, PISTOL_IMPULSE, SHOTGUN_IMPULSE, SHOVE_RANGE } from '../src/core.js';
 import { tuneOverrides } from './tune.mjs';
 
 export const STAGES = ['Roll', 'AllFours', 'Lunge', 'HalfKneel', 'Rise', 'Kneel', 'Bear'];
@@ -53,6 +53,48 @@ export function knockdown(core, seed, seconds = 12) {
     if (fellAt >= 0 && time > fellAt + seconds) break;
   }
   return { body, fellAt, stood: stoodAt - fellAt, events, chest, hips };
+}
+
+// A knockdown that leaves the body whole: one pistol round to a limb in a third of the seeds, then a
+// hard shove (a body check) from any side. Mirrors lightPlan() in optimize/dwopt.cc.
+const LIGHT_LIMBS = ['thigh_right', 'thigh_left', 'upper_arm_right', 'upper_arm_left', 'shin_right', 'shin_left'];
+export function lightPlan(seed) {
+  const rnd = mulberry32(seed);
+  const a = rnd() * 2 * Math.PI, r = 3 + rnd() * 3, walk = 1 + rnd();
+  rnd();
+  const limb = rnd() < 1 / 3 ? LIGHT_LIMBS[Math.floor(rnd() * 6)] : null;
+  return { x: r * Math.cos(a), y: r * Math.sin(a), yaw: a + Math.PI, walk, limb, shoveAngle: rnd() * 2 * Math.PI, shoveImpulse: 70 + 30 * rnd() };
+}
+
+// One light knockdown; returns the time from the fall until it stood (Infinity if it did not) and
+// the brain timeline.
+export function lightKnockdown(core, seed, seconds = 8) {
+  const p = lightPlan(seed);
+  core.setPlayer(0, 0, 0);
+  core.respawn(0, p.x, p.y, p.yaw);
+  core.step(Math.round(p.walk / DT));
+  if (p.limb) {
+    const t = core.bodyPos(core.bodyId(`z0_${p.limb}`));
+    const o = [0, 0, EYE_HEIGHT];
+    core.shoot(o, t.map((v, k) => v - o[k]), PISTOL_IMPULSE);
+    core.step(40);
+  }
+  const z0 = core.zombie(0);
+  core.setPlayer(z0.x + Math.cos(p.shoveAngle), z0.y + Math.sin(p.shoveAngle), p.shoveAngle + Math.PI);
+  core.shove(p.shoveImpulse, SHOVE_RANGE);
+  core.setPlayer(0, 0, 0);
+  let fellAt = -1, stoodAt = Infinity, last = '';
+  const events = [];
+  for (let i = 1; i <= Math.round((seconds + 3) / DT); i++) {
+    core.step(1);
+    const z = core.zombie(0), time = i * DT;
+    const label = z.brain === 'GettingUp' ? STAGES[core.zombieState()[STAGE_FIELD]] : z.brain;
+    if (label !== last) events.push(`${time.toFixed(2)} ${label}`), (last = label);
+    if (fellAt < 0 && z.brain !== 'Walk') fellAt = time;
+    if (fellAt >= 0 && z.brain === 'Walk' && z.height > 1.1) { stoodAt = time; break; }
+    if (fellAt >= 0 && time > fellAt + seconds) break;
+  }
+  return { plan: p, fellAt, stood: stoodAt - fellAt, events };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
