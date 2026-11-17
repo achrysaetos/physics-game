@@ -1,0 +1,9 @@
+# Hands and knees to standing, the way humanoid robots are taught (Kanehiro et al. 2007): toes
+# tucked, weight forward onto the hands, knees up into a bear stance on hands and toes, hips back
+# and down over the feet into a squat with the hands still down, hands off, stand.
+dur=0.5 hip_y=-1.5 knee=-1.65 ankle_y=-0.1 abdomen_y=0 hand=0.6,0.03,0.0 sup=0.4,0.6,0,0
+dur=0.6 sup=0.6,0.4,0,0 com=8
+dur=1.0 hip_y=-2.2 knee=-1.6 ankle_y=0.4 hand=0.6,0.03,0.05 sup=0.5,0,0.5,0 com=0 comz=0.58 pitch=1.4
+dur=1.2 hip_y=-2.4 knee=-2.3 ankle_y=-0.6 abdomen_y=-0.3 hand=0.65,0.05,-0.05 sup=0.3,0,0.7,0 com=20 comto=2 comz=0.5 pitch=0.7 until=0.08
+dur=0.6 hand=0.3,0.05,-0.3 sup=0,0,1,0 
+dur=1.5 hip_y=-0.1 knee=-0.35 ankle_y=-0.3 abdomen_y=-0.25 hand=0.25,0.0,-0.5 comz=0.85 pitch=0.05

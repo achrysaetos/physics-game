@@ -1172,6 +1172,128 @@ void carry(const Zombie& z, Support* sup, int n, const double F[3], double tau[k
   }
 }
 
+// Whole-body statics on the floor contacts the body has now. carry() treats each support as if it
+// were clamped to the floor, which a hand or a knee is not: they touch at a point and cannot hold a
+// moment, so the torques it asks of the elbow fold the arm about the hand. Here the floor's forces
+// are found first: the ones nearest the asked shares of the weight that balance the whole body (six
+// equations, since nothing drives the root), then each joint's torque is what gravity, the virtual
+// force F on the COM and those floor forces leave for it: tau = bias + J_com' F - sum J_i' f_i.
+constexpr int kMaxContacts = 16;
+struct FloorContact {
+  int body;
+  double p[3];   // mean contact point
+  double share;  // asked share of the weight
+  double f[3];   // the floor's force found for it
+};
+
+// The zombie's geoms touching anything welded to the world, one entry per geom: a foot's toe and
+// heel are separate points, so the floor can hold the moment a flat foot can.
+int floorContacts(const Zombie& z, FloorContact* out) {
+  int n = 0, count[kMaxContacts] = {0}, geom[kMaxContacts];
+  const int self = (int)(&z - zombies.data());
+  for (int i = 0; i < d->ncon; i++) {
+    const mjContact& c = d->contact[i];
+    int g1 = c.geom[0], g2 = c.geom[1];
+    if (bodyZombie[m->geom_bodyid[g1]] != self) std::swap(g1, g2);
+    if (bodyZombie[m->geom_bodyid[g1]] != self || m->body_weldid[m->geom_bodyid[g2]] != 0) continue;
+    int k = 0;
+    while (k < n && geom[k] != g1) k++;
+    if (k == n) {
+      if (n == kMaxContacts) continue;
+      geom[n] = g1;
+      out[n++] = {m->geom_bodyid[g1], {0, 0, 0}, 0, {0, 0, 0}};
+    }
+    for (int j = 0; j < 3; j++) out[k].p[j] += c.pos[j];
+    count[k]++;
+  }
+  for (int k = 0; k < n; k++)
+    for (int j = 0; j < 3; j++) out[k].p[j] /= count[k];
+  return n;
+}
+
+// share(body) gives each touching body's asked share (normalized here). Adds to tau. Returns the
+// number of contacts used, 0 if the body is not on the floor.
+template <class Share>
+int statics(const Zombie& z, Share share, const double F[3], double tau[kActCount], FloorContact* used = nullptr, const double* M = nullptr) {
+  FloorContact c[kMaxContacts];
+  int n = floorContacts(z, c);
+  if (n == 0) return 0;
+  constexpr int nz = kZombieNv;
+  mj_markStack(d);
+  mjtNum* jac = mj_stackAllocNum(d, 3 * m->nv);
+  mjtNum* Jc = mj_stackAllocNum(d, (size_t)kMaxContacts * 3 * nz);  // per contact, 3 x nz
+  double v[nz];
+  mj_jacSubtreeCom(m, d, jac, z.torso);
+  // What the root and joints must be given: gravity and the velocity terms, less the joints' own
+  // springs, plus the virtual force pushing the COM (J_com' F on every coordinate).
+  for (int j = 0; j < nz; j++) {
+    v[j] = d->qfrc_bias[z.dof + j] - d->qfrc_passive[z.dof + j];
+    for (int i = 0; i < 3; i++) v[j] += jac[i * m->nv + z.dof + j] * F[i];
+  }
+  // A virtual torque M on the pelvis, to turn the trunk.
+  if (M) {
+    mj_jacBody(m, d, nullptr, jac, z.pelvis);
+    for (int j = 0; j < nz; j++)
+      for (int i = 0; i < 3; i++) v[j] += jac[i * m->nv + z.dof + j] * M[i];
+  }
+  double total = 0;
+  for (int k = 0; k < n; k++) total += c[k].share = std::fmax(0, share(c[k].body));
+  for (int k = 0; k < n; k++) {
+    mj_jac(m, d, jac, nullptr, c[k].p, c[k].body);
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < nz; j++) Jc[(k * 3 + i) * nz + j] = jac[i * m->nv + z.dof + j];
+  }
+  // Floor forces nearest the asked ones (vertical, by share) that balance the root's six rows:
+  // f = fd + A'(AA')^-1 (b - A fd), A = root rows of the J_i'. A contact asked to pull is dropped.
+  bool active[kMaxContacts];
+  for (int k = 0; k < n; k++) active[k] = true;
+  for (int pass = 0; pass < 3; pass++) {
+    double fd[3 * kMaxContacts], r[6], AAt[36];
+    for (int k = 0; k < n; k++) {
+      fd[3 * k] = fd[3 * k + 1] = 0;
+      fd[3 * k + 2] = active[k] && total > 0 ? c[k].share / total * z.mass * kGravity : 0;
+    }
+    for (int row = 0; row < 6; row++) {
+      r[row] = v[row];
+      for (int k = 0; k < n; k++)
+        for (int i = 0; i < 3; i++) r[row] -= Jc[(k * 3 + i) * nz + row] * fd[3 * k + i];
+    }
+    for (int a = 0; a < 6; a++)
+      for (int b = 0; b < 6; b++) {
+        double s = a == b ? 1e-6 : 0;
+        for (int k = 0; k < n; k++)
+          if (active[k])
+            for (int i = 0; i < 3; i++) s += Jc[(k * 3 + i) * nz + a] * Jc[(k * 3 + i) * nz + b];
+        AAt[6 * a + b] = s;
+      }
+    double y[6];
+    mju_cholFactor(AAt, 6, 1e-9);
+    mju_cholSolve(y, AAt, r, 6);
+    bool changed = false;
+    for (int k = 0; k < n; k++) {
+      for (int i = 0; i < 3; i++) {
+        double f = fd[3 * k + i];
+        if (active[k])
+          for (int row = 0; row < 6; row++) f += Jc[(k * 3 + i) * nz + row] * y[row];
+        c[k].f[i] = f;
+      }
+      if (active[k] && c[k].f[2] < 0) active[k] = false, changed = true;
+    }
+    if (!changed) break;
+  }
+  for (int a = 0; a < kActCount; a++) {
+    const int j = z.jd[a] - z.dof;
+    double t = v[j];
+    for (int k = 0; k < n; k++)
+      for (int i = 0; i < 3; i++) t -= Jc[(k * 3 + i) * nz + j] * c[k].f[i];
+    tau[a] += t;
+  }
+  mj_freeStack(d);
+  if (used)
+    for (int k = 0; k < n; k++) used[k] = c[k];
+  return n;
+}
+
 // Turns the pelvis toward lean (forward pitch, rad) at heading yaw through the hips of the legs
 // that bear weight, the way the walk holds the trunk.
 void steerPelvis(const Zombie& z, double yaw, double lean, const double legW[2], double gain, double tau[kActCount]) {
