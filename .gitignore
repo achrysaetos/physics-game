@@ -7,3 +7,4 @@ train/runs/
 __pycache__/
 .claude/worktrees/
 optimize/dwopt
+optimize/runs/*/dwopt

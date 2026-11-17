@@ -29,6 +29,27 @@ void initWorld(int n, const char* world = "/assets/arena.xml") {
     std::exit(1);
   }
   dw_set_player(0, 0, 0);
+  // DW_TUNE="kTuckHip=1.5,kRiseRate=0.3" overrides gains by their names in the Tune enum.
+  if (const char* spec = std::getenv("DW_TUNE")) {
+    const std::string src = slurp(root() + "/core/deadweight.cc");
+    const std::string body = src.substr(src.find("enum Tune : int {"), src.find("kTuneCount") - src.find("enum Tune : int {"));
+    std::vector<std::string> names;
+    std::istringstream lines(body);
+    for (std::string line; std::getline(lines, line);) {
+      const size_t k = line.find_first_not_of(' ');
+      if (k != std::string::npos && line[k] == 'k' && line.find(',') != std::string::npos) names.push_back(line.substr(k, line.find(',') - k));
+    }
+    std::istringstream items(spec);
+    for (std::string kv; std::getline(items, kv, ',');) {
+      const std::string name = kv.substr(0, kv.find('='));
+      const auto it = std::find(names.begin(), names.end(), name);
+      if (it == names.end()) {
+        std::fprintf(stderr, "unknown gain %s\n", name.c_str());
+        std::exit(1);
+      }
+      tune[it - names.begin()] = std::atof(kv.c_str() + kv.find('=') + 1);
+    }
+  }
 }
 
 constexpr double kEye = 1.6, kShotgun = 9 * 0.0035 * 400;
@@ -1488,6 +1509,19 @@ int exportCmd(const std::string& manifest, const std::string& out) {
 }
 
 // Prints the zombie's capsules and spheres every `every` s of a trajectory, for optimize/view.py.
+void dumpFrame(double t) {
+  std::printf("frame %.3f\n", t);
+  for (int g = 0; g < m->ngeom; g++) {
+    if (bodyZombie[m->geom_bodyid[g]] != 0) continue;
+    const double* p = d->geom_xpos + 3 * g;
+    const double* R = d->geom_xmat + 9 * g;
+    const char* name = mj_id2name(m, mjOBJ_BODY, m->geom_bodyid[g]);
+    const int side = std::strstr(name, "right") ? 1 : std::strstr(name, "left") ? 2 : 0;
+    std::printf("%d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %d\n", (int)m->geom_type[g], m->geom_size[3 * g], m->geom_size[3 * g + 1],
+                p[0], p[1], p[2], R[2], R[5], R[8], side);
+  }
+}
+
 int framesCmd(const std::string& path, double every) {
   initWorld(1, "/optimize/floor.xml");
   const Zombie& z = zombies[0];
@@ -1496,16 +1530,7 @@ int framesCmd(const std::string& path, double every) {
   for (int s = 0; s < tr.steps(); s += stride) {
     mju_copy(d->qpos + z.qpos, &tr.qpos[(size_t)s * kNq], kNq);
     mj_kinematics(m, d);
-    std::printf("frame %.3f\n", s * kDt);
-    for (int g = 0; g < m->ngeom; g++) {
-      if (bodyZombie[m->geom_bodyid[g]] != 0) continue;
-      const double* p = d->geom_xpos + 3 * g;
-      const double* R = d->geom_xmat + 9 * g;
-      const char* name = mj_id2name(m, mjOBJ_BODY, m->geom_bodyid[g]);
-      const int side = std::strstr(name, "right") ? 1 : std::strstr(name, "left") ? 2 : 0;
-      std::printf("%d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %d\n", (int)m->geom_type[g], m->geom_size[3 * g], m->geom_size[3 * g + 1],
-                  p[0], p[1], p[2], R[2], R[5], R[8], side);
-    }
+    dumpFrame(s * kDt);
   }
   return 0;
 }
@@ -1732,18 +1757,21 @@ int legshotCmd() {
       dw_shoot(0, 0, kEye, (pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2 - kEye, c.impulse * 2.88);
       dw_step(60);
     }
-    double kneel = 0, best = 0;
+    double kneel = 0, best = 0, near = 0, nearBest = 0;
     for (int i = 0; i < 1000; i++) {
       dw_step(1);
       const double l = bodyZ("shin_left"), r = bodyZ("shin_right"), pelvis = bodyZ("pelvis");
       const bool down = std::fmin(l, r) < 0.15 && std::fmax(l, r) > 0.3 && pelvis > 0.45;
       kneel = down ? kneel + 0.005 : 0;
       best = std::fmax(best, kneel);
+      near = std::fmin(l, r) < 0.2 && pelvis > 0.3 ? near + 0.005 : 0;
+      nearBest = std::fmax(nearBest, near);
+      if (std::getenv("DW_FRAMES") && i % 50 == 0 && &c == cases + (int)env("DW_CASE", 0)) dumpFrame(i * 0.005);
       if (std::getenv("DW_VERBOSE") && i % 100 == 0)
         std::printf("  %s t %.1f brain %d shins %.2f %.2f pelvis %.2f\n", c.leg, i * 0.005, (int)zombies[0].brain, l, r, pelvis);
     }
     held += best >= 1;
-    std::printf("%s x%d: on one knee %.1f s, brain %d\n", c.leg, c.n, best, (int)zombies[0].brain);
+    std::printf("%s x%d: on one knee %.2f s, near %.2f s, brain %d\n", c.leg, c.n, best, nearBest, (int)zombies[0].brain);
   }
   std::printf("held >= 1 s in %d of 8\n", held);
   return 0;
@@ -1763,29 +1791,73 @@ int knockdownCmd(int first, int n) {
     dw_step((int)std::lround(walk / 0.005));
     shootAt((std::string("z0_") + body).c_str(), kShotgun);
     const Zombie& z = zombies[0];
-    double fellAt = -1, stoodAt = -1, peak = 0;
+    double fellAt = -1, stoodAt = -1, peak = 0, hips = 0;
+    int stage = -1;
     std::string log;
     int last = -1;
     for (int i = 1; i <= (int)std::lround(12.5 / 0.005); i++) {
       dw_step(1);
       const double t = i * 0.005;
       if (fellAt < 0 && z.brain != Brain::Walk) fellAt = t;
-      if (z.brain == Brain::GettingUp) peak = std::fmax(peak, d->xpos[3 * z.torso + 2]);
-      if ((int)z.brain != last) {
-        char e[32];
-        std::snprintf(e, sizeof(e), " %.2f:%d", t, (int)z.brain);
-        log += e;
-        last = (int)z.brain;
+      if (z.brain == Brain::GettingUp) {
+        peak = std::fmax(peak, d->xpos[3 * z.torso + 2]);
+        hips = std::fmax(hips, d->xpos[3 * z.pelvis + 2]);
+        if (z.stage != Stage::Kneel) stage = std::max(stage, (int)z.stage);
       }
+      const int label = z.brain == Brain::GettingUp ? 10 + (int)z.stage : (int)z.brain;
+      if (label != last) {
+        char e[32];
+        std::snprintf(e, sizeof(e), " %.2f:%d", t, label);
+        log += e;
+        last = label;
+      }
+      if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 100) == 0) dumpFrame(t);
       if (fellAt >= 0 && stoodAt < 0 && z.brain == Brain::Walk && d->xpos[3 * z.torso + 2] > 1.1) stoodAt = t;
       if (fellAt >= 0 && t > fellAt + 12) break;
     }
     if (fellAt < 0) continue;
     fell++;
     stood += stoodAt > 0;
-    std::printf("seed %d %s: %s | peak chest %.2f |%s\n", seed, body, stoodAt > 0 ? (std::to_string(stoodAt - fellAt) + " s").c_str() : "did not stand", peak, log.c_str());
+    if (std::getenv("DW_FRAMES")) continue;
+    std::printf("seed %d %s: %s | peak chest %.2f hips %.2f stage %d |%s\n", seed, body,
+                stoodAt > 0 ? (std::to_string(stoodAt - fellAt) + " s").c_str() : "did not stand", peak, hips, stage, log.c_str());
   }
   std::printf("stood within 12 s: %d/%d\n", stood, fell);
+  return 0;
+}
+
+// Probe: from a lying start at its own strength, hold PD targets for the legs (hip, knee) and arms
+// (sphinx push share), and print how high the hips and chest get.
+int tuckCmd(const std::string& startsPath, int idx, double hip, double knee, double push) {
+  initWorld(1, "/optimize/floor.xml");
+  const Start st = readStarts(startsPath)[idx];
+  Zombie& z = zombies[0];
+  setMuscles(st);
+  loadStart(d, st);
+  armFromPose(z, 0);
+  armFromPose(z, 1);
+  for (int s = 0; s <= 600; s++) {
+    for (int side = 0; side < 2; side++) {
+      Muscle cmd[kActCount];
+      restPose(cmd);
+      pushArm(z, side, push, cmd);
+      for (int k = 0; k < kArmDof; k++) d->ctrl[z.act[kArmActs[side][k]]] = cmd[kArmActs[side][k]].target;
+      const int o = side * kLegStride;
+      d->ctrl[z.act[kHipYR + o]] = -hip;
+      d->ctrl[z.act[kKneeR + o]] = -knee;
+      d->ctrl[z.act[kAnkYR + o]] = 0.6;
+      d->ctrl[z.act[kHipXR + o]] = env("DW_HIPX", 0.08);
+    }
+    if (s % 100 == 0) {
+      if (std::getenv("DW_FRAMES")) dumpFrame(s * kDt);
+      else
+        std::printf("t %.1f chest %.2f pelvis %.2f fwd %.2f hipY %.2f %.2f knee %.2f %.2f torque hip %.0f/%.0f knee %.0f/%.0f\n", s * kDt, d->xpos[3 * z.torso + 2],
+                    d->xpos[3 * z.pelvis + 2], d->xmat[9 * z.torso + 6], d->qpos[z.jq[kHipYR]], d->qpos[z.jq[kHipYL]], d->qpos[z.jq[kKneeR]], d->qpos[z.jq[kKneeL]],
+                    d->actuator_force[z.act[kHipYR]] * m->actuator_gear[6 * z.act[kHipYR]], m->actuator_forcerange[2 * z.act[kHipYR] + 1] * m->actuator_gear[6 * z.act[kHipYR]],
+                    d->actuator_force[z.act[kKneeR]] * m->actuator_gear[6 * z.act[kKneeR]], m->actuator_forcerange[2 * z.act[kKneeR] + 1] * m->actuator_gear[6 * z.act[kKneeR]]);
+    }
+    mj_step(m, d);
+  }
   return 0;
 }
 
@@ -1805,6 +1877,7 @@ int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "parity") return parity();
   if (cmd == "bench") return bench();
+  if (cmd == "tuck" && argc > 6) return tuckCmd(argv[2], std::atoi(argv[3]), std::atof(argv[4]), std::atof(argv[5]), std::atof(argv[6]));
   if (cmd == "legshot") return legshotCmd();
   if (cmd == "knockdown" && argc > 3) return knockdownCmd(std::atoi(argv[2]), std::atoi(argv[3]));
   if (cmd == "plan" && argc > 5) return planCmd(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]));
