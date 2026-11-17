@@ -22,9 +22,6 @@ const POOL_BUDGET = 0.2;
 // or wait a frame once the rest has used this up. Pools keep their own budget, since a pool that
 // loses steps spreads more slowly than the blood would.
 const FRAME_BUDGET = 1.5;
-// Once the heart stops the core stops the bleeding, but open wounds low on a body still drain by
-// gravity for a minute or two: about this much blood in m^3 from an exit wound, less from an entry.
-const DRAIN_EXIT = 0.00015, DRAIN_TAU = 40;
 const DEAD = 4;
 // Blood in m^3 a body must have shed where it lies before it starts a pool there.
 const NEW_POOL = 0.000005;
@@ -416,12 +413,13 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     map: holeTexture(), transparent: true, depthWrite: false, roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
   }));
   const pools = createPools(scene, Math.max(1, nzombie * POOLS_PER_ZOMBIE));
+  const torsoBone = bodies.segments.indexOf('torso');
   wounds.setFloor((x, y) => pools.depthAt(x, y), (x, y, r) => pools.near(x, y, r));
   let simTime = 0;
 
   const skins = new Map();
   const poolState = Array.from({ length: nzombie }, () => ({
-    k: 0, slot: -1, center: new THREE.Vector3(), born: 0, lost: -1, blockIn: 0, drain: -1, drained: 0, held: 0,
+    k: 0, slot: -1, center: new THREE.Vector3(), born: 0, lost: -1, blockIn: 0, held: 0, shed: 0, dead: false,
     at: new THREE.Vector3(1e9, 0, 0), wounds: 0, cover: null, outs: [], shares: [],
   }));
   // The wounds each zombie bleeds from onto the floor, with their share of the flow.
@@ -665,36 +663,40 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     for (let k = 0; k < nzombie; k++) {
       const z = (pourFrom + k) % nzombie;
       const o = stride * z, lost = zombieState[o + SF.blood], ps = poolState[z];
-      let d = ps.lost < 0 || lost < ps.lost ? 0 : (lost - ps.lost) * BLOOD_VOLUME;
+      const d = ps.lost < 0 || lost < ps.lost ? 0 : (lost - ps.lost) * BLOOD_VOLUME;
       ps.lost = lost;
       if (zombieState[o + SF.height] > 0.5 || zombieState[o + SF.speed] > 0.6 || !sources[z].size) continue;
-      if (zombieState[o + SF.brain] === DEAD) {
-        if (ps.drain < 0) ps.drain = Math.min(4 * DRAIN_EXIT, [...sources[z].values()].reduce((a, share) => a + share * DRAIN_EXIT, 0));
-        const out = ps.drain * (1 - Math.exp(-dt / DRAIN_TAU));
-        ps.drain -= out;
-        ps.drained += out;
-        d += out;
-      }
       ps.held += d;
+      ps.shed += d;
+      const dead = zombieState[o + SF.brain] === DEAD;
       if ((ps.blockIn -= dt) > 0) continue;
       ps.blockIn = 0.5;
       // Where the blood runs off the body is worked out again only once the body has moved or
       // been wounded since, for at most POUR_PER_FRAME zombies a frame.
       _p2.set(zombieState[o + SF.x], zombieState[o + SF.y], 0);
-      const moved = ps.at.distanceTo(_p2) > 0.02 || ps.wounds !== sources[z].size;
+      const moved = ps.at.distanceTo(_p2) > 0.02 || ps.wounds !== sources[z].size || ps.dead !== dead;
       if (moved || ps.slot < 0) {
         if (pours >= POUR_PER_FRAME) continue;
         pours++;
         pourFrom = (z + 1) % nzombie;
         ps.at.copy(_p2);
         ps.wounds = sources[z].size;
+        ps.dead = dead;
         ps.cover = coverOf(z);
         ps.outs.length = ps.shares.length = 0;
+        // A dead body drains only by the weight of the blood above a wound, as the core has it, so
+        // its blood leaves by the wounds lying below the chest, the lowest most.
+        const chest = meshes[bodies.zombies[z].boneGeom[torsoBone]]?.position.z ?? 0;
+        let below = 0;
+        for (const [w] of sources[z]) if (w.z === z) below += Math.max(0, chest - wounds.worldPoint(w, _p2).z);
         for (const [w, share] of sources[z]) {
           if (w.z !== z) { sources[z].delete(w); continue; }
+          wounds.worldPoint(w, _p2);
+          const weight = dead && below > 0 ? Math.max(0, chest - _p2.z) : share;
+          if (weight <= 0) continue;
           const before = ps.outs.length;
-          runoff(ps.cover, wounds.worldPoint(w, _p2), wounds.worldNormal(w, _n2), ps.outs);
-          for (let k = before; k < ps.outs.length; k++) ps.shares.push(share / (ps.outs.length - before));
+          runoff(ps.cover, _p2, wounds.worldNormal(w, _n2), ps.outs);
+          for (let k = before; k < ps.outs.length; k++) ps.shares.push(weight / (ps.outs.length - before));
         }
       }
       if (!ps.outs.length) continue;
@@ -703,6 +705,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
         if (ps.held < NEW_POOL) continue;
         const mid = ps.outs.reduce((acc, q) => acc.add(q), new THREE.Vector3()).divideScalar(ps.outs.length);
         ps.slot = z * POOLS_PER_ZOMBIE + (ps.k++ % POOLS_PER_ZOMBIE);
+        ps.shed = ps.held;
         ps.center.copy(ps.at);
         ps.born = simTime;
         pools.start(ps.slot, mid.x, mid.y, simTime);
@@ -768,11 +771,11 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     },
 
     // The pool under zombie z: where, its area in m^2, the blood in it in m^3, whether it is
-    // still spreading, how old it is in seconds, and how much of the zombie's blood in m^3 drained
-    // from its wounds after death.
+    // still spreading, how old it is in seconds, the blood in m^3 the core says the body lost
+    // lying where the pool is, and how much of that has yet to be poured.
     pool(z) {
       const ps = poolState[z];
-      return ps.slot < 0 ? null : { center: pools.center(ps.slot), ...pools.stats(ps.slot), age: simTime - ps.born, drained: ps.drained };
+      return ps.slot < 0 ? null : { center: pools.center(ps.slot), ...pools.stats(ps.slot), age: simTime - ps.born, shed: ps.shed, held: ps.held };
     },
     // Film thickness in m of whatever pool covers the floor at (x, y).
     poolDepth: (x, y) => pools.depthAt(x, y),
@@ -788,8 +791,8 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       wounds.clear(z);
       sources[z].clear();
       poolState[z].slot = -1;
-      poolState[z].drain = -1;
-      poolState[z].held = poolState[z].drained = 0;
+      poolState[z].held = poolState[z].shed = 0;
+      poolState[z].dead = false;
       poolState[z].at.set(1e9, 0, 0);
       for (let k = 0; k < POOLS_PER_ZOMBIE; k++) pools.hide(z * POOLS_PER_ZOMBIE + k);
     },

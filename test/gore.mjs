@@ -3,7 +3,8 @@
 // pools, the skinned mesh follows the physics bodies through a fall, a wound stays put on the
 // moving mesh, blood runs across segments, the shirt soaks and the hands that clutch the wound
 // come away bloody, a pool spreads under a downed body, spatter lands in shapes that show its
-// direction, and what the effects and skinning cost per frame while all 20 are being shot.
+// direction, a corpse drains into its pool, and what the effects and skinning cost per frame
+// while all 20 are being shot.
 // usage: NODE_PATH=$(npm root -g) node test/gore.mjs
 import { createRequire } from 'module';
 import { spawn } from 'child_process';
@@ -417,16 +418,33 @@ try {
       `three shotgun blasts dropped the pelvis to ${fmt(low)} m, turned the head ${fmt(neck, 0)} deg on the neck and moved a shoulder ${fmt(clav, 1)} cm on its clavicle; worst joint ring ${fmt(100 * worst.err, 1)} cm from where its two bodies carry it (${worst.name}) over 2.5 s (need < 2 cm, neck > 5 deg, clavicle > 0.5 cm)`);
   }
   {
-    // Twenty seconds more on the ground: a pool has spread out from under the body as a thin film
-    // fed by the blood the core says it lost, still growing but more slowly, in a shape set by the
-    // body and the floor rather than a disc, and shows from above as a red area of about its size.
-    const grow = [];
+    // The blasts above usually kill: the startled head ducks into the chest's line and takes a
+    // pellet, and a corpse lying on its back drains little. A fresh zombie 0 with buckshot through
+    // both thighs goes down alive and bleeding. Twenty seconds on the ground: a pool has spread
+    // out from under the body as a thin film holding the blood the core says the body lost lying
+    // there, no more and no less, still growing but more slowly, in a shape set by the body and
+    // the floor rather than a disc, and shows from above as a red area of about its size.
+    await scatter();
+    await page.evaluate(() => window.__dw.respawn(3, 0.2, Math.PI, 0));
+    await film(600);
+    for (const n of ['thigh_right', 'thigh_left']) {
+      await page.evaluate((n) => window.__dw.shootBody(n, 'shotgun', 0, [0, 0, -0.05]), n);
+      await film(400);
+    }
+    const grow = [], mark = [];
     for (let k = 1; k <= 20; k++) {
       await film(1000);
-      if (k === 5 || k === 10 || k === 20) grow.push(await page.evaluate(() => window.__dw.gore().pool(0)?.area ?? 0));
+      if (k === 5 || k === 10 || k === 20) {
+        const m = await page.evaluate(() => ({ pool: window.__dw.gore().pool(0), z: window.__dw.zombies[0] }));
+        grow.push(m.pool?.area ?? 0);
+        mark.push({ volume: m.pool?.volume ?? 0, held: m.pool?.held ?? 0, lost: m.z.blood * 0.005 });
+      }
     }
     const pool = await page.evaluate(() => window.__dw.gore().pool(0));
     const lost = await page.evaluate(() => window.__dw.zombies[0].blood * 5);
+    const poured = pool ? pool.volume + pool.held : 0;
+    const coreLate = mark[2].lost - mark[1].lost, poolLate = mark[2].volume + mark[2].held - mark[1].volume - mark[1].held;
+    const tracks = !!pool && pool.shed > 0 && Math.abs(poured - pool.shed) <= 0.03 * pool.shed && coreLate > 0 && Math.abs(poolLate - coreLate) <= 0.05 * coreLate;
     let red = 0;
     if (pool) {
       await page.evaluate((c) => { window.__dw.view = { follow: false, eye: [c[0], c[1] + 0.01, 2.5], look: [c[0], c[1], 0] }; }, pool.center);
@@ -452,8 +470,8 @@ try {
     const filmMm = pool ? (1000 * pool.volume) / Math.max(pool.area, 1e-6) : 0;
     // The edge's speed, from the radius of a disc of the same area.
     const radius = grow.map((a) => Math.sqrt(a / Math.PI)), early = (radius[1] - radius[0]) / 5, late = (radius[2] - radius[1]) / 10;
-    check('blood pools under the body', pool && pool.area > 0.05 && filmMm > 0.5 && filmMm < 4 && late > 0 && late < early && pool.fill < 0.7 && red > 0.5 * pool.area,
-      pool ? `pool of ${fmt(pool.area, 3)} m2 holding ${fmt(1000 * pool.volume, 2)} L after ${fmt(pool.age, 0)} s (the core reports ${fmt(lost, 2)} L lost from 5 L, ${fmt(1000 * pool.drained, 2)} L drained from the wounds after death), a ${fmt(filmMm, 1)} mm film; its edge moved ${fmt(1000 * early, 1)} mm/s over 5-10 s and ${fmt(1000 * late, 1)} mm/s over 10-20 s; covers ${fmt(100 * pool.fill, 0)}% of the disc out to its farthest edge; ${fmt(red, 3)} m2 of red seen from above, body included (need > 0.05 m2, film 0.5-4 mm, edge still moving but slower, < 70% of the disc, red > half the pool)` : 'no pool');
+    check('blood pools under the body', tracks && pool.area > 0.05 && filmMm > 0.5 && filmMm < 4 && late > 0 && late < early && pool.fill < 0.7 && red > 0.5 * pool.area,
+      pool ? `pool of ${fmt(pool.area, 3)} m2 holding ${fmt(1000 * pool.volume, 2)} L after ${fmt(pool.age, 0)} s (the core reports ${fmt(lost, 2)} L lost from 5 L), a ${fmt(filmMm, 1)} mm film; its edge moved ${fmt(1000 * early, 1)} mm/s over 5-10 s and ${fmt(1000 * late, 1)} mm/s over 10-20 s; covers ${fmt(100 * pool.fill, 0)}% of the disc out to its farthest edge; ${fmt(red, 3)} m2 of red seen from above, body included (need > 0.05 m2, film 0.5-4 mm, edge still moving but slower, < 70% of the disc, red > half the pool); the core reports ${fmt(1000 * pool.shed, 3)} L lost while the body lay where the pool is and the pool holds ${fmt(1000 * pool.volume, 3)} L with ${fmt(1000 * pool.held, 3)} L on its way; over 10-20 s the core lost ${fmt(1e6 * coreLate, 1)} ml and the pool took in ${fmt(1e6 * poolLate, 1)} ml (need within 3%, the core still losing blood, within 5%)` : 'no pool');
     // Skin and cloth lying in the pool, the hands among them, take up its blood. The game tests
     // each contact point about once a second while the clock runs, so the points lying in the
     // pool now are read after three more seconds. Where the floor runs away from the body the
@@ -501,6 +519,17 @@ try {
     const total = rows.reduce((a, b) => a + b, 0), shaped = (rows[1] + rows[2]) / Math.max(1, total);
     check('spatter has direction', total > 20 && shaped > 0.25 && rows[0] > 0,
       `a pistol hit's spray left ${total} splats in a second: ${rows[0]} round, ${rows[1]} oval, ${rows[2]} streaks, ${rows[3]} specks (need > 20, a quarter or more oval or streaked, some round)`);
+    // Zombie 0, shot through the head where it lies, drains by gravity alone: the core reports the
+    // blood still leaving it, and its pool takes in that blood and nothing besides.
+    const read = () => page.evaluate(() => ({ pool: window.__dw.gore().pool(0), z: window.__dw.zombies[0] }));
+    await page.evaluate(() => window.__dw.shootBody('head', 'pistol', 0));
+    await film(1000);
+    const d0 = await read();
+    await film(10000);
+    const d1 = await read();
+    const coreDrain = (d1.z.blood - d0.z.blood) * 0.005, poolDrain = d1.pool.volume + d1.pool.held - d0.pool.volume - d0.pool.held;
+    check('a corpse drains into its pool', d0.z.brain === 'Dead' && d1.z.bleed > 0 && coreDrain > 0 && Math.abs(poolDrain - coreDrain) <= 0.05 * coreDrain && Math.abs(d1.pool.volume + d1.pool.held - d1.pool.shed) <= 0.03 * d1.pool.shed,
+      `${d0.z.brain} after a pistol round to the head, draining ${fmt(d1.z.bleed)} ml/s: over 10 s the core lost ${fmt(1e6 * coreDrain, 2)} ml and the pool took in ${fmt(1e6 * poolDrain, 2)} ml; it holds ${fmt(1e6 * (d1.pool.volume + d1.pool.held), 1)} of the ${fmt(1e6 * d1.pool.shed, 1)} ml the core says the body lost lying there (need dead, still draining, within 5%, within 3%)`);
   }
 } finally {
   await browser.close();
