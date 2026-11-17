@@ -1838,6 +1838,8 @@ int knockdownCmd(int first, int n, bool light = false) {
     }
     const Zombie& z = zombies[0];
     double fellAt = -1, stoodAt = -1, peak = 0, hips = 0, refT = 0;
+    int reached = 0, clipTime[2] = {0, 0};
+    double tone = -1;  // furthest milestone: 1 face down, 2 hands and knees, 3 bear, 4 squat hands off, 5 handed to the walk
     int stage = -1;
     std::string log;
     int last = -1;
@@ -1845,11 +1847,22 @@ int knockdownCmd(int first, int n, bool light = false) {
       dw_step(1);
       const double t = i * 0.005;
       if (fellAt < 0 && z.brain != Brain::Walk) fellAt = t;
+      if (fellAt >= 0 && z.brain == Brain::Walk && z.falls > 0) reached = std::max(reached, 5);
       if (z.brain == Brain::GettingUp) {
         peak = std::fmax(peak, d->xpos[3 * z.torso + 2]);
         hips = std::fmax(hips, d->xpos[3 * z.pelvis + 2]);
         if (z.stage != Stage::Kneel) stage = std::max(stage, (int)z.stage);
         if (z.stage == Stage::Track) refT = std::fmax(refT, z.refT);
+        const double pel = d->xpos[3 * z.pelvis + 2];
+        const bool hands = touching[z.hand[0]] && touching[z.hand[1]], knee = touching[z.shin[0]] || touching[z.shin[1]];
+        const bool feet = z.footDown[0] && z.footDown[1];
+        int r = d->xmat[9 * z.torso + 6] < -0.7 ? 1 : 0;
+        if (pel > 0.35 && hands && knee) r = 2;
+        if (pel > 0.5 && hands && feet && !knee) r = 3;
+        if (z.com[2] > 0.4 && feet && !touching[z.hand[0]] && !touching[z.hand[1]] && !knee) r = 4;
+        reached = std::max(reached, r);
+        if (z.stage == Stage::Track) clipTime[z.refClip]++;
+        if (tone < 0) tone = z.tone * std::fmin(z.strength[kKneeR], z.strength[kKneeL]);
       }
       const int label = z.brain == Brain::GettingUp ? 100 + 10 * (int)z.stage + z.sub : (int)z.brain;
       if (label != last) {
@@ -1866,8 +1879,8 @@ int knockdownCmd(int first, int n, bool light = false) {
     fell++;
     stood += stoodAt > 0;
     if (std::getenv("DW_FRAMES")) continue;
-    std::printf("seed %d %s: %s | peak chest %.2f hips %.2f stage %d ref %.1f |%s\n", seed, body,
-                stoodAt > 0 ? (std::to_string(stoodAt - fellAt) + " s").c_str() : "did not stand", peak, hips, stage, refT, log.c_str());
+    std::printf("seed %d %s: %s | peak chest %.2f hips %.2f stage %d ref %.1f reached %d rise/sit %.1f/%.1f s tone*legs %.2f |%s\n", seed, body,
+                stoodAt > 0 ? (std::to_string(stoodAt - fellAt) + " s").c_str() : "did not stand", peak, hips, stage, refT, reached, clipTime[0] * 0.005, clipTime[1] * 0.005, tone, log.c_str());
   }
   std::printf("stood within 12 s: %d/%d\n", stood, fell);
   return 0;
@@ -2099,7 +2112,6 @@ int rollCmd(const std::string& startsPath, double seconds) {
       mj_forward(m, d);
       for (int i = 0; i < 3; i++) z.com[i] = d->subtree_com[3 * z.torso + i];
       enter(z, Brain::GettingUp);
-      z.stageTries = 0;
       enterStage(z, (Stage)stage);
     } else {
       enter(z, Brain::Crawl);

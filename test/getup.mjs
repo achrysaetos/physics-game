@@ -6,7 +6,7 @@ import { makeWorld } from './world.mjs';
 import { DT, EYE_HEIGHT, PISTOL_IMPULSE, SHOTGUN_IMPULSE, SHOVE_RANGE } from '../src/core.js';
 import { tuneOverrides } from './tune.mjs';
 
-export const STAGES = ['Roll', 'AllFours', 'Lunge', 'HalfKneel', 'Rise', 'Kneel', 'Bear', 'Track'];
+export const STAGES = ['Kneel', 'Track'];
 const STAGE_FIELD = 16;
 
 const mulberry32 = (a) => () => {
