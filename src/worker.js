@@ -95,7 +95,7 @@ onmessage = async ({ data }) => {
     const ngeom = core.init(arena, humanoid, data.nzombies);
     const boneBodyIds = Int32Array.from({ length: core.nzombie * data.bodies.length },
       (_, k) => core.bodyId(`z${Math.floor(k / data.bodies.length)}_${data.bodies[k % data.bodies.length]}`));
-    postMessage({ type: 'ready', ngeom, nzombie: core.nzombie, geomInfo: core.geomInfo().slice(), boneBodyIds });
+    postMessage({ type: 'ready', ngeom, nzombie: core.nzombie, stateStride: core.stateStride, geomInfo: core.geomInfo().slice(), boneBodyIds });
     simStart = performance.now();
     setInterval(tick, 1000 / 60);
   } else if (data.type === 'shoot') {

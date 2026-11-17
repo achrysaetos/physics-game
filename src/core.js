@@ -23,7 +23,7 @@ export const Limbs = Object.freeze(['head', 'torso', 'legR', 'legL', 'armR', 'ar
 // Mirrors StateField in core/deadweight.cc.
 export const SF = Object.freeze({
   brain: 0, time: 1, x: 2, y: 3, height: 4, speed: 5, tiltDeg: 6, tone: 7,
-  limbStrength: 8, falls: 14, getUps: 15,
+  limbStrength: 8, falls: 14, getUps: 15, getUpStage: 16, facing: 17, stageStep: 18,
 });
 
 export async function loadCore() {
@@ -64,6 +64,7 @@ export async function loadCore() {
     nonfinite: () => M._dw_nonfinite() !== 0,
     get ngeom() { return M._dw_ngeom(); },
     get nzombie() { return M._dw_nzombie(); },
+    get stateStride() { return M._dw_state_stride(); },
     geomInfo: () => f32(M._dw_geom_info(), M._dw_ngeom() * M._dw_geom_info_stride()),
     pose: () => f32(M._dw_pose(), M._dw_ngeom() * M._dw_pose_stride()),
     zombieState: () => f32(M._dw_zombie_state(), M._dw_nzombie() * M._dw_state_stride()),

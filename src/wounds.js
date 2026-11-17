@@ -325,7 +325,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
 
   function startRun(w, len) {
     const r = runs[w.z * RUNS_PER_ZOMBIE + (nextRun[w.z]++ % RUNS_PER_ZOMBIE)];
-    Object.assign(r, { active: true, z: w.z, tri: w.tri, left: len, width: (w.kind === 'entry' ? 0.004 : 0.007) * (0.8 + 0.4 * Math.random()), speed: 0.03 + 0.03 * Math.random(), clock: 0 });
+    Object.assign(r, { active: true, z: w.z, tri: w.tri, left: len, width: (w.kind === 'entry' ? 0.004 : 0.007) * (0.8 + 0.4 * Math.random()), speed: 0.05 + 0.04 * Math.random(), clock: 0 });
     r.p.copy(w.bind).addScaledVector(w.T1, (Math.random() - 0.5) * 0.006);
     r.segs.clear();
   }
@@ -364,7 +364,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
       return;
     }
     down.divideScalar(slope);
-    const step = Math.min(r.left, r.speed * slope * dt * (cloth ? 0.5 : 1));
+    const step = Math.min(r.left, r.speed * slope * dt * (cloth ? 0.6 : 1));
     _prev.copy(r.p);
     const tri0 = r.tri;
     slide(r, down, step);

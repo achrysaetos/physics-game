@@ -74,7 +74,7 @@ let zombieBodies = null, wounds = null;
 
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
 const meshes = [];
-let poseStride = 7, infoStride = 10, latest = null, nzombie = 0;
+let poseStride = 7, infoStride = 10, latest = null, nzombie = 0, stateStride = 0;
 const player = { x: 0, y: 0, yaw: 0, pitch: -0.05 };
 const keys = new Set();
 const hud = document.getElementById('hud');
@@ -120,6 +120,7 @@ worker.onmessage = ({ data }) => {
     case 'loaded': worker.postMessage({ type: 'init', nzombies, bodies: bodyFit.boneBody }); break;
     case 'ready':
       nzombie = data.nzombie;
+      stateStride = data.stateStride;
       zombieBodies = createZombieBodies({ scene, asset: bodyAsset, fit: bodyFit, nzombie, boneBodyIds: data.boneBodyIds, geomInfo: data.geomInfo, infoStride });
       wounds = createWounds({ renderer, scene, bodies: zombieBodies, asset: bodyAsset, skin, atlas: woundAtlas });
       for (let g = 0; g < data.ngeom; g++) {
@@ -218,7 +219,7 @@ function applyPose(pose) {
 
 function renderHud(frame) {
   const zs = [];
-  for (let i = 0; i < nzombie; i++) zs.push(frame.zombies.subarray(16 * i, 16 * i + 16));
+  for (let i = 0; i < nzombie; i++) zs.push(frame.zombies.subarray(stateStride * i, stateStride * (i + 1)));
   const nearest = zs.reduce((best, z) =>
     !best || Math.hypot(z[SF.x] - player.x, z[SF.y] - player.y) < Math.hypot(best[SF.x] - player.x, best[SF.y] - player.y) ? z : best, null);
   const counts = Object.fromEntries(Brain.map((b) => [b, 0]));
@@ -270,9 +271,9 @@ renderer.setAnimationLoop(() => {
     renderHud(latest);
   }
   if (filmed) {
-    for (let left = filmed.dt; left > 1e-6; left -= 1 / 60) gore?.update(Math.min(1 / 60, left), latest.zombies, 16);
+    for (let left = filmed.dt; left > 1e-6; left -= 1 / 60) gore?.update(Math.min(1 / 60, left), latest.zombies, stateStride);
   } else {
-    gore?.update(dt, latest?.zombies, 16);
+    gore?.update(dt, latest?.zombies, stateStride);
   }
   fps.frames++;
   if (now - fps.last > 500) {
