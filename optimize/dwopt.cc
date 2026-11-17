@@ -1777,7 +1777,7 @@ int legshotCmd() {
         }
     }
     held += best >= 1;
-    std::printf("%s x%d: on one knee %.2f s, near %.2f s, brain %d\n", c.leg, c.n, best, nearBest, (int)zombies[0].brain);
+    std::printf("%s x%d: on one knee %.2f s, near %.2f s, brain %d, chest %.2f\n", c.leg, c.n, best, nearBest, (int)zombies[0].brain, d->xpos[3 * zombies[0].torso + 2]);
   }
   std::printf("held >= 1 s in %d of 8\n", held);
   return 0;
@@ -1936,23 +1936,40 @@ int rollCmd(const std::string& startsPath, double seconds) {
     if (std::getenv("DW_IDX") && (int)k != (int)env("DW_IDX", 0)) continue;
     dw_respawn(0, 0, 0, 0);
     loadStart(d, st);
-    if (faceDown(z)) continue;
+    // DW_STAGE: start the get-up at that stage instead, and count standing.
+    const int stage = (int)env("DW_STAGE", -1);
+    if (stage < 0 && faceDown(z)) continue;
     tried++;
     mju_copy(z.strength, st.strength, kActCount);
     z.trauma = (1 / st.tone - 1) / tune[kDrain];
-    enter(z, Brain::Crawl);
+    if (stage >= 0) {
+      armFromPose(z, 0);
+      armFromPose(z, 1);
+      mj_forward(m, d);
+      for (int i = 0; i < 3; i++) z.com[i] = d->subtree_com[3 * z.torso + i];
+      enter(z, Brain::GettingUp);
+      z.stageTries = 0;
+      enterStage(z, (Stage)stage);
+    } else {
+      enter(z, Brain::Crawl);
+    }
     double at = -1;
     for (int i = 0; i < (int)(seconds / kDt) && at < 0; i++) {
       dw_step(1);
       if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 40) == 0) dumpFrame(i * kDt);
-      if (faceDown(z)) at = i * kDt;
+      if (std::getenv("DW_TRACE") && i % 100 == 0) {
+        auto tq = [&](int a) { return d->actuator_force[z.act[a]] * m->actuator_gear[6 * z.act[a]]; };
+        std::printf("  t %.1f brain %d stage %d com %.2f hips %.2f knee %.2f (%.0f) hip %.2f (%.0f) ankle %.2f (%.0f) elbow %.0f\n", i * kDt, (int)z.brain, (int)z.stage,
+                    z.com[2], d->xpos[3 * z.pelvis + 2], jointPos(z, kKneeR), tq(kKneeR), jointPos(z, kHipYR), tq(kHipYR), jointPos(z, kAnkYR), tq(kAnkYR), tq(kElbR));
+      }
+      if (stage < 0 ? faceDown(z) : z.brain == Brain::Walk && d->xpos[3 * z.torso + 2] > 1.1) at = i * kDt;
     }
     rolled += at >= 0;
     total += at >= 0 ? at : seconds;
     if (std::getenv("DW_VERBOSE")) std::printf("%s: %s\n", st.tag.c_str(), at >= 0 ? std::to_string(at).c_str() : "no");
   }
   if (std::getenv("DW_FRAMES")) return 0;
-  std::printf("rolled face down: %d/%d, mean time %.2f s\n", rolled, tried, total / std::max(1, tried));
+  std::printf("%s: %d/%d, mean time %.2f s\n", std::getenv("DW_STAGE") ? "stood" : "rolled face down", rolled, tried, total / std::max(1, tried));
   return 0;
 }
 
