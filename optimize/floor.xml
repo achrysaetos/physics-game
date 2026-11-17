@@ -1,6 +1,7 @@
 <mujoco model="dead-weight-floor">
   <!-- The arena's floor, options and player, without walls or crates: the planner's world. -->
   <option timestep="0.005" integrator="implicitfast"/>
+  <visual><map zfar="30"/></visual>
   <worldbody>
     <geom name="floor" type="plane" size="20 20 0.1" rgba="0.22 0.24 0.22 1" condim="3"/>
     <body name="player" mocap="true" pos="0 0 0.9">

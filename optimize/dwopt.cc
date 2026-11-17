@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <thread>
 
 namespace {
 
@@ -21,8 +22,8 @@ std::string root() {
   return r ? r : ".";
 }
 
-void initWorld(int n) {
-  const std::string arena = slurp(root() + "/assets/arena.xml"), body = slurp(root() + "/assets/humanoid.xml");
+void initWorld(int n, const char* world = "/assets/arena.xml") {
+  const std::string arena = slurp(root() + world), body = slurp(root() + "/assets/humanoid.xml");
   if (dw_init(arena.c_str(), body.c_str(), n) < 0) {
     std::fprintf(stderr, "dw_init: %s\n", dw_error());
     std::exit(1);
@@ -201,6 +202,558 @@ int harvest(int n, int seed0, const std::string& out) {
   return 0;
 }
 
+// ---- Planner: receding-horizon MPPI over muscle targets, on the exact model ----
+//
+// The plan is what the game's muscles take as commands: a PD target per actuator, at the stiffness
+// and torque cap that the zombie's damaged strength and tone leave it. Targets are piecewise linear
+// between knots kKnotDt apart; each MPC step samples perturbed knot sequences, rolls each one out
+// over the horizon, averages them weighted by exp(-cost), and executes kExec steps of the result.
+
+double env(const char* name, double fallback) {
+  const char* v = std::getenv(name);
+  return v ? std::atof(v) : fallback;
+}
+
+constexpr int kKnots = 10, kExec = 10;
+const double kKnotDt = env("DW_KNOT_DT", 0.1);
+constexpr double kDt = 0.005;
+
+struct Knots {
+  double u[kKnots][kActCount];
+  void at(double t, double out[kActCount]) const {
+    const double x = clamp(t / kKnotDt, 0, kKnots - 1 - 1e-9);
+    const int i = (int)x;
+    const double f = x - i;
+    for (int a = 0; a < kActCount; a++) out[a] = (1 - f) * u[i][a] + f * u[i + 1][a];
+  }
+};
+
+struct Task {
+  double rate = env("DW_RATE", 0.25);  // m/s the chest is asked to rise at, a hurt person's pace
+  double top = 1.2;                    // chest height it rises to
+  double h0 = 0;                       // chest height at the start
+  double wHeight = env("DW_W_HEIGHT", 40), wUp = env("DW_W_UP", 6), wBalance = env("DW_W_BAL", 30),
+         wVel = env("DW_W_VEL", 1.5), wEffort = env("DW_W_EFFORT", 2), wJointVel = env("DW_W_JV", 0.01),
+         wPose = env("DW_W_POSE", 0.5);
+  double wPelvis = env("DW_W_PELVIS", 0), pelvisTop = 0.95, p0 = 0;
+  int phase = -1;  // index into kPhases, or -1 for the plain height ramp
+  bool balanceAlways = env("DW_BAL_ALWAYS", 0) != 0;
+};
+
+// Waypoints a hurt person passes through getting up: onto the front, up on hands and knees, up onto
+// the knees or a foot, then standing. Each phase scores a few body features against a target; the
+// optimizer finds the muscle commands that get there, and the planner moves to the next phase once
+// every feature is within tolerance. Low features (hands, knees, feet) only count above target.
+enum Feature : int { fChest, fPelvis, fUp, fFwd, fHands, fKnees, fFootLow, fFootHigh, fBalance, kFeatureCount };
+constexpr bool kOneSided[kFeatureCount] = {false, false, false, false, true, true, true, true, true};
+struct Phase {
+  const char* name;
+  double target[kFeatureCount], weight[kFeatureCount], tol[kFeatureCount];
+};
+constexpr double kAny = 99;
+//                     chest  pelvis  up    fwd   hands knees footLo footHi bal
+const Phase kPhases[] = {
+    {"roll",       {0.2,  0.15,  0,    -1,   0,    0,    0,     0,     0},
+                   {2,    0,     0,    20,   0,    0,    0,     0,     0},
+                   {kAny, kAny,  kAny, 0.3,  kAny, kAny, kAny,  kAny,  kAny}},
+    {"all fours",  {0.55, 0.5,   0,    -1,   0.08, 0.1,  0,     0,     0},
+                   {40,   40,    0,    10,   20,   10,   0,     0,     0},
+                   {0.12, 0.12,  kAny, 0.4,  0.08, 0.08, kAny,  kAny,  kAny}},
+    {"kneel up",   {0.95, 0.6,   0.7,  0,    0,    0,    0.13,  0,     0},
+                   {30,   30,    15,   0,    0,    0,    10,    0,     5},
+                   {0.12, 0.1,   0.25, kAny, kAny, kAny, 0.05,  kAny,  kAny}},
+    {"stand",      {1.2,  0.9,   0.95, 0,    0,    0,    0,     0.13,  0},
+                   {40,   20,    20,   0,    0,    0,    0,     10,    60},
+                   {0.08, 0.08,  0.1,  kAny, kAny, kAny, kAny,  0.04,  0.01}},
+};
+constexpr int kPhaseCount = sizeof(kPhases) / sizeof(kPhases[0]);
+
+void features(const mjData* dd, double f[kFeatureCount]) {
+  const Zombie& z = zombies[0];
+  f[fChest] = dd->xpos[3 * z.torso + 2];
+  f[fPelvis] = dd->xpos[3 * z.pelvis + 2];
+  f[fUp] = dd->xmat[9 * z.torso + 8];
+  f[fFwd] = dd->xmat[9 * z.torso + 6];
+  f[fHands] = 0.5 * (dd->xpos[3 * z.hand[0] + 2] + dd->xpos[3 * z.hand[1] + 2]);
+  f[fKnees] = 0.5 * (dd->xpos[3 * z.shin[0] + 2] + dd->xpos[3 * z.shin[1] + 2]);
+  const double a = dd->xpos[3 * z.foot[0] + 2], b = dd->xpos[3 * z.foot[1] + 2];
+  f[fFootLow] = std::fmin(a, b);
+  f[fFootHigh] = std::fmax(a, b);
+  const double* com = dd->subtree_com + 3 * z.torso;
+  double feet[2];
+  for (int i = 0; i < 2; i++) feet[i] = 0.5 * (dd->xpos[3 * z.foot[0] + i] + dd->xpos[3 * z.foot[1] + i]);
+  f[fBalance] = mju_pow(com[0] - feet[0], 2) + mju_pow(com[1] - feet[1], 2);
+}
+
+double featureGap(const Phase& ph, const double f[kFeatureCount], int i) {
+  const double g = f[i] - ph.target[i];
+  return kOneSided[i] ? std::fmax(0, g) : std::fabs(g);
+}
+
+bool phaseDone(const Phase& ph, const double f[kFeatureCount]) {
+  for (int i = 0; i < kFeatureCount; i++)
+    if (featureGap(ph, f, i) > ph.tol[i]) return false;
+  return true;
+}
+
+int headBody = -1;
+
+void setMuscles(const Start& st) {
+  const Zombie& z = zombies[0];
+  for (int a = 0; a < kActCount; a++) {
+    const double scale = st.tone * st.strength[a];
+    const Muscle mu{0, kActuators[a].kp * scale, kActuators[a].kd * scale, 0};
+    drive(z.act[a], mu, scale * kActuators[a].maxTorque);
+  }
+}
+
+void loadStart(mjData* dd, const Start& st) {
+  const Zombie& z = zombies[0];
+  mj_resetData(m, dd);
+  const int mocap = m->body_mocapid[playerBody];
+  dd->mocap_pos[3 * mocap] = 50;
+  dd->mocap_pos[3 * mocap + 1] = 50;
+  mju_copy(dd->qpos + z.qpos, st.qpos, kNq);
+  mju_copy(dd->qvel + z.dof, st.qvel, kNv);
+  mj_forward(m, dd);
+}
+
+void holdPose(const mjData* dd, Knots& k) {
+  const Zombie& z = zombies[0];
+  for (int i = 0; i < kKnots; i++)
+    for (int a = 0; a < kActCount; a++) k.u[i][a] = dd->qpos[z.jq[a]];
+}
+
+// Cost of one step's outcome. t is time since the get-up began.
+double stepCost(const mjData* dd, const Task& task, double t, const double prevCom[3]) {
+  const Zombie& z = zombies[0];
+  if (task.phase >= 0) {
+    const Phase& ph = kPhases[task.phase];
+    double f[kFeatureCount], c = 0;
+    features(dd, f);
+    for (int i = 0; i < kFeatureCount; i++) {
+      const double g = featureGap(ph, f, i);
+      c += ph.weight[i] * (i == fBalance ? g : g * g);
+    }
+    const double* com = dd->subtree_com + 3 * z.torso;
+    double vel2 = 0, effort = 0, jv = 0;
+    for (int i = 0; i < 3; i++) vel2 += mju_pow((com[i] - prevCom[i]) / kDt, 2);
+    for (int a = 0; a < kActCount; a++) {
+      const int act = z.act[a];
+      effort += mju_pow(dd->actuator_force[act] / std::fmax(m->actuator_forcerange[2 * act + 1], 1e-6), 2);
+      jv += mju_pow(dd->qvel[z.jd[a]], 2);
+    }
+    return c + task.wVel * vel2 + task.wEffort * effort / kActCount + task.wJointVel * jv;
+  }
+  const double chest = dd->xpos[3 * z.torso + 2];
+  const double goal = std::fmin(task.top, task.h0 + task.rate * t);
+  const double lack = std::fmax(0, goal - chest);
+  const double progress = clamp((goal - task.h0) / (task.top - task.h0), 0, 1);
+  const double up = dd->xmat[9 * z.torso + 8];
+  const double pelvis = dd->xpos[3 * z.pelvis + 2];
+  const double pLack = std::fmax(0, std::fmin(task.pelvisTop, task.p0 + task.rate * t) - pelvis);
+  const double* com = dd->subtree_com + 3 * z.torso;
+  double vel2 = 0;
+  for (int i = 0; i < 3; i++) vel2 += mju_pow((com[i] - prevCom[i]) / kDt, 2);
+  double feet[2] = {0, 0};
+  for (int s = 0; s < 2; s++)
+    for (int i = 0; i < 2; i++) feet[i] += 0.5 * dd->xpos[3 * z.foot[s] + i];
+  const double standing = task.balanceAlways ? 1 : clamp((chest - 0.6) / 0.5, 0, 1);
+  const double off2 = mju_pow(com[0] - feet[0], 2) + mju_pow(com[1] - feet[1], 2);
+  double effort = 0, jv = 0, pose = 0;
+  double stand[kActCount];
+  standPose(stand);
+  for (int a = 0; a < kActCount; a++) {
+    const int act = z.act[a];
+    const double cap = m->actuator_forcerange[2 * act + 1];
+    effort += mju_pow(dd->actuator_force[act] / std::fmax(cap, 1e-6), 2);
+    jv += mju_pow(dd->qvel[z.jd[a]], 2);
+    pose += mju_pow(dd->qpos[z.jq[a]] - stand[a], 2);
+  }
+  return task.wHeight * lack * lack + task.wPelvis * pLack * pLack + task.wUp * progress * (1 - up) + task.wBalance * standing * off2 +
+         task.wVel * vel2 + task.wEffort * effort / kActCount + task.wJointVel * jv + task.wPose * standing * pose / kActCount;
+}
+
+double rollout(mjData* dd, const Knots& k, const Task& task, double t0, int steps) {
+  const Zombie& z = zombies[0];
+  double cost = 0, u[kActCount], com[3];
+  for (int s = 0; s < steps; s++) {
+    k.at(s * kDt, u);
+    for (int a = 0; a < kActCount; a++) dd->ctrl[z.act[a]] = u[a];
+    mju_copy3(com, dd->subtree_com + 3 * z.torso);
+    mj_step(m, dd);
+    cost += stepCost(dd, task, t0 + (s + 1) * kDt, com);
+  }
+  return cost * kDt;
+}
+
+struct Planner {
+  int samples = (int)env("DW_SAMPLES", 40), iters = (int)env("DW_ITERS", 2), threads = (int)env("DW_THREADS", 4);
+  int horizonSteps = (int)std::lround((kKnots - 1) * kKnotDt / kDt);
+  double sigma = env("DW_SIGMA", 0.25);
+  std::vector<mjData*> scratch;
+  Rng rng{12345};
+  Planner() {
+    for (int i = 0; i < threads; i++) scratch.push_back(mj_makeData(m));
+  }
+  ~Planner() {
+    for (mjData* s : scratch) mj_deleteData(s);
+  }
+
+  void improve(const mjData* now, Knots& nom, const Task& task, double t) {
+    std::vector<Knots> cand(samples, nom);
+    for (int i = 1; i < samples; i++)
+      for (int k = 0; k < kKnots; k++)
+        for (int a = 0; a < kActCount; a++) cand[i].u[k][a] += sigma * (a >= kNeckY ? 0.4 : 1) * rng.normal();
+    std::vector<double> cost(samples);
+    std::vector<std::thread> pool;
+    for (int w = 0; w < threads; w++) {
+      pool.emplace_back([&, w] {
+        for (int i = w; i < samples; i += threads) {
+          mj_copyData(scratch[w], m, now);
+          cost[i] = rollout(scratch[w], cand[i], task, t, horizonSteps);
+        }
+      });
+    }
+    for (auto& th : pool) th.join();
+    std::vector<double> sorted = cost;
+    std::sort(sorted.begin(), sorted.end());
+    const double lambda = std::fmax(1e-9, (sorted[samples / 4] - sorted[0]));
+    double wsum = 0;
+    Knots next{};
+    for (int i = 0; i < samples; i++) {
+      const double w = std::exp(-(cost[i] - sorted[0]) / lambda);
+      wsum += w;
+      for (int k = 0; k < kKnots; k++)
+        for (int a = 0; a < kActCount; a++) next.u[k][a] += w * cand[i].u[k][a];
+    }
+    for (int k = 0; k < kKnots; k++)
+      for (int a = 0; a < kActCount; a++) nom.u[k][a] = next.u[k][a] / wsum;
+  }
+};
+
+// One planned get-up: per step the zombie's qpos, qvel and the muscle targets applied, all in the
+// start's canonical frame.
+struct Traj {
+  std::vector<double> qpos, qvel, ctrl;
+  int steps() const { return (int)ctrl.size() / kActCount; }
+};
+
+void writeTraj(const std::string& path, const Traj& tr) {
+  std::ofstream f(path + ".tmp", std::ios::binary);
+  const int n = tr.steps();
+  f.write((const char*)&n, sizeof(n));
+  f.write((const char*)tr.qpos.data(), sizeof(double) * tr.qpos.size());
+  f.write((const char*)tr.qvel.data(), sizeof(double) * tr.qvel.size());
+  f.write((const char*)tr.ctrl.data(), sizeof(double) * tr.ctrl.size());
+  f.close();
+  std::rename((path + ".tmp").c_str(), path.c_str());
+}
+
+Traj readTraj(const std::string& path) {
+  Traj tr;
+  std::ifstream f(path, std::ios::binary);
+  int n = 0;
+  f.read((char*)&n, sizeof(n));
+  tr.qpos.resize((size_t)n * kNq);
+  tr.qvel.resize((size_t)n * kNv);
+  tr.ctrl.resize((size_t)n * kActCount);
+  f.read((char*)tr.qpos.data(), sizeof(double) * tr.qpos.size());
+  f.read((char*)tr.qvel.data(), sizeof(double) * tr.qvel.size());
+  f.read((char*)tr.ctrl.data(), sizeof(double) * tr.ctrl.size());
+  return tr;
+}
+
+// Plans one get-up from start `st`; returns seconds until it stood, or -1.
+double plan(const Start& st, Task task, Planner& pl, Traj& tr, double tmax, bool verbose) {
+  const Zombie& z = zombies[0];
+  setMuscles(st);
+  mjData* real = mj_makeData(m);
+  loadStart(real, st);
+  task.h0 = real->xpos[3 * z.torso + 2];
+  task.p0 = real->xpos[3 * z.pelvis + 2];
+  Knots nom;
+  holdPose(real, nom);
+  const bool phased = env("DW_PHASED", 0) != 0;
+  double f[kFeatureCount];
+  features(real, f);
+  if (phased) task.phase = f[fFwd] < -0.6 ? 1 : 0;
+  double inTol = 0;
+  double stoodFor = 0, stoodAt = -1;
+  for (int k = 0; k * kExec * kDt < tmax; k++) {
+    const double t = k * kExec * kDt;
+    for (int it = 0; it < pl.iters; it++) pl.improve(real, nom, task, t);
+    double u[kActCount];
+    for (int s = 0; s < kExec; s++) {
+      nom.at(s * kDt, u);
+      for (int a = 0; a < kActCount; a++) real->ctrl[z.act[a]] = u[a];
+      for (int i = 0; i < kNq; i++) tr.qpos.push_back(real->qpos[z.qpos + i]);
+      for (int i = 0; i < kNv; i++) tr.qvel.push_back(real->qvel[z.dof + i]);
+      for (int a = 0; a < kActCount; a++) tr.ctrl.push_back(u[a]);
+      mj_step(m, real);
+    }
+    Knots shifted;
+    for (int i = 0; i < kKnots; i++) nom.at(kExec * kDt + i * kKnotDt, shifted.u[i]);
+    nom = shifted;
+    const double chest = real->xpos[3 * z.torso + 2];
+    const double up = real->xmat[9 * z.torso + 8];
+    if (verbose && k % 10 == 0) std::printf("  t %.2f chest %.2f up %.2f phase %d\n", t, chest, up, task.phase);
+    if (phased) {
+      features(real, f);
+      inTol = phaseDone(kPhases[task.phase], f) ? inTol + kExec * kDt : 0;
+      if (inTol >= 0.25 && task.phase < kPhaseCount - 1) {
+        task.phase++;
+        inTol = 0;
+        if (verbose) std::printf("  t %.2f -> %s\n", t, kPhases[task.phase].name);
+      }
+    }
+    stoodFor = chest > task.top - 0.1 && up > 0.85 ? stoodFor + kExec * kDt : 0;
+    if (stoodFor >= 1.0) {
+      stoodAt = t - 1.0;
+      break;
+    }
+  }
+  mj_deleteData(real);
+  return stoodAt;
+}
+
+int planCmd(const std::string& startsPath, const std::string& outDir, int first, int count) {
+  initWorld(1, "/optimize/floor.xml");
+  const std::vector<Start> starts = readStarts(startsPath);
+  Planner pl;
+  for (int i = first; i < std::min((int)starts.size(), first + count); i++) {
+    const std::string path = outDir + "/" + starts[i].tag + ".traj";
+    if (std::ifstream(path)) continue;
+    Traj tr;
+    auto t0 = std::chrono::steady_clock::now();
+    const double stood = plan(starts[i], Task{}, pl, tr, 10.0, std::getenv("DW_VERBOSE"));
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("%s: %s in %.1f s wall\n", starts[i].tag.c_str(), stood >= 0 ? ("stood at " + std::to_string(stood)).c_str() : "did not stand", wall);
+    std::fflush(stdout);
+    writeTraj(path, tr);
+  }
+  return 0;
+}
+
+// ---- Tracking: time-varying LQR around a planned get-up ----
+//
+// State error is MuJoCo's tangent-space difference: 36 position coordinates (root translation,
+// root rotation vector, joints) then 36 velocities. Gains come from a discrete Riccati sweep over
+// mjd_transitionFD linearizations along the trajectory, every kGainEvery steps.
+
+constexpr int kNx = 2 * kNv, kGainEvery = 4;
+
+struct Gains {
+  int every = kGainEvery;
+  std::vector<float> K;  // per gain sample: kActCount x kNx, row-major
+  const float* at(int step) const {
+    const int n = (int)K.size() / (kActCount * kNx);
+    const int i = std::min(n - 1, step / every);
+    return &K[(size_t)i * kActCount * kNx];
+  }
+};
+
+void stateCost(const Start& st, double Q[kNx], double R[kActCount]) {
+  for (int i = 0; i < kNx; i++) Q[i] = 0;
+  Q[0] = Q[1] = 0.2;
+  Q[2] = 10;
+  Q[3] = Q[4] = 30;
+  Q[5] = 2;
+  for (int i = 6; i < kNv; i++) Q[i] = 3;
+  for (int i = kNv; i < kNv + 6; i++) Q[i] = 0.3;
+  for (int i = kNv + 6; i < kNx; i++) Q[i] = 0.03;
+  for (int a = 0; a < kActCount; a++) R[a] = env("DW_LQR_R", 1.0);
+  (void)st;
+}
+
+// Writes the state (in model coordinates) of trajectory step s into dd.
+void setState(mjData* dd, const Traj& tr, int s) {
+  const Zombie& z = zombies[0];
+  mju_copy(dd->qpos + z.qpos, &tr.qpos[(size_t)s * kNq], kNq);
+  mju_copy(dd->qvel + z.dof, &tr.qvel[(size_t)s * kNv], kNv);
+  for (int a = 0; a < kActCount; a++) dd->ctrl[z.act[a]] = tr.ctrl[(size_t)s * kActCount + a];
+}
+
+Gains lqr(const Start& st, const Traj& tr) {
+  const Zombie& z = zombies[0];
+  setMuscles(st);
+  mjData* dd = mj_makeData(m);
+  const int nv = (int)m->nv, nu = (int)m->nu;
+  if (nv != kNv) {
+    std::fprintf(stderr, "planner world must hold only the zombie (nv %d)\n", nv);
+    std::exit(1);
+  }
+  double Q[kNx], R[kActCount];
+  stateCost(st, Q, R);
+  const int n = tr.steps() / kGainEvery;
+  // Linearize every kGainEvery steps and treat that as the transition over kGainEvery steps: A^k
+  // and the sum of A^j B, which the Riccati sweep then steps through at the coarser rate.
+  std::vector<double> A(kNx * kNx), B(kNx * nu), Ak(kNx * kNx), Bk(kNx * kActCount), tmp(kNx * kNx), tmpB(kNx * kActCount);
+  std::vector<std::vector<double>> As(n), Bs(n);
+  for (int i = 0; i < n; i++) {
+    loadStart(dd, st);
+    setState(dd, tr, i * kGainEvery);
+    mj_forward(m, dd);
+    mjd_transitionFD(m, dd, 1e-6, 0, A.data(), B.data(), nullptr, nullptr);
+    // Columns of B in kActuators order.
+    std::vector<double> Ba(kNx * kActCount);
+    for (int r = 0; r < kNx; r++)
+      for (int a = 0; a < kActCount; a++) Ba[r * kActCount + a] = B[r * nu + z.act[a]];
+    Ak = A;
+    Bk = Ba;
+    for (int j = 1; j < kGainEvery; j++) {
+      mju_mulMatMat(tmpB.data(), A.data(), Bk.data(), kNx, kNx, kActCount);
+      for (int k = 0; k < kNx * kActCount; k++) Bk[k] = tmpB[k] + Ba[k];
+      mju_mulMatMat(tmp.data(), A.data(), Ak.data(), kNx, kNx, kNx);
+      Ak = tmp;
+    }
+    // A contact that appears or vanishes inside the finite-difference step makes a spurious,
+    // enormous derivative; such a sample is replaced by its predecessor.
+    double akmax = 0;
+    for (double v : Ak) akmax = std::fmax(akmax, std::fabs(v));
+    if ((!std::isfinite(akmax) || akmax > 2e3) && i > 0) {
+      Ak = As[i - 1];
+      Bk = Bs[i - 1];
+    }
+    As[i] = Ak;
+    Bs[i] = Bk;
+    if (std::getenv("DW_DEBUG") && i >= 465 && i <= 482) {
+      double amax = 0, akmax = 0, bmax = 0;
+      for (double v : A) amax = std::fmax(amax, std::fabs(v));
+      for (double v : Ak) akmax = std::fmax(akmax, std::fabs(v));
+      for (double v : Ba) bmax = std::fmax(bmax, std::fabs(v));
+      int nan = 0;
+      for (double v : A) nan += !std::isfinite(v);
+      for (double v : B) nan += !std::isfinite(v);
+      std::printf("lin %d: |A| %.3g |A^k| %.3g |B| %.3g ncon %d nonfinite %d\n", i, amax, akmax, bmax, (int)dd->ncon, nan);
+    }
+  }
+  Gains g;
+  g.K.resize((size_t)n * kActCount * kNx);
+  std::vector<double> P(kNx * kNx, 0), PA(kNx * kNx), PB(kNx * kActCount), S(kActCount * kActCount), K(kActCount * kNx),
+      BtPA(kActCount * kNx), AmBK(kNx * kNx), Pn(kNx * kNx);
+  for (int i = 0; i < kNx; i++) P[i * kNx + i] = 10 * Q[i];
+  for (int i = n - 1; i >= 0; i--) {
+    const double* a = As[i].data();
+    const double* b = Bs[i].data();
+    mju_mulMatMat(PA.data(), P.data(), a, kNx, kNx, kNx);
+    mju_mulMatMat(PB.data(), P.data(), b, kNx, kNx, kActCount);
+    mju_mulMatTMat(S.data(), b, PB.data(), kNx, kActCount, kActCount);
+    for (int k = 0; k < kActCount; k++) S[k * kActCount + k] += R[k];
+    mju_mulMatTMat(BtPA.data(), b, PA.data(), kNx, kActCount, kNx);
+    mju_cholFactor(S.data(), kActCount, 1e-9);
+    for (int c = 0; c < kNx; c++) {
+      double col[kActCount], out[kActCount];
+      for (int r = 0; r < kActCount; r++) col[r] = BtPA[r * kNx + c];
+      mju_cholSolve(out, S.data(), col, kActCount);
+      for (int r = 0; r < kActCount; r++) K[r * kNx + c] = out[r];
+    }
+    // P = Q + A'P(A - BK), symmetrized.
+    mju_mulMatMat(AmBK.data(), b, K.data(), kNx, kActCount, kNx);
+    for (int k = 0; k < kNx * kNx; k++) AmBK[k] = a[k] - AmBK[k];
+    mju_mulMatMat(tmp.data(), P.data(), AmBK.data(), kNx, kNx, kNx);
+    mju_mulMatTMat(Pn.data(), a, tmp.data(), kNx, kNx, kNx);
+    for (int r = 0; r < kNx; r++)
+      for (int c = 0; c < kNx; c++) P[r * kNx + c] = 0.5 * (Pn[r * kNx + c] + Pn[c * kNx + r]) + (r == c ? Q[r] : 0);
+    for (int k = 0; k < kActCount * kNx; k++) g.K[(size_t)i * kActCount * kNx + k] = (float)K[k];
+    if (std::getenv("DW_DEBUG") && i % 10 == 0) {
+      double pmax = 0, kmax = 0;
+      for (double v : P) pmax = std::fmax(pmax, std::fabs(v));
+      for (double v : K) kmax = std::fmax(kmax, std::fabs(v));
+      std::printf("riccati %d: |P| %.3g |K| %.3g\n", i, pmax, kmax);
+    }
+  }
+  mj_deleteData(dd);
+  return g;
+}
+
+// Error of the zombie's state in dd against trajectory step s, in tangent space.
+void stateError(const mjData* dd, const Traj& tr, int s, double dx[kNx]) {
+  const Zombie& z = zombies[0];
+  mj_differentiatePos(m, dx, 1, &tr.qpos[(size_t)s * kNq], dd->qpos + z.qpos);
+  for (int i = 0; i < kNv; i++) dx[kNv + i] = dd->qvel[z.dof + i] - tr.qvel[(size_t)s * kNv + i];
+}
+
+// Follows trajectory `tr` from start `st` with u = u_ref - K dx (no gains: open loop on the
+// targets). Returns the chest height at the end, and prints a short track.
+double track(const Start& st, const Traj& tr, const Gains* g, bool verbose) {
+  const Zombie& z = zombies[0];
+  setMuscles(st);
+  mjData* dd = mj_makeData(m);
+  loadStart(dd, st);
+  double dx[kNx];
+  for (int s = 0; s < tr.steps(); s++) {
+    stateError(dd, tr, s, dx);
+    const float* K = g ? g->at(s) : nullptr;
+    for (int a = 0; a < kActCount; a++) {
+      double u = tr.ctrl[(size_t)s * kActCount + a];
+      if (K)
+        for (int j = 0; j < kNx; j++) u -= K[a * kNx + j] * dx[j];
+      dd->ctrl[z.act[a]] = u;
+    }
+    mj_step(m, dd);
+    if (verbose && s % 200 == 0) {
+      const double* ref = &tr.qpos[(size_t)s * kNq];
+      std::printf("  t %.1f chest %.2f up %.2f | root err %.3f m\n", s * kDt, dd->xpos[3 * z.torso + 2], dd->xmat[9 * z.torso + 8],
+                  std::hypot(std::hypot(dd->qpos[z.qpos] - ref[0], dd->qpos[z.qpos + 1] - ref[1]), dd->qpos[z.qpos + 2] - ref[2]));
+    }
+  }
+  const double chest = dd->xpos[3 * z.torso + 2];
+  mj_deleteData(dd);
+  return chest;
+}
+
+// Prints the zombie's capsules and spheres every `every` s of a trajectory, for optimize/view.py.
+int framesCmd(const std::string& path, double every) {
+  initWorld(1, "/optimize/floor.xml");
+  const Zombie& z = zombies[0];
+  const Traj tr = readTraj(path);
+  const int stride = std::max(1, (int)std::lround(every / kDt));
+  for (int s = 0; s < tr.steps(); s += stride) {
+    mju_copy(d->qpos + z.qpos, &tr.qpos[(size_t)s * kNq], kNq);
+    mj_kinematics(m, d);
+    std::printf("frame %.3f\n", s * kDt);
+    for (int g = 0; g < m->ngeom; g++) {
+      if (bodyZombie[m->geom_bodyid[g]] != 0) continue;
+      const double* p = d->geom_xpos + 3 * g;
+      const double* R = d->geom_xmat + 9 * g;
+      std::printf("%d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n", (int)m->geom_type[g], m->geom_size[3 * g], m->geom_size[3 * g + 1],
+                  p[0], p[1], p[2], R[2], R[5], R[8]);
+    }
+  }
+  return 0;
+}
+
+// dwopt track <starts> <traj dir> <ref tag> <start tag>: follows the reference from another start,
+// open loop and with LQR.
+int trackCmd(const std::string& startsPath, const std::string& dir, const std::string& refTag, const std::string& startTag) {
+  initWorld(1, "/optimize/floor.xml");
+  const std::vector<Start> starts = readStarts(startsPath);
+  const Start* ref = nullptr;
+  const Start* from = nullptr;
+  for (const Start& s : starts) {
+    if (s.tag == refTag) ref = &s;
+    if (s.tag == startTag) from = &s;
+  }
+  if (!ref || !from) return 1;
+  const Traj tr = readTraj(dir + "/" + refTag + ".traj");
+  auto t0 = std::chrono::steady_clock::now();
+  const Gains g = lqr(*ref, tr);
+  {
+    int bad = 0;
+    double big = 0;
+    for (float k : g.K) {
+      if (!std::isfinite(k)) bad++;
+      else big = std::fmax(big, std::fabs(k));
+    }
+    std::printf("gain entries non-finite %d, largest %.3g\n", bad, big);
+  }
+  std::printf("gains in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  std::printf("open loop: chest %.2f\n", track(*from, tr, nullptr, true));
+  std::printf("lqr: chest %.2f\n", track(*from, tr, &g, true));
+  return 0;
+}
+
 int bench() {
   initWorld(1);
   dw_respawn(0, 4, 0, mjPI);
@@ -217,6 +770,9 @@ int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "parity") return parity();
   if (cmd == "bench") return bench();
+  if (cmd == "plan" && argc > 5) return planCmd(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]));
+  if (cmd == "frames" && argc > 3) return framesCmd(argv[2], std::atof(argv[3]));
+  if (cmd == "track" && argc > 5) return trackCmd(argv[2], argv[3], argv[4], argv[5]);
   if (cmd == "harvest" && argc > 4) return harvest(std::atoi(argv[2]), std::atoi(argv[3]), argv[4]);
   std::fprintf(stderr, "usage: dwopt parity|bench\n");
   return 2;
