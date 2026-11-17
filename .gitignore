@@ -6,3 +6,4 @@ train/native/*.so.tmp
 train/runs/
 __pycache__/
 .claude/worktrees/
+optimize/dwopt
