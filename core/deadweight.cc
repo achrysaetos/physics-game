@@ -237,6 +237,8 @@ enum Tune : int {
   kDragHipY,      // hip flexion with the knee drawn up
   kDragHipZ,      // hip rotation with the knee drawn up
   kDragKnee,      // knee flexion with the knee drawn up
+  kDragTurn,      // rad a stroke may point off the line of the body, toward the player
+  kDragDriveHz,   // Hz of the lag the drag's commands reach the muscles through
   kWbcContactW,   // whole-body QP: weight that holds loaded contacts still
   kWbcContactKd,  // 1/s, how fast a sliding contact is braked
   kWbcPointKp,    // 1/s^2, stiffness of point tasks
@@ -345,19 +347,21 @@ double tune[kTuneCount] = {
     0.15,  // kBearOver
     3.0,   // kBearRise
     2.5,   // kKneelHold
-    1.143,   // kDragPeriod
-    0.3825,   // kDragReach
-    0.3768,  // kDragAhead
-    0.2222,   // kDragBehind
-    0.2078,  // kDragHand
-    0.3091,  // kDragPull
-    0.3793,   // kDragPress
-    0.1435,   // kDragShove
-    0.07986,  // kDragKneePress
-    -0.55,  // kDragHipX
-    1.759,   // kDragHipY
+    1.182,   // kDragPeriod
+    0.3802,   // kDragReach
+    0.4358,  // kDragAhead
+    0.2892,   // kDragBehind
+    0.1607,  // kDragHand
+    0.1452,  // kDragPull
+    0.3117,   // kDragPress
+    0.05598,   // kDragShove
+    0,  // kDragKneePress
+    -0.9,  // kDragHipX
+    1.16,   // kDragHipY
     -1,  // kDragHipZ
-    1.68,   // kDragKnee
+    2.063,   // kDragKnee
+    1.2,   // kDragTurn
+    4,     // kDragDriveHz
     100,    // kWbcContactW
     20,     // kWbcContactKd
     100,    // kWbcPointKp
@@ -467,13 +471,18 @@ struct Zombie {
   double heading;
   double crawlPhase;
   int rollSide;  // side lying lowest when a roll began, held until the chest faces down; -1 none
+  double rollAt, rollBest;  // z.t when the roll last got further over, and how far over that was
+  bool crawling;  // in the drag: face down and crawling, not rolling over
   double armQ[2][kArmDof];  // arm IK solution, warm start for the next step
   Down down;
   double downT, downFor;     // s at it, and s it means to keep at it
   double mood[kDownCount];   // this zombie's own leaning toward each activity
-  double doneAt[kDownCount]; // z.t when it last stopped each activity
+  double energy;             // strength it has left to spend, 0 to stamina()
+  double restTo;             // energy at which a rest ends
+  double riseAfter;          // z.t before which it will not try to get up again
   int strains;               // failed attempts to rise since it went down
-  double grabAfter;          // z.t before which a tired grip will not close again
+  int reaches;               // times it has reached out for the player since it went down
+  double reachAfter;         // z.t before which it does not reach out again
   double effort, build;      // how far, and over how many s, this attempt pushes
   double breath;             // phase of the breathing cycle
   double stare[3];           // neck angles the head stays at once it is dying
@@ -564,17 +573,31 @@ double limbStrength(const Zombie& z, Limb limb) {
 
 void enterDown(Zombie& z, Down a);
 
+void rest(Zombie& z, const Sense&);
+double uniform(Zombie& z);
+
 void enter(Zombie& z, Brain b) {
   if (b == Brain::Fallen && z.brain != Brain::Fallen) {
     z.falls++;
-    z.strains = 0;
-    enterDown(z, Down::Writhe);
+    if (z.brain == Brain::Walk) z.strains = 0, z.reaches = 0;
+    z.reachAfter = 0;
+    // A get-up that failed, or a crawl it is too tired to go on with, leaves it spent, not hurt: it
+    // lies there, and tries to rise again later if at all.
+    if (z.brain == Brain::GettingUp || z.brain == Brain::Crawl) {
+      rest(z, Sense{});
+      z.riseAfter = 15 * z.attempts * (0.7 + 0.6 * uniform(z));
+    } else {
+      enterDown(z, Down::Writhe);
+      z.riseAfter = 0;
+    }
   }
   if (b == Brain::Walk && z.brain == Brain::GettingUp) z.getups++;
   if (b == Brain::Walk) z.attempts = 0;
   if (b == Brain::GettingUp) z.attempts++;
   z.brain = b;
   z.t = 0;
+  // A roll's clock runs on z.t: one carried across brains would never see itself stall.
+  z.rollSide = -1;
 }
 
 void yawQuat(double q[4], double yaw) {
@@ -1102,43 +1125,60 @@ void armFromPose(Zombie& z, int side) {
 
 bool faceDown(const Zombie& z) { return d->xmat[9 * z.torso + 6] < -0.5; }
 
-// Not face down: roll onto the chest. Gravity in the torso frame says which side is lowest; the
-// other arm reaches across the chest to the floor and then pulls, while the other leg swings over
-// and pushes, levering the body around its long axis. Repeats until it tips over.
+// Not face down: roll onto the front the way people are taught to from lying on the back. Both
+// knees come up with the feet flat and drop together to one side, turning the hips; the far arm
+// reaches across the chest to the floor past the near shoulder and the head turns that way, and the
+// near arm goes up past the head, out of the way. Each part follows how far over the body already
+// is. If the body has not turned further in kRollStall s, the knees swing back to the other side,
+// and the swing carries it over: from the back it nearly always takes that rock (dwopt roll: 152 of
+// 152 lying starts face down, median 1.4 s; the old alternation of one leg rolled 14% in 8 s).
+constexpr double kRollStall = 0.8;
 void rollOver(Zombie& z, Muscle cmd[kActCount]) {
   const double* T = d->xmat + 9 * z.torso;
   for (int a = 0; a < kActCount; a++) cmd[a].target = 0;
-  for (int o : {0, kLegStride}) {
-    cmd[kKneeR + o].target = -tune[kCrawlKnee];
-    cmd[kAnkYR + o].target = 0.8;
+  if (z.rollSide < 0) {
+    // Already well over on a side, it goes on over that way; otherwise it rolls toward the player,
+    // so the roll itself gains ground.
+    const double toward = T[1] * (player[0] - z.com[0]) + T[4] * (player[1] - z.com[1]);
+    z.rollSide = (std::fabs(T[7]) > 0.5 ? -T[7] : toward) > 0 ? 1 : 0;
+    z.rollAt = z.t;
+    z.rollBest = 0;
   }
-  // Flat on the back neither side is lower, so commit to one and keep it through the rocking.
-  if (z.rollSide < 0) z.rollSide = -T[7] > 0 ? 1 : 0;
+  // 0 flat on the back, 0.5 on the side, 1 on the front.
+  const double over = clamp(0.5 - 0.5 * T[6], 0, 1);
+  if (over > z.rollBest + 0.05) z.rollBest = over, z.rollAt = z.t;
+  if (z.t - z.rollAt > kRollStall) {
+    z.rollSide = 1 - z.rollSide;
+    z.rollAt = z.t;
+    z.rollBest = over;
+  }
   const int low = z.rollSide, high = 1 - low;
   const double across = low == 1 ? 1 : -1;
-  // The far knee comes up with its foot planted, then drops across the body and the foot pushes;
-  // the far arm reaches up and over to the floor past the near shoulder and pulls. It swings from
-  // one to the other and back once an attempt, rather than switching: switched, the arm and leg
-  // snapped across at every switch.
-  const double pull = 0.5 - 0.5 * std::cos(2 * mjPI * (std::fmod(z.t, tune[kRollPeriod]) / tune[kRollPeriod] - 0.2));
-  const auto mix = [pull](double reaching, double pulling) { return reaching + pull * (pulling - reaching); };
-  const double reach[3] = {mix(0.45, 0.15), across * mix(0.35, 0.1), -0.05};
+  const double tip = clamp((over - 0.35) / 0.3, 0, 1), turn = tip * tip * (3 - 2 * tip);
+  const auto mix = [turn](double back, double side) { return back + turn * (side - back); };
+  for (int side = 0; side < 2; side++) {
+    const int o = side * kLegStride;
+    const bool far = side == high;
+    // Knees up and dropped to the low side; then the far leg reaches back, the near one stays bent.
+    cmd[kHipYR + o].target = far ? -mix(tune[kRollHipY], -0.2) : -mix(tune[kRollHipY], tune[kRollHipY2]);
+    cmd[kKneeR + o].target = far ? -mix(tune[kRollKnee], 0.3) : -tune[kRollKnee];
+    cmd[kHipXR + o].target = far ? mix(tune[kRollHipX], 0) : -tune[kRollHipX];
+    cmd[kHipZR + o].target = far ? mix(tune[kRollHipZ], 0) : -tune[kRollHipZ];
+    cmd[kAnkYR + o].target = 0.3;
+  }
+  // The far hand across the chest to the floor past the near shoulder, then pressing beside it.
+  const double reach[3] = {mix(0.35, 0.1), across * mix(0.4, 0.15), mix(-0.05, -0.2)};
   double local[3];
   fromShoulder(z, high, reach, local);
   armIK(z, high, local);
   holdArm(z, high, tune[kArmStiff], cmd);
-  // The arm underneath reaches up past the head, out of the way of the chest rolling over it.
   const double clear[3] = {0.3, -across * 0.1, 0.25};
   fromShoulder(z, low, clear, local);
   armIK(z, low, local);
   holdArm(z, low, 1, cmd);
-  const int o = high * kLegStride;
-  cmd[kHipYR + o].target = -mix(tune[kRollHipY], tune[kRollHipY2]);
-  cmd[kHipXR + o].target = mix(0, tune[kRollHipX]);
-  cmd[kHipZR + o].target = mix(0, tune[kRollHipZ]);
-  cmd[kKneeR + o].target = -tune[kRollKnee];
-  cmd[kAbdZ].target = -across * 0.6;
-  cmd[kNeckZ].target = -across * 0.8;
+  cmd[kAbdZ].target = -across * mix(0.6, 0.2);
+  cmd[kAbdY].target = mix(-0.3, 0.2);
+  cmd[kNeckZ].target = -across * mix(0.8, 0.3);
 }
 
 void crawl(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
@@ -3000,25 +3040,34 @@ double agonal(const Zombie& z, Muscle cmd[kActCount]) {
   return 0.45 * (1 - u) * (1 - u);
 }
 
-// Down and conscious, it does one thing at a time for a few seconds and then picks the next, by
-// weights that follow its state: the pain, how much blood it has left, which way up it lies and
-// where the player is. Each zombie weighs them its own way, and it seldom does the same thing
-// twice running, so no two struggle alike and none of them loops.
+// Down and conscious, it does one thing at a time, for a reason: the pain, the player, getting up.
+// What it can do is paid for out of its strength (z.energy): each activity spends at its own rate,
+// and lying still or on its side earns it back, slower as the blood runs out. Spent, it rests
+// until it has enough back to go on, so the pauses grow as it weakens and nothing runs on a fixed
+// beat. What it wants most is the player: it drags itself toward them, rolling onto its front
+// first, and grabs a leg in reach. The writhing and the clutching come with the pain: the first
+// seconds, and a new wound.
 struct DownSpec {
   double minTime, maxTime;  // s it keeps at it
   bool arms[2];             // the activity drives both arms itself (the reflexes do not)
+  double spend;             // share of a full store of strength it spends per s; < 0 earns it back
 };
 constexpr DownSpec kDownSpecs[kDownCount] = {
-    {0.8, 2.5, {false, false}},  // Writhe: set by the pain, see enterDown
-    {2.0, 5.0, {false, false}},  // Curl
-    {1.5, 4.0, {false, false}},  // Rest
-    {2.6, 4.2, {true, true}},    // Strain
-    {2.5, 4.0, {true, true}},    // Side
-    {1.5, 3.5, {true, true}},    // Reach
-    {2.5, 6.0, {true, true}},    // Grab: until the grip tires, or 0.5 s after the player leaves reach
-    {4.0, 9.0, {true, true}},    // Drag
-    {1e9, 1e9, {false, false}},  // Agonal: until it dies
+    {0.8, 2.5, {false, false}, 0.06},   // Writhe: set by the pain, see enterDown
+    {2.0, 5.0, {false, false}, 0.01},   // Curl
+    {2.0, 4.0, {false, false}, -1},     // Rest: until it has the strength it rests for
+    {2.6, 4.2, {true, true}, 0.12},     // Strain
+    {2.0, 4.0, {true, true}, -1},       // Side: rests on its side
+    {1.5, 3.5, {true, true}, 0.02},     // Reach
+    {2.5, 6.0, {true, true}, 0.02},     // Grab: until the grip tires, or 0.5 s after the player leaves reach
+    {4.0, 9.0, {true, true}, 0.035},    // Drag: on until it tires
+    {1e9, 1e9, {false, false}, 0},      // Agonal: until it dies
 };
+// Spent below kTired it rests, and only until it has kWind more: a hurt body's store is smaller
+// and comes back slower in step, so it drags for shorter spells but its rests stay short.
+constexpr double kTired = 0.12, kRecover = 0.08, kGetUpSpend = 0.04, kWind = 0.25;
+constexpr double kFirstStrain = 5;  // s down before a badly hurt body first tries to push itself up
+constexpr double kNear = 1.2;  // m to the player within which it reaches out rather than drags
 
 double uniform(Zombie& z) {
   z.noise ^= z.noise << 13;
@@ -3046,16 +3095,21 @@ double playerGap(const double p[3]) {
 }
 
 // The arm whose hand can reach the player's ankle, nearest first; -1 if neither can.
-int grabbingArm(const Zombie& z, int skip = -1) {
+// A grip once taken holds a little past where it could be taken, or a body rocking at the edge of
+// reach lets go and grabs again.
+constexpr double kHoldReach = kArmReach + 0.15;
+int grabbingArm(const Zombie& z, int skip = -1, double reach = kArmReach) {
+  // Of the arms whose shoulder is in reach, the one whose hand is nearer: a hand pinned under the
+  // chest cannot get there.
   int best = -1;
-  double bestGap = kArmReach;
+  double bestHand = 1e9;
   for (int side = 0; side < 2; side++) {
     if (side == skip || armStrength(z, side) < 0.75) continue;
     const double* sh = d->xpos + 3 * z.shoulder[side];
     double a[3];
     playerAnkle(sh, a);
-    const double gap = mju_dist3(sh, a);
-    if (gap < bestGap) best = side, bestGap = gap;
+    const double hand = mju_dist3(d->xpos + 3 * z.hand[side], a);
+    if (mju_dist3(sh, a) < reach && hand < bestHand) best = side, bestHand = hand;
   }
   return best;
 }
@@ -3069,48 +3123,75 @@ double facing(const Zombie& z) { return d->xmat[9 * z.torso + 6]; }
 
 void enterDown(Zombie& z, Down a) {
   const DownSpec& spec = kDownSpecs[(int)a];
-  z.doneAt[(int)z.down] = z.t;
   z.down = a;
   z.downT = 0;
   z.downFor = spec.minTime + (spec.maxTime - spec.minTime) * uniform(z);
   if (a == Down::Writhe) z.downFor *= 0.5 + 2 * anguish(z);
+  if (a == Down::Reach) z.reachAfter = z.t + 10 * ++z.reaches * (0.7 + 0.6 * uniform(z));
   if (a == Down::Strain) {
     z.strains++;
+    z.riseAfter = z.t + 15 * z.strains * (0.7 + 0.6 * uniform(z));
     z.effort = 0.55 + 0.4 * uniform(z);
     z.build = 0.8 + 0.8 * uniform(z);
   }
   if (a == Down::Agonal) {
     for (int k = 0; k < 3; k++) z.stare[k] = jointPos(z, kNeckY + k);
   }
-  if (a == Down::Side) z.rollSide = -1;
+  z.rollSide = -1;
+  if (a == Down::Drag) z.crawling = false;
   for (int side = 0; side < 2; side++) {
     if (spec.arms[side]) armFromPose(z, side);
   }
 }
 
-// What it does next, down and awake.
-constexpr double kFreshAfter = 15;
+// The most strength it can have now: the blood loss and the wounds take it.
+double stamina(const Zombie& z) { return vitality(z) * perfusion(z); }
 
+// Spends or earns back strength at what it is doing.
+void exert(Zombie& z, double spend) {
+  const double cap = stamina(z), dt = m->opt.timestep;
+  z.energy = clamp(z.energy + (spend < 0 ? -spend * kRecover * cap : -spend) * dt, 0, cap);
+}
+
+// Rests to catch its breath, a little longer or shorter each time.
+void rest(Zombie& z, const Sense&) {
+  enterDown(z, std::fabs(facing(z)) > 0.4 && uniform(z) < 0.5 ? Down::Side : Down::Rest);
+  z.restTo = std::fmin(stamina(z), kTired + kWind * (0.6 + 0.8 * uniform(z)) * stamina(z));
+}
+
+// What it does next, down and awake.
 void chooseDown(Zombie& z, const Sense& s) {
-  const double c = consciousness(z), face = facing(z);
+  const double c = consciousness(z), pain = anguish(z);
   const bool armsWork = std::fmax(armStrength(z, 0), armStrength(z, 1)) >= 0.75;
+  if (z.energy <= kTired || c < 1 - uniform(z)) return rest(z, s);
+  // Getting to the player is what it wants; fresh pain doubles it up first, and arms too weak to
+  // drag it leave it straining or lying on its side.
   double w[kDownCount] = {0};
-  w[(int)Down::Curl] = 0.4 + 1.5 * anguish(z);
-  w[(int)Down::Rest] = 0.3 + 1.5 * (1 - c) + 0.5 * (1 - perfusion(z));
-  w[(int)Down::Strain] = c * (armsWork ? 1.2 : 0.4) / (1 + 0.25 * z.strains);
-  w[(int)Down::Side] = std::fabs(face) > 0.4 ? 0.8 : 0;
-  w[(int)Down::Reach] = armsWork ? (s.dist < 6 ? 1.0 : 0.2) * c : 0;
-  w[(int)Down::Drag] = armsWork && face < -0.3 && s.dist > 1.6 ? 1.6 * c : 0;
-  // What it has just done it is least likely to do again: the pull back to an activity recovers
-  // over kFreshAfter seconds, so no short cycle repeats.
-  for (int k = 0; k < kDownCount; k++) w[k] *= clamp((z.t - z.doneAt[k]) / kFreshAfter, 0.08, 1);
-  w[(int)z.down] *= 0.5;
+  // Face down it does not curl up: that buries its arms under it, out of reach of anything.
+  w[(int)Down::Curl] = faceDown(z) ? 0 : 2 * pain * pain;
+  // It tries to push itself up once or twice, each time later than the last, rested for it.
+  w[(int)Down::Strain] = z.strains < 3 && z.t >= std::fmax(z.riseAfter, kFirstStrain) && z.energy >= kTired + kWind * stamina(z) ? 3 : 0;
+  // Now and then it reaches out for the player rather than dragging on; with a leg in reach it
+  // grips it as soon as it has the strength and does nothing else.
+  const bool grabbable = grabbingArm(z) >= 0;
+  w[(int)Down::Reach] = !armsWork || grabbable || z.t < z.reachAfter ? 0 : s.dist < kNear ? 1 : s.dist < 6 ? 0.6 : 0;
+  w[(int)Down::Drag] = armsWork && !grabbable && s.dist >= kNear ? 1 : 0;
+  w[(int)Down::Side] = !armsWork && std::fabs(facing(z)) > 0.4 ? 0.5 : 0;
+  w[(int)Down::Rest] = armsWork ? 0 : 1;
   double total = 0;
   for (int k = 0; k < kDownCount; k++) total += w[k] *= z.mood[k];
+  // Nothing to do (the player in reach, too soon to grip again): it lies and waits.
+  if (total <= 0) return rest(z, s);
   double pick = total * uniform(z);
   int k = 0;
   while (k < kDownCount - 1 && (pick -= w[k]) > 0) k++;
   while (w[k] <= 0) k = (k + 1) % kDownCount;
+  if ((Down)k == Down::Rest || (Down)k == Down::Side) return rest(z, s);
+  // Still at it: it keeps going rather than starting over.
+  if ((Down)k == z.down) {
+    z.downFor = z.downT + kDownSpecs[k].minTime + (kDownSpecs[k].maxTime - kDownSpecs[k].minTime) * uniform(z);
+    return;
+  }
   enterDown(z, (Down)k);
 }
 
@@ -3283,7 +3364,7 @@ void downReach(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
 // The player's foot within reach: the hand closes on the ankle. A hand pressed against the leg's
 // surface is all there is; no constraint holds it there.
 void downGrab(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
-  const int first = grabbingArm(z), second = grabbingArm(z, first);
+  const int first = grabbingArm(z, -1, kHoldReach), second = grabbingArm(z, first);
   for (int side = 0; side < 2; side++) {
     if (side != first && side != second) {
       armFromPose(z, side);
@@ -3298,8 +3379,8 @@ void downGrab(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
     const double tug = clamp(0.5 + 0.6 * z.thrash[side == 0 ? 3 : 0], 0, 1);
     double back[3] = {sh[0] - a[0], sh[1] - a[1], 0};
     mju_scl3(back, back, 1 / std::fmax(1e-6, mju_norm3(back)));
-    a[0] += 0.02 * (player[0] - a[0]) / kPlayerRadius + 0.14 * tug * back[0];
-    a[1] += 0.02 * (player[1] - a[1]) / kPlayerRadius + 0.14 * tug * back[1];
+    a[0] += 0.02 * (player[0] - a[0]) / kPlayerRadius + 0.18 * tug * back[0];
+    a[1] += 0.02 * (player[1] - a[1]) / kPlayerRadius + 0.18 * tug * back[1];
     a[2] += (side == second ? 0.12 : 0) + 0.05 * tug;
     torsoLocal(z, a, local);
     armIK(z, side, local);
@@ -3314,16 +3395,22 @@ void downGrab(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
 // Clothes slide on the floor and palms, forearms and knees grip, which is all that moves it.
 void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
   firm(cmd);
-  if (facing(z) > -0.2) {
+  // It rolls until it is face down and crawls until it is turned well off its front: one threshold
+  // for both flipped it between them every time a stroke lifted the chest.
+  z.crawling = z.crawling ? facing(z) < -0.3 : faceDown(z);
+  if (!z.crawling) {
     rollOver(z, cmd);
     return;
   }
   z.rollSide = -1;
   const double period = tune[kDragPeriod] * (0.8 + 0.3 * z.mood[(int)Down::Drag]);
   z.crawlPhase = std::fmod(z.crawlPhase + m->opt.timestep / period, 1);
-  const double yaw = std::atan2(player[1] - z.com[1], player[0] - z.com[0]);
+  // Strokes go at most kDragTurn off the line of the body, so with the player off to the side or
+  // behind it pivots round over a few strokes rather than reaching back over its head.
+  const double* T = d->xmat + 9 * z.torso;
+  const double along = std::atan2(T[5], T[2]), want = std::atan2(player[1] - z.com[1], player[0] - z.com[0]);
+  const double yaw = along + clamp(std::remainder(want - along, 2 * mjPI), -tune[kDragTurn], tune[kDragTurn]);
   const double back[3] = {-std::cos(yaw), -std::sin(yaw), 0};
-  const bool legs = std::fmin(limbStrength(z, kLegR), limbStrength(z, kLegL)) >= 0.4;
   for (int side = 0; side < 2; side++) {
     const double ph = std::fmod(z.crawlPhase + 0.5 * side, 1);
     const double out = side == 0 ? -1 : 1;
@@ -3356,8 +3443,12 @@ void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
       F[2] = -swell * tune[kDragPress] * z.mass * kGravity;
       for (int a : kArmActs[side]) cmd[a].ff += pushTorque(z, a, fore, F);
     }
+    // A leg that still works shoves with the opposite arm's pull; a hurt one trails.
     const int leg = 1 - side;
-    if (!legs) continue;
+    if (limbStrength(z, leg == 0 ? kLegR : kLegL) < 0.4) {
+      legPose(leg, 0, 0, -0.2, 0.6, cmd);
+      continue;
+    }
     // Knee up and out while this arm reaches, shoving back against the floor while it pulls.
     const double draw = reaching ? ease : 1 - ease;
     legPose(leg, tune[kDragHipX] * draw, -tune[kDragHipY] * draw, -tune[kDragKnee] * draw, 0.4, cmd);
@@ -3370,9 +3461,6 @@ void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
       const double* knee = d->xanchor + 3 * z.jnt[kKneeR + o];
       for (int a = kHipXR + o; a <= kHipYR + o; a++) cmd[a].ff += pushTorque(z, a, knee, F);
     }
-  }
-  if (!legs) {
-    for (int side = 0; side < 2; side++) legPose(side, 0, 0, -0.2, 0.6, cmd);
   }
   cmd[kAbdY].target = 0;
   cmd[kAbdZ].target = 0.2 * std::sin(2 * mjPI * z.crawlPhase);
@@ -3405,9 +3493,12 @@ double toneFor(const Zombie& z, int a) {
 // one activity hands over to the next, a roll alternates push and pull, a slack body firms up. So
 // they reach the muscles through a critically damped lag at kDriveHz on each target and
 // feedforward torque, and a first-order one on the stiffness, picking up from where each joint is
-// and what the muscles last got. The agonal gasps are left out: they are abrupt.
+// and what the muscles last got. The agonal gasps are left out, which are abrupt. The drag and its
+// roll get a faster lag: their strokes ease in and out already, and at kDriveHz the lag ate half of
+// each stroke and the roll's swing.
 constexpr double kDriveHz = 2.5;
-void smoothDrive(Zombie& z, bool on, Muscle cmd[kActCount]) {
+void smoothDrive(Zombie& z, double hz, Muscle cmd[kActCount]) {
+  const bool on = hz > 0;
   if (on && !z.smoothing) {
     for (int a = 0; a < kActCount; a++) {
       z.sent[a].target = jointPos(z, a);
@@ -3417,7 +3508,7 @@ void smoothDrive(Zombie& z, bool on, Muscle cmd[kActCount]) {
   }
   z.smoothing = on;
   if (on) {
-    const double w = 2 * mjPI * kDriveHz, dt = m->opt.timestep;
+    const double w = 2 * mjPI * hz, dt = m->opt.timestep;
     for (int a = 0; a < kActCount; a++) {
       Muscle& y = z.sent[a];
       double* rate = z.sentRate[a];
@@ -3466,6 +3557,7 @@ void control(Zombie& z) {
   if (fainting && (z.brain == Brain::Walk || z.brain == Brain::GettingUp || z.brain == Brain::Crawl)) enter(z, Brain::Fallen);
   switch (z.brain) {
     case Brain::Walk:
+      exert(z, -1);
       if (std::fmin(z.strength[kKneeR], z.strength[kKneeL]) < kKneelLegs && !down && std::fmax(z.buckle[0], z.buckle[1]) > 0.2 &&
           z.footDown[z.strength[kKneeL] > z.strength[kKneeR] ? 1 : 0]) {
         enter(z, Brain::GettingUp);
@@ -3482,31 +3574,35 @@ void control(Zombie& z) {
         enterDown(z, Down::Agonal);
         break;
       }
-      const bool inReach = grabbingArm(z) >= 0 && z.down != Down::Writhe && z.t >= z.grabAfter;
+      exert(z, kDownSpecs[(int)z.down].spend);
+      const bool resting = kDownSpecs[(int)z.down].spend < 0;
+      // A grip is taken fresh and held until it tires; a rest is not cut short to take one.
+      const bool fresh = z.energy >= (resting ? z.restTo : kTired + 0.5 * kWind * stamina(z));
+      const bool inReach = grabbingArm(z, -1, z.down == Down::Grab ? kHoldReach : kArmReach) >= 0 && z.down != Down::Writhe && z.down != Down::Strain &&
+                           (z.down == Down::Grab ? z.energy > kTired : fresh);
       if (inReach && z.down != Down::Grab) {
         enterDown(z, Down::Grab);
       } else if (z.down == Down::Grab && !inReach) {
         z.downFor = std::fmin(z.downFor, z.downT + 0.5);
       }
-      if (z.downT > z.downFor) {
-        if (z.down == Down::Grab) z.grabAfter = z.t + 1.5 + 3 * uniform(z);
-        // Fit enough, it gets up once it has stopped tumbling; with legs that will not hold it, it
-        // crawls on hands and knees. Otherwise it stays down.
-        if (fitToRise(z) && z.attempts < 3) {
+      if (kDownSpecs[(int)z.down].spend < 0 ? z.downT > z.downFor && z.energy >= z.restTo : z.downT > z.downFor || z.energy <= kTired) {
+        // Half way over, it finishes the roll before it rests: let go, it falls back flat.
+        if (z.down == Down::Drag && !z.crawling && z.energy > 0) break;
+        // Fit enough and rested, it gets up once it has stopped tumbling, each try after a longer
+        // rest than the last. With legs that will not hold it, or after three tries, it stays down
+        // and drags itself.
+        const bool legs = std::fmin(z.strength[kKneeR], z.strength[kKneeL]) >= kGetUpLegs;
+        if (fitToRise(z) && legs && z.attempts < 3 && z.t >= z.riseAfter && z.energy >= kTired + kWind * stamina(z)) {
           if (z.t < kSettleTime || mju_norm3(z.vel) > kSettleSpeed) break;
+          // The tracked rise solves a whole-body QP; only so many run at once, the rest lie a while longer.
+          int tracking = 0;
+          for (const Zombie& o : zombies) tracking += o.brain == Brain::GettingUp && o.stage == Stage::Track;
+          if (tracking >= (int)tune[kTrackSlots]) break;
           armFromPose(z, 0);
           armFromPose(z, 1);
-          if (std::fmin(z.strength[kKneeR], z.strength[kKneeL]) >= kGetUpLegs) {
-            // The tracked rise solves a whole-body QP; only so many run at once, the rest lie a while longer.
-            int tracking = 0;
-            for (const Zombie& o : zombies) tracking += o.brain == Brain::GettingUp && o.stage == Stage::Track;
-            if (tracking >= (int)tune[kTrackSlots]) break;
-            enter(z, Brain::GettingUp);
-            enterStage(z, Stage::Track);
-            trackRoute(z, false);
-          } else {
-            enter(z, Brain::Crawl);
-          }
+          enter(z, Brain::GettingUp);
+          enterStage(z, Stage::Track);
+          trackRoute(z, false);
           break;
         }
         chooseDown(z, s);
@@ -3514,16 +3610,18 @@ void control(Zombie& z) {
       break;
     }
     case Brain::GettingUp:
+      exert(z, kGetUpSpend);
       z.stageT += dt;
       if (z.stage == Stage::Kneel && d->xpos[3 * z.pelvis + 2] < 0.3) {
         // It did not catch itself on the knee: it is down, and lies there first like any fall.
         enter(z, Brain::Fallen);
       } else if (!advance(z, s)) {
-        enter(z, z.attempts < 3 ? Brain::Fallen : Brain::Crawl);
+        enter(z, Brain::Fallen);
       }
       break;
     case Brain::Crawl:
-      if (!fitToRise(z)) enter(z, Brain::Fallen);
+      exert(z, kDownSpecs[(int)Down::Drag].spend);
+      if (!fitToRise(z) || z.energy <= kTired) enter(z, Brain::Fallen);
       break;
     case Brain::Dead:
       break;
@@ -3578,7 +3676,8 @@ void control(Zombie& z) {
       z.tone = agonal(z, cmd);
       break;
   }
-  smoothDrive(z, z.brain == Brain::Fallen && z.down != Down::Agonal, cmd);
+  const bool floor = z.brain == Brain::Fallen && z.down != Down::Agonal;
+  smoothDrive(z, !floor ? 0 : z.down == Down::Drag ? tune[kDragDriveHz] : kDriveHz, cmd);
 
   for (int a = 0; a < kActCount; a++) {
     const double scale = toneFor(z, a) * z.strength[a];
@@ -3820,10 +3919,13 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   z.stageT = 0;
   z.riseT = 1e9;
   z.down = Down::Writhe;
-  for (double& t : z.doneAt) t = -1e9;
+  z.energy = 1;
+  z.restTo = 0;
+  z.riseAfter = 0;
   z.downT = z.downFor = 0;
   z.strains = 0;
-  z.grabAfter = 0;
+  z.reaches = 0;
+  z.reachAfter = 0;
   z.breath = 0;
   z.bledOut = false;
   for (double& w : z.mood) w = std::exp(0.5 * gauss(z));

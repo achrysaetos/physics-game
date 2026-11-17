@@ -560,7 +560,10 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
   check('on the floor: rolls onto its side', runs.filter((r) => r.side).length >= n / 8, `on its side while rolling in ${runs.filter((r) => r.side).length} of ${n} (need 1 in 8)`);
   check('on the floor: reaches toward the player', runs.filter((r) => r.reach >= 0.3).length >= n / 2,
     `a hand got ${runs.map((r) => fmt(100 * r.reach)).join('/')} cm nearer the player than its shoulder (need >= 30 in half)`);
-  const looped = (s) => [1, 2, 3].some((p) => s.some((_, k) => k + 3 * p <= s.length && s.slice(k, k + 3 * p).every((a, j) => a === s[k + (j % p)])));
+  // Rests between spells of the same effort are a person catching their breath, not a loop: a drag,
+  // a rest and the drag again is one drag.
+  const effort = (s) => s.filter((a) => a !== 'Rest' && a !== 'Side').filter((a, k, f) => a !== f[k - 1]);
+  const looped = (s) => [1, 2, 3].some((p) => effort(s).some((_, k, e) => k + 3 * p <= e.length && e.slice(k, k + 3 * p).every((a, j) => a === e[k + (j % p)])));
   const distinct = new Set(runs.map((r) => r.seq.join(' '))).size;
   check('on the floor: no two alike, no loop', distinct === n && runs.every((r) => !looped(r.seq) && new Set(r.seq).size >= 4),
     `${distinct} distinct sequences of ${n}; looping ${runs.filter((r) => looped(r.seq)).length}; kinds per run ${runs.map((r) => new Set(r.seq).size).join('/')} (need >= 4); e.g. ${runs[0].seq.slice(0, 9).join(' ')}`);

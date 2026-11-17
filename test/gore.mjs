@@ -420,7 +420,8 @@ try {
   {
     // The blasts above usually kill: the startled head ducks into the chest's line and takes a
     // pellet, and a corpse lying on its back drains little. A fresh zombie 0 with buckshot through
-    // both thighs goes down alive and bleeding. Twenty seconds on the ground: a pool has spread
+    // both thighs goes down alive and bleeding, and a round through each upper arm leaves it unable
+    // to drag itself at the player, so it bleeds where it lies. Twenty seconds on the ground: a pool has spread
     // out from under the body as a thin film holding the blood the core says the body lost lying
     // there, no more and no less, still growing but more slowly, in a shape set by the body and
     // the floor rather than a disc, and shows from above as a red area of about its size.
@@ -430,6 +431,10 @@ try {
     for (const n of ['thigh_right', 'thigh_left']) {
       await page.evaluate((n) => window.__dw.shootBody(n, 'shotgun', 0, [0, 0, -0.05]), n);
       await film(400);
+    }
+    for (const n of ['upper_arm_right', 'upper_arm_left']) {
+      await page.evaluate((n) => window.__dw.shootBody(n, 'pistol', 0), n);
+      await film(100);
     }
     const grow = [], mark = [];
     for (let k = 1; k <= 20; k++) {
