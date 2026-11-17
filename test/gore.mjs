@@ -92,24 +92,32 @@ try {
     const drift = await page.evaluate(() => new Promise((resolve) => {
       const B = window.__dw.bodies(), chest = B.zombies[0].bones[B.segments.indexOf('torso')].matrixWorld;
       const at = () => [chest.elements[12], chest.elements[13]];
-      const start = at(), near = [], t0 = performance.now();
+      const W = window.__dw.wounds(), V = B.zombies[0].bones[0].position.constructor, q = new V();
+      // For a drip far from the chest, the nearest live wound and whose it is, so a failure says where the drip came from.
+      const source = (x, y, z) => W.wounds.filter((w) => w.active)
+        .map((w) => (W.worldPoint(w, q), { z: w.z, kind: w.kind, d: Math.hypot(q.x - x, q.y - y, q.z - z) }))
+        .sort((a, b) => a.d - b.d)[0];
+      const start = at(), near = [], strays = [], t0 = performance.now();
       let moved = 0;
       const tick = (now) => {
         const d = window.__dw.gore().drops, [x, y] = at();
         moved = Math.max(moved, Math.hypot(x - start[0], y - start[1]));
         for (let i = 0; i < d.n; i++) {
           const speed = Math.hypot(d.v[3 * i], d.v[3 * i + 1]);
-          if ((d.flags[i] & 3) === 1 && d.age[i] === 0 && speed < 0.3) near.push(Math.hypot(d.p[3 * i] - x, d.p[3 * i + 1] - y));
+          if ((d.flags[i] & 3) !== 1 || d.age[i] !== 0 || speed >= 0.3) continue;
+          const r = Math.hypot(d.p[3 * i] - x, d.p[3 * i + 1] - y);
+          near.push(r);
+          if (r > 0.25 && strays.length < 3) strays.push(source(d.p[3 * i], d.p[3 * i + 1], d.p[3 * i + 2]));
         }
         if ((now - t0 < 4000 || near.length < 12 || moved < 0.4) && now - t0 < 45000) requestAnimationFrame(tick);
-        else resolve({ moved, near });
+        else resolve({ moved, near, strays });
       };
       requestAnimationFrame(tick);
     }));
     const moved = drift.moved;
     const far = drift.near.filter((r) => r > 0.25).length;
     check('wounds ride the body', moved > 0.4 && drift.near.length >= 5 && far === 0,
-      `chest moved ${fmt(moved)} m; ${drift.near.length} fresh drips seen, ${far} more than 0.25 m from the chest (farthest ${fmt(Math.max(...drift.near))} m)`);
+      `chest moved ${fmt(moved)} m; ${drift.near.length} fresh drips seen, ${far} more than 0.25 m from the chest (farthest ${fmt(Math.max(...drift.near))} m)${far ? `; nearest live wounds to the first far ones ${JSON.stringify(drift.strays.map((w) => w && { ...w, d: +w.d.toFixed(2) }))}` : ''}`);
   }
 
   // Sustained fire for 20 s, so the slow software renderer still gives the percentiles enough frames:
