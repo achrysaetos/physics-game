@@ -416,7 +416,8 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   let nextTracer = 0;
 
   const raycaster = new THREE.Raycaster();
-  const stats = { updateMs: 0, shotMs: 0, wounds: 0, splats: 0, holes: 0, parts: {} };
+  // impacts: splats by impact angle, in 15 degree bins from grazing to straight down.
+  const stats = { updateMs: 0, shotMs: 0, wounds: 0, splats: 0, holes: 0, parts: {}, impacts: [0, 0, 0, 0, 0, 0] };
 
   function skinFor(mesh, sf) {
     let skin = skins.get(mesh);
@@ -517,14 +518,17 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
 
   const SPLAT_UP = new THREE.Vector3(0, 0, 1);
   // A drop of diameter 2 size striking a surface with normal n at velocity v: the stain's
-  // length over width is 1 / sin(impact angle), and fast drops throw satellites. The tile's +x,
-  // where tails and spines point, is laid along the drop's travel.
+  // length over width is 1 / sin(impact angle), plus a tail that grows with the speed along the
+  // surface as the drop skids, and fast drops throw satellites. The tile's +x, where tails and
+  // spines point, is laid along the drop's travel.
   function splat(p, n, v, size, color) {
     const speed = v.length(), into = Math.max(1e-3, -v.dot(n)) / Math.max(speed, 1e-3);
-    const elong = Math.min(6, 1 / into);
-    const fine = size < 0.0016;
-    // Stains from drops landing steeper than 60 degrees read round; below 30 degrees they tail.
-    const row = fine ? (speed < 3 ? SPLAT_ROWS.round : SPLAT_ROWS.specks) : elong < 1.15 ? SPLAT_ROWS.round : elong < 2 ? SPLAT_ROWS.oval : SPLAT_ROWS.streak;
+    const skid = speed * Math.sqrt(1 - Math.min(1, into * into));
+    const elong = Math.min(6, 1 / into + 0.12 * skid);
+    stats.impacts[Math.min(5, Math.floor(Math.asin(Math.min(1, into)) / (Math.PI / 12)))]++;
+    // Round below a length of 1.15 (landing steeper than about 60 degrees), streaked beyond 2.
+    const shape = elong < 1.15 ? SPLAT_ROWS.round : elong < 2 ? SPLAT_ROWS.oval : SPLAT_ROWS.streak;
+    const row = size < 0.0016 && shape === SPLAT_ROWS.round && speed >= 3 ? SPLAT_ROWS.specks : shape;
     // Stains spread to a few times the drop and more for faster ones.
     const w = size * (4 + 0.6 * Math.min(speed, 6)) * (row === SPLAT_ROWS.round ? 1.6 : 1.4);
     splats.add(p, n, v, w * (row === SPLAT_ROWS.round ? 1 : Math.min(3.2, 0.9 * elong)), w, color, row);
