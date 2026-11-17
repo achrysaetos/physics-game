@@ -17,7 +17,6 @@ const RATE = 30;
 // cycle: cut one gait cycle, from a right heel strike (right hip at its most flexed) to the next.
 const CLIPS = [
   { name: 'Walk', trial: '02_01', from: 0.2, to: 2.9, cycle: true },
-  { name: 'GetUp', trial: '140_04', from: 0.3, to: 9.2 },
 ];
 
 function cycle(frames) {
