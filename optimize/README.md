@@ -23,12 +23,12 @@ Each lab replays a test's scene natively in seconds. Set `DW_ROOT` to the repo r
 | `dwopt knockdown <first> <n>` | `test/getup.mjs` shotgun knockdowns | per seed: stood time, peak chest and hips, furthest stage, brain and stage timeline |
 | `dwopt legshot` | `test/reflexes.mjs` leg-shot cases | per case: seconds on one knee |
 | `dwopt gauntlet <first> <n>` | `test/scenarios.mjs` brawl gauntlet | recovered share (close to, not bit-equal with, the wasm run) |
-| `dwopt roll <starts> <s>` | harvested lying states | how many roll face down; with `DW_STAGE=<n>` (0 Kneel, 1 Track), how many stand from that get-up stage |
+| `dwopt roll <starts> <s>` | harvested lying states | how many roll face down with the drag's roll toward a far player; with `DW_STAGE=<n>` (0 Kneel, 1 Track), how many stand from that get-up stage; `DW_EVERY=<steps>` thins its trace |
 | `dwopt tuck <starts> <i> <hip> <knee> <push>` | one lying state | hip and chest height under a held tuck pose |
 | `dwopt crouch <starts> <i> <pitch> <hip> <knee> <rise>` | a teleported crouch | whether the walk's balance stands it up |
 | `dwopt light <first> <n>` | `test/reflexes.mjs` light knockdowns (shove or trip at full strength) | per seed: stood time, peaks, how far into the get-up reference it got (`ref`), the furthest milestone (`reached`: 1 face down, 2 hands and knees, 3 bear, 4 squatting with the hands off, 5 handed to the walk), seconds on each reference, brain and stage timeline |
 | `dwopt down <seed> <s> <near>` | `test/reflexes.mjs` shotgun knockdowns, player at the origin or `near` m off | each floor activity as it starts, with blood, consciousness and grip; `DW_FORCE=<n>` holds one activity, `DW_TRACE=<t>` prints breathing from `t` |
-| `dwopt drag <starts> <s>` | harvested lying states | army-crawl speed toward the player (`DW_SPLIT=0/1` halves, `DW_FULL=1` full strength) |
+| `dwopt drag <starts> <s>` | harvested lying states | army-crawl speed toward the player and the share of time face down (`DW_SPLIT=0/1` halves, `DW_FULL=1` full strength, `DW_ANGLE=<deg>` the player that far off the body's line, alternating sides) |
 
 | `dwopt diag` | the bare model | joint ranges and the hamstring limit, balanced flat-foot squat poses with their torque shares and whether the walk's fall gate accepts them, hip-hinge poses, contact friction |
 | `dwopt ffplay <spec> <from> [idx]` | a get-up key spec (`optimize/keys/*.ff`, format in the core above `parseKeys`) played by the core's key player | feature track per 0.2 s and the score; `DW_PITCH=1` segment pitches, `DW_TRACE=1` joint torques |
@@ -68,7 +68,7 @@ with a lab. It copies the binary into the run directory, checkpoints every gener
 python3 optimize/cma.py optimize/bear.params optimize/runs/bear1 40          # knockdowns 1001-1032
 CMA_LAB=legshot python3 optimize/cma.py optimize/kneel2.params optimize/runs/kneel4 40
 CMA_LAB=roll python3 optimize/cma.py optimize/roll.params optimize/runs/roll1 40
-CMA_LAB=drag python3 optimize/cma.py optimize/drag.params optimize/runs/drag1 40
+CMA_LAB=drag python3 optimize/cma.py optimize/drag.params optimize/runs/drag2 40   # hurt, full strength, player 75 deg off
 python3 optimize/apply.py optimize/runs/kneel4/state.json                     # write the best into the core
 ```
 
