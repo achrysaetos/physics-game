@@ -7,3 +7,6 @@ r3-5	pelvis-height ramp variant	avoid sitting local minimum	plan d	running
 r3-6	phase waypoint costs (roll, all fours, kneel up, stand)	guide sampler through human route	plan e	running
 r3-7	sampling at full strength (phased)	separate search from strength	plan f	still stalls at chest 0.23: the search is the bottleneck, not the muscles
 r3-8	iLQR (Gauss-Newton, block FD dynamics, phase residuals)	gradient search coordinates 30 joints	plan g	reached all fours at 8.5 s, kneeling up at 10 s; 35 s wall per plan
+r3-9	PD hold probe of all fours	is the all-fours goal reachable?	dwopt pose	straight arms hold only with elbows driven past straight (-1.6 rad target); chest settles at 0.39-0.46, so the 0.55 goal was infeasible. Lowered to 0.42
+r3-10	keyframe CEM (hand sketch + 30 CEM iterations)	global search over whole get-up	keys k1	converged to chest 0.24: sketch too far off, CEM stuck
+r3-11	iLQR from a settled all-fours pose	isolate the rise	plan a0/af	full strength stands in 2.4 s; shotgun strength (tone 0.73, abdomen 0.35) collapses

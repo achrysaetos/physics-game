@@ -1,4 +1,5 @@
-"""Draws a planned trajectory as a grid of 3D stick frames: `dwopt frames` output on stdin, PNG out.
+"""Draws a planned trajectory as a grid of stick frames, each from the side and from the front:
+`dwopt frames` output on stdin, PNG out. Right limbs red, left limbs blue.
 usage: optimize/dwopt frames <traj> 0.5 | python3 optimize/view.py out.png [title]"""
 import sys
 
@@ -7,6 +8,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 
+COLORS = ['#666', '#c33', '#36c']
 frames = []
 for line in sys.stdin:
     f = line.split()
@@ -16,25 +18,29 @@ for line in sys.stdin:
         frames[-1][1].append([float(x) for x in f])
 cols = 6
 rows = (len(frames) + cols - 1) // cols
-fig = plt.figure(figsize=(3.2 * cols, 3.2 * rows))
+fig, axes = plt.subplots(2 * rows, cols, figsize=(2.6 * cols, 2.0 * 2 * rows), squeeze=False)
+for ax in axes.flat:
+    ax.axis('off')
 for k, (t, geoms) in enumerate(frames):
-    ax = fig.add_subplot(rows, cols, k + 1, projection='3d')
-    for typ, r, half, x, y, z, ax_, ay, az in geoms:
-        p = np.array([x, y, z])
-        if int(typ) == 3:  # capsule
-            a = np.array([ax_, ay, az]) * half
-            e = np.stack([p - a, p + a])
-            ax.plot(e[:, 0], e[:, 1], e[:, 2], lw=max(1.5, 60 * r), color='#7a6', solid_capstyle='round')
-        else:
-            ax.scatter([x], [y], [z], s=(400 * r) ** 2 / 4, color='#7a6')
     c = np.mean([[g[3], g[4]] for g in geoms], axis=0)
-    ax.set_xlim(c[0] - 0.8, c[0] + 0.8)
-    ax.set_ylim(c[1] - 0.8, c[1] + 0.8)
-    ax.set_zlim(0, 1.6)
-    ax.set_box_aspect((1, 1, 1))
-    ax.view_init(elev=12, azim=-60)
-    ax.set_title(f'{t:.1f} s', fontsize=9)
-    ax.set_xticks([]); ax.set_yticks([]); ax.set_zticks([])
+    for v, (i, j) in enumerate([(0, 2), (1, 2)]):
+        ax = axes[2 * (k // cols) + v][k % cols]
+        ax.axis('on')
+        ax.set_xticks([]); ax.set_yticks([])
+        for typ, r, half, x, y, z, ax_, ay, az, side in sorted(geoms, key=lambda g: -g[4 - i] if v == 0 else g[3]):
+            p = np.array([x, y, z])
+            col = COLORS[int(side)]
+            if int(typ) == 3:
+                a = np.array([ax_, ay, az]) * half
+                e = np.stack([p - a, p + a])
+                ax.plot(e[:, i], e[:, j], lw=max(2, 90 * r), color=col, solid_capstyle='round')
+            else:
+                ax.add_patch(plt.Circle((p[i], p[j]), r, color=col))
+        ax.axhline(0, color='#aa8', lw=1)
+        ax.set_xlim(c[i] - 0.9, c[i] + 0.9)
+        ax.set_ylim(-0.05, 1.6)
+        ax.set_aspect('equal')
+        ax.set_title(f'{t:.1f} s {"side" if v == 0 else "front"}', fontsize=8)
 fig.suptitle(sys.argv[2] if len(sys.argv) > 2 else '')
-plt.subplots_adjust(left=0, right=1, bottom=0, top=0.95, wspace=0, hspace=0.05)
-plt.savefig(sys.argv[1], dpi=70)
+plt.tight_layout()
+plt.savefig(sys.argv[1], dpi=60)

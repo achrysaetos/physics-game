@@ -244,29 +244,46 @@ struct Task {
 // the knees or a foot, then standing. Each phase scores a few body features against a target; the
 // optimizer finds the muscle commands that get there, and the planner moves to the next phase once
 // every feature is within tolerance. Low features (hands, knees, feet) only count above target.
-enum Feature : int { fChest, fPelvis, fUp, fFwd, fHands, fKnees, fFootLow, fFootHigh, fBalance, kFeatureCount };
-constexpr bool kOneSided[kFeatureCount] = {false, false, false, false, true, true, true, true, true};
+// Balance, HandsUnder and KneesUnder are squared horizontal distances: COM to the middle of the
+// feet, each hand to its shoulder, each knee to its hip. The optimizer sees them per axis.
+enum Feature : int { fChest, fPelvis, fUp, fFwd, fHands, fKnees, fFootLow, fFootHigh, fBalance, fHandsUnder, fKneesUnder, kFeatureCount };
+constexpr bool kOneSided[kFeatureCount] = {false, false, false, false, true, true, true, true, true, true, true};
+constexpr bool kSquared[kFeatureCount] = {false, false, false, false, false, false, false, false, true, true, true};
 struct Phase {
   const char* name;
   double target[kFeatureCount], weight[kFeatureCount], tol[kFeatureCount];
 };
 constexpr double kAny = 99;
-//                     chest  pelvis  up    fwd   hands knees footLo footHi bal
+const double WU = env("DW_W_UNDER", 20);
+//                     chest  pelvis  up    fwd   hands knees footLo footHi bal   hUnder kUnder
 const Phase kPhases[] = {
-    {"roll",       {0.2,  0.15,  0,    -1,   0,    0,    0,     0,     0},
-                   {2,    0,     0,    20,   0,    0,    0,     0,     0},
-                   {kAny, kAny,  kAny, 0.3,  kAny, kAny, kAny,  kAny,  kAny}},
-    {"all fours",  {0.55, 0.5,   0,    -1,   0.08, 0.1,  0,     0,     0},
-                   {40,   40,    0,    10,   20,   10,   0,     0,     0},
-                   {0.12, 0.12,  kAny, 0.4,  0.08, 0.08, kAny,  kAny,  kAny}},
-    {"kneel up",   {0.95, 0.6,   0.7,  0,    0,    0,    0.13,  0,     0},
-                   {30,   30,    15,   0,    0,    0,    10,    0,     5},
-                   {0.12, 0.1,   0.25, kAny, kAny, kAny, 0.05,  kAny,  kAny}},
-    {"stand",      {1.2,  0.9,   0.95, 0,    0,    0,    0,     0.13,  0},
-                   {40,   20,    20,   0,    0,    0,    0,     10,    60},
-                   {0.08, 0.08,  0.1,  kAny, kAny, kAny, kAny,  0.04,  0.01}},
+    {"roll",       {0.2,  0.15,  0,    -1,   0,    0,    0,     0,     0,    0,     0},
+                   {2,    0,     0,    20,   0,    0,    0,     0,     0,    0,     0},
+                   {kAny, kAny,  kAny, 0.3,  kAny, kAny, kAny,  kAny,  kAny, kAny,  kAny}},
+    {"all fours",  {0.42, 0.42,  0,    -1,   0.08, 0.1,  0,     0,     0,    0,     0},
+                   {40,   40,    0,    10,   20,   10,   0,     0,     0,    WU,    WU},
+                   {0.07, 0.07,  kAny, 0.4,  0.08, 0.08, kAny,  kAny,  kAny, kAny,  kAny}},
+    {"kneel up",   {0.9,  0.55,  0.7,  0,    0,    0,    0.13,  0,     0,    0,     0},
+                   {30,   30,    15,   0,    0,    0,    10,    0,     5,    0,     0},
+                   {0.12, 0.1,   0.25, kAny, kAny, kAny, 0.05,  kAny,  kAny, kAny,  kAny}},
+    {"stand",      {1.2,  0.9,   0.95, 0,    0,    0,    0,     0.13,  0,    0,     0},
+                   {40,   20,    20,   0,    0,    0,    0,     10,    60,   0,     0},
+                   {0.08, 0.08,  0.1,  kAny, kAny, kAny, kAny,  0.04,  0.01, kAny,  kAny}},
 };
 constexpr int kPhaseCount = sizeof(kPhases) / sizeof(kPhases[0]);
+
+// Horizontal positions: [hands][right hand, right shoulder, left hand, left shoulder] and the same for
+// knees and hips.
+void underPairs(const mjData* dd, double out[2][4][2]) {
+  const Zombie& z = zombies[0];
+  for (int side = 0; side < 2; side++) {
+    const int hip = m->body_parentid[z.shin[side]];
+    const int ids[2][2] = {{z.hand[side], z.shoulder[side]}, {z.shin[side], hip}};
+    for (int k = 0; k < 2; k++)
+      for (int p = 0; p < 2; p++)
+        for (int i = 0; i < 2; i++) out[k][2 * side + p][i] = dd->xpos[3 * ids[k][p] + i];
+  }
+}
 
 void features(const mjData* dd, double f[kFeatureCount]) {
   const Zombie& z = zombies[0];
@@ -283,6 +300,13 @@ void features(const mjData* dd, double f[kFeatureCount]) {
   double feet[2];
   for (int i = 0; i < 2; i++) feet[i] = 0.5 * (dd->xpos[3 * z.foot[0] + i] + dd->xpos[3 * z.foot[1] + i]);
   f[fBalance] = mju_pow(com[0] - feet[0], 2) + mju_pow(com[1] - feet[1], 2);
+  double pairs[2][4][2];
+  underPairs(dd, pairs);
+  for (int k = 0; k < 2; k++) {
+    f[fHandsUnder + k] = 0;
+    for (int p = 0; p < 2; p++)
+      for (int i = 0; i < 2; i++) f[fHandsUnder + k] += mju_pow(pairs[k][2 * p][i] - pairs[k][2 * p + 1][i], 2);
+  }
 }
 
 double featureGap(const Phase& ph, const double f[kFeatureCount], int i) {
@@ -334,7 +358,7 @@ double stepCost(const mjData* dd, const Task& task, double t, const double prevC
     features(dd, f);
     for (int i = 0; i < kFeatureCount; i++) {
       const double g = featureGap(ph, f, i);
-      c += ph.weight[i] * (i == fBalance ? g : g * g);
+      c += ph.weight[i] * (kSquared[i] ? g : g * g);
     }
     const double* com = dd->subtree_com + 3 * z.torso;
     double vel2 = 0, effort = 0, jv = 0;
@@ -441,7 +465,7 @@ struct Planner {
 // from one mjd_transitionFD per block, composed over its kBlock steps.
 
 constexpr int kBlock = 5;
-constexpr int kNr = kFeatureCount + 1 + 3 + kActCount + kActCount;
+constexpr int kNr = kFeatureCount - 3 + 2 + 8 + 3 + kActCount + kActCount;
 
 struct Residual {
   double r[kNr];
@@ -455,7 +479,7 @@ void residual(const mjData* dd, const Task& task, const double u[kActCount], dou
   features(dd, f);
   int n = 0;
   for (int i = 0; i < kFeatureCount; i++) {
-    if (i == fBalance) continue;
+    if (kSquared[i]) continue;
     r[n++] = std::sqrt(ph.weight[i]) * (kOneSided[i] ? std::fmax(0, f[i] - ph.target[i]) : f[i] - ph.target[i]);
   }
   const double* com = dd->subtree_com + 3 * z.torso;
@@ -463,6 +487,11 @@ void residual(const mjData* dd, const Task& task, const double u[kActCount], dou
     const double feet = 0.5 * (dd->xpos[3 * z.foot[0] + i] + dd->xpos[3 * z.foot[1] + i]);
     r[n++] = std::sqrt(ph.weight[fBalance]) * (com[i] - feet);
   }
+  double pairs[2][4][2];
+  underPairs(dd, pairs);
+  for (int k = 0; k < 2; k++)
+    for (int p = 0; p < 2; p++)
+      for (int i = 0; i < 2; i++) r[n++] = std::sqrt(ph.weight[fHandsUnder + k]) * (pairs[k][2 * p][i] - pairs[k][2 * p + 1][i]);
   for (int i = 0; i < 3; i++) r[n++] = std::sqrt(task.wVel) * dd->qvel[z.dof + i];
   for (int a = 0; a < kActCount; a++) r[n++] = std::sqrt(task.wJointVel) * dd->qvel[z.jd[a]];
   for (int a = 0; a < kActCount; a++) {
@@ -475,7 +504,7 @@ void residual(const mjData* dd, const Task& task, const double u[kActCount], dou
 
 struct Ilqr {
   int H = (int)env("DW_H", 40), threads = (int)env("DW_THREADS", 4);
-  double mu = 1e-3;
+  double mu = 1e-3, kScale = env("DW_KSCALE", 1);
   std::vector<double> U;              // H x kActCount nominal targets
   std::vector<double> Xq, Xv;         // (H+1) block-boundary states along the nominal
   std::vector<double> A, B, Kfb, kff; // per block
@@ -524,7 +553,7 @@ struct Ilqr {
         const double* K = &Kfb[(size_t)k * kActCount * kNx];
         for (int a = 0; a < kActCount; a++) {
           u[a] += alpha * kff[(size_t)k * kActCount + a];
-          for (int j = 0; j < kNx; j++) u[a] += K[a * kNx + j] * dx[j];
+          for (int j = 0; j < kNx; j++) u[a] += kScale * K[a * kNx + j] * dx[j];
         }
       }
       if (Uout)
@@ -630,6 +659,7 @@ struct Ilqr {
     // Backward pass, Gauss-Newton: l = |r(x_{k+1}(x_k, u_k))|^2.
     Kfb.assign((size_t)H * kActCount * kNx, 0);
     kff.assign((size_t)H * kActCount, 0);
+    double dV1 = 0, dV2 = 0;
     for (int attempt = 0; attempt < 8; attempt++) {
       std::vector<double> Vx(kNx, 0), Vxx(kNx * kNx, 0);
       bool ok = true;
@@ -670,6 +700,13 @@ struct Ilqr {
         double* kk = &kff[(size_t)k * kActCount];
         mju_cholSolve(kk, L.data(), Qu.data(), kActCount);
         mju_scl(kk, kk, -1, kActCount);
+        {
+          double qkk = 0;
+          for (int i = 0; i < kActCount; i++)
+            for (int j = 0; j < kActCount; j++) qkk += kk[i] * Quu[i * kActCount + j] * kk[j];
+          dV1 += mju_dot(kk, Qu.data(), kActCount);
+          dV2 += 0.5 * qkk;
+        }
         for (int c = 0; c < kNx; c++) {
           double col[kActCount], out[kActCount];
           for (int i = 0; i < kActCount; i++) col[i] = Qux[i * kNx + c];
@@ -700,9 +737,10 @@ struct Ilqr {
       }
       if (ok) break;
       mu *= 10;
+      dV1 = dV2 = 0;
     }
     // Forward pass: line search in parallel.
-    const double alphas[6] = {1, 0.5, 0.25, 0.1, 0.03, 0.01};
+    const double alphas[6] = {0.4, 0.2, 0.1, 0.05, 0.025, 0.01};
     std::vector<double> c(6);
     std::vector<std::vector<double>> Us(6, std::vector<double>((size_t)H * kActCount));
     pool.clear();
@@ -710,6 +748,11 @@ struct Ilqr {
       pool.emplace_back([&, w] { c[w] = rollout(scratch[w], now, task, alphas[w], true, &Us[w], nullptr, nullptr); });
     for (auto& th : pool) th.join();
     int best = (int)(std::min_element(c.begin(), c.end()) - c.begin());
+    if (std::getenv("DW_DEBUG")) {
+      std::printf("    cost %.4g |", cost);
+      for (int w = 0; w < 6; w++) std::printf(" a%.2g: %+.3g (pred %+.3g)", alphas[w], c[w] - cost, (alphas[w] * dV1 + alphas[w] * alphas[w] * dV2) * kBlock * kDt);
+      std::printf(" mu %.1e\n", mu);
+    }
     if (c[best] < cost) {
       U = Us[best];
       cost = c[best];
@@ -766,6 +809,7 @@ double plan(const Start& st, Task task, Planner& pl, Traj& tr, double tmax, bool
   double f[kFeatureCount];
   features(real, f);
   if (phased) task.phase = f[fFwd] < -0.6 ? 1 : 0;
+  if (phased && f[fChest] > 0.3 && f[fPelvis] > 0.3) task.phase = 2;
   double inTol = 0;
   double stoodFor = 0, stoodAt = -1;
   const bool useIlqr = env("DW_ILQR", 0) != 0;
@@ -831,6 +875,268 @@ int planCmd(const std::string& startsPath, const std::string& outDir, int first,
     std::fflush(stdout);
     writeTraj(path, tr);
   }
+  return 0;
+}
+
+
+// ---- Keyframe get-ups refined by the cross-entropy method ----
+//
+// A get-up is a short list of key poses, each with a duration; the muscle targets ease from one
+// key to the next (smoothstep). The initial keys sketch how hurt people get up: hands under the
+// chest, push up onto all fours with the elbows locked, bring the stronger leg forward, come up
+// over it into a half kneel, stand. CEM then searches the key poses and durations over full
+// rollouts on the exact model from the real lying state, so the result is whatever motion the
+// zombie's damaged muscles can actually perform. Roll keys come first when it is not face down.
+
+struct Key {
+  int phase;  // kPhases goal scored when this key ends, -1 none
+  double dur;
+  double q[kActCount];
+};
+
+void armTarget(Zombie& zz, int side, double fwd, double out, double up, double q[kActCount]) {
+  const double rel[3] = {fwd, side == 0 ? -out : out, up};
+  double local[3];
+  fromShoulder(zz, side, rel, local);
+  for (int it = 0; it < 40; it++) armIK(zz, side, local);
+  for (int k = 0; k < kArmDof; k++) q[kArmActs[side][k]] = zz.armQ[side][k];
+}
+
+constexpr double kElbowLock = -1.6;  // past straight: the joint limit carries the load
+
+std::vector<Key> initialKeys(const mjData* dd, const Start& st) {
+  Zombie zz = zombies[0];
+  for (int side = 0; side < 2; side++)
+    for (int k = 0; k < kArmDof; k++) zz.armQ[side][k] = dd->qpos[zz.jq[kArmActs[side][k]]];
+  const int lead = st.strength[kKneeL] > st.strength[kKneeR] ? 1 : 0, trail = 1 - lead;
+  std::vector<Key> keys;
+  const auto legs = [](double q[kActCount], int side, double hipX, double hipY, double knee, double ankle) {
+    const int o = side * kLegStride;
+    q[kHipXR + o] = hipX;
+    q[kHipYR + o] = hipY;
+    q[kKneeR + o] = knee;
+    q[kAnkYR + o] = ankle;
+  };
+  const double fwd = dd->xmat[9 * zz.torso + 6];
+  if (fwd > -0.5) {
+    // Lowest side: where gravity points in the chest's frame. The upper arm reaches across and the
+    // upper leg swings over, which levers the body onto its front.
+    const int low = dd->xmat[9 * zz.torso + 7] > 0 ? 0 : 1, high = 1 - low;
+    Key r1{-1, 1.0, {0}};
+    armTarget(zz, high, 0.35, -0.45, -0.05, r1.q);
+    armTarget(zz, low, 0.0, 0.1, 0.45, r1.q);
+    legs(r1.q, high, 0.3, -1.2, -1.4, 0);
+    legs(r1.q, low, 0, -0.3, -0.4, 0);
+    r1.q[kAbdZ] = high == 0 ? 0.4 : -0.4;
+    keys.push_back(r1);
+    Key r2 = r1;
+    r2.phase = 0;
+    r2.dur = 0.9;
+    armTarget(zz, high, 0.45, -0.25, 0.0, r2.q);
+    legs(r2.q, high, 0.1, -0.6, -0.8, 0);
+    keys.push_back(r2);
+  }
+  Key gather{-1, 1.0, {0}};
+  armTarget(zz, 0, 0.3, 0.12, -0.12, gather.q);
+  armTarget(zz, 1, 0.3, 0.12, -0.12, gather.q);
+  for (int side = 0; side < 2; side++) legs(gather.q, side, 0, -0.9, -1.5, 0);
+  keys.push_back(gather);
+  Key fours{1, 1.3, {0}};
+  armTarget(zz, 0, 0.6, 0.03, 0.05, fours.q);
+  armTarget(zz, 1, 0.6, 0.03, 0.05, fours.q);
+  fours.q[kElbR] = fours.q[kElbL] = kElbowLock;
+  for (int side = 0; side < 2; side++) legs(fours.q, side, 0, -1.57, -1.57, 0);
+  keys.push_back(fours);
+  Key lunge = fours;
+  lunge.phase = -1;
+  lunge.dur = 1.2;
+  legs(lunge.q, lead, 0, -2.1, -2.3, 0.4);
+  keys.push_back(lunge);
+  Key kneel{2, 1.3, {0}};
+  kneel.q[kAbdY] = -0.35;
+  legs(kneel.q, lead, 0, -1.6, -1.7, 0.2);
+  legs(kneel.q, trail, 0, -0.2, -1.6, 0);
+  armTarget(zz, 0, 0.35, 0.0, -0.35, kneel.q);
+  armTarget(zz, 1, 0.35, 0.0, -0.35, kneel.q);
+  keys.push_back(kneel);
+  Key rise{-1, 1.4, {0}};
+  standPose(rise.q);
+  rise.q[kAbdY] = -0.45;
+  legs(rise.q, lead, 0, -0.6, -0.7, 0.1);
+  legs(rise.q, trail, 0, -0.4, -0.6, 0.1);
+  armTarget(zz, 0, 0.2, 0.05, -0.35, rise.q);
+  armTarget(zz, 1, 0.2, 0.05, -0.35, rise.q);
+  keys.push_back(rise);
+  Key stand{3, 1.2, {0}};
+  standPose(stand.q);
+  for (int a : {kSh1R, kSh2R, kElbR, kSh1L, kSh2L, kElbL}) stand.q[a] = rise.q[a];
+  keys.push_back(stand);
+  return keys;
+}
+
+constexpr double kHold = 1.5;  // s standing still after the last key, scored as the stand phase
+
+struct KeyResult {
+  double cost, standScore;
+  bool stood;
+};
+
+double smoothstep(double x) {
+  x = clamp(x, 0, 1);
+  return x * x * (3 - 2 * x);
+}
+
+// Runs a keyframe sequence from the start state in dd (overwritten), scoring it; records it into
+// tr when given.
+KeyResult runKeys(mjData* dd, const mjData* start, const std::vector<Key>& keys, const Task& task, Traj* tr) {
+  const Zombie& z = zombies[0];
+  mj_copyData(dd, m, start);
+  double prev[kActCount], u[kActCount], com[3], f[kFeatureCount];
+  for (int a = 0; a < kActCount; a++) prev[a] = start->qpos[z.jq[a]];
+  double cost = 0;
+  KeyResult res{0, 0, false};
+  const Phase& standPh = kPhases[kPhaseCount - 1];
+  const size_t nk = keys.size();
+  for (size_t k = 0; k <= nk; k++) {
+    const double dur = k < nk ? keys[k].dur : kHold;
+    const int steps = (int)std::lround(dur / kDt);
+    for (int s = 0; s < steps; s++) {
+      const double w = k < nk ? smoothstep((s + 1) * kDt / dur) : 1;
+      const double* to = k < nk ? keys[k].q : keys[nk - 1].q;
+      for (int a = 0; a < kActCount; a++) u[a] = prev[a] + w * (to[a] - prev[a]);
+      for (int a = 0; a < kActCount; a++) dd->ctrl[z.act[a]] = u[a];
+      if (tr) {
+        for (int i = 0; i < kNq; i++) tr->qpos.push_back(dd->qpos[z.qpos + i]);
+        for (int i = 0; i < kNv; i++) tr->qvel.push_back(dd->qvel[z.dof + i]);
+        for (int a = 0; a < kActCount; a++) tr->ctrl.push_back(u[a]);
+      }
+      mju_copy3(com, dd->subtree_com + 3 * z.torso);
+      mj_step(m, dd);
+      double effort = 0, vel2 = 0;
+      for (int a = 0; a < kActCount; a++) {
+        const int act = z.act[a];
+        effort += mju_pow(dd->actuator_force[act] / std::fmax(m->actuator_forcerange[2 * act + 1], 1e-6), 2);
+      }
+      for (int i = 0; i < 3; i++) vel2 += mju_pow((dd->subtree_com[3 * z.torso + i] - com[i]) / kDt, 2);
+      cost += kDt * (task.wEffort * effort / kActCount + task.wVel * vel2);
+      if (k == nk) {
+        features(dd, f);
+        double c = 0;
+        for (int i = 0; i < kFeatureCount; i++) {
+          const double g = featureGap(standPh, f, i);
+          c += standPh.weight[i] * (kSquared[i] ? g : g * g);
+        }
+        cost += kDt * 4 * c;
+      }
+    }
+    if (k < nk) {
+      for (int a = 0; a < kActCount; a++) prev[a] = keys[k].q[a];
+      if (keys[k].phase >= 0) {
+        features(dd, f);
+        const Phase& ph = kPhases[keys[k].phase];
+        for (int i = 0; i < kFeatureCount; i++) {
+          const double g = featureGap(ph, f, i);
+          cost += 0.5 * ph.weight[i] * (kSquared[i] ? g : g * g);
+        }
+      }
+    }
+  }
+  features(dd, f);
+  res.stood = f[fChest] > 1.05 && f[fUp] > 0.85 && f[fBalance] < 0.02;
+  res.standScore = f[fChest];
+  res.cost = cost + 50 * std::fmax(0, 1.1 - f[fChest]);
+  return res;
+}
+
+constexpr int kKeyParams = 1 + kActCount;
+
+std::vector<Key> unpack(const std::vector<Key>& shape, const double* theta) {
+  std::vector<Key> keys = shape;
+  for (size_t k = 0; k < keys.size(); k++) {
+    keys[k].dur = clamp(theta[k * kKeyParams], 0.4, 2.5);
+    for (int a = 0; a < kActCount; a++) keys[k].q[a] = theta[k * kKeyParams + 1 + a];
+  }
+  return keys;
+}
+
+// Cross-entropy search over key poses and durations. Returns the best keys found.
+std::vector<Key> cem(const mjData* start, const std::vector<Key>& init, const Task& task, bool verbose) {
+  const int n = (int)init.size() * kKeyParams;
+  const int samples = (int)env("DW_SAMPLES", 48), elites = (int)env("DW_ELITES", 8), iters = (int)env("DW_CEM_ITERS", 30);
+  const int threads = (int)env("DW_THREADS", 4);
+  std::vector<double> mean(n), sigma(n);
+  for (size_t k = 0; k < init.size(); k++) {
+    mean[k * kKeyParams] = init[k].dur;
+    sigma[k * kKeyParams] = env("DW_SIGMA_T", 0.25);
+    for (int a = 0; a < kActCount; a++) {
+      mean[k * kKeyParams + 1 + a] = init[k].q[a];
+      sigma[k * kKeyParams + 1 + a] = env("DW_SIGMA", 0.25) * (a >= kNeckY ? 0.3 : 1);
+    }
+  }
+  std::vector<mjData*> scratch;
+  for (int w = 0; w < threads; w++) scratch.push_back(mj_makeData(m));
+  Rng rng{0x5eedull + (uint64_t)env("DW_SEED", 1)};
+  std::vector<double> best = mean;
+  double bestCost = 1e300;
+  for (int it = 0; it < iters; it++) {
+    std::vector<std::vector<double>> th(samples, mean);
+    for (int i = 1; i < samples; i++)
+      for (int j = 0; j < n; j++) th[i][j] += sigma[j] * rng.normal();
+    if (it > 0) th[1] = best;
+    std::vector<KeyResult> res(samples);
+    std::vector<std::thread> pool;
+    for (int w = 0; w < threads; w++)
+      pool.emplace_back([&, w] {
+        for (int i = w; i < samples; i += threads) res[i] = runKeys(scratch[w], start, unpack(init, th[i].data()), task, nullptr);
+      });
+    for (auto& t : pool) t.join();
+    std::vector<int> order(samples);
+    for (int i = 0; i < samples; i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return res[a].cost < res[b].cost; });
+    if (res[order[0]].cost < bestCost) {
+      bestCost = res[order[0]].cost;
+      best = th[order[0]];
+    }
+    for (int j = 0; j < n; j++) {
+      double mu = 0, var = 0;
+      for (int e = 0; e < elites; e++) mu += th[order[e]][j] / elites;
+      for (int e = 0; e < elites; e++) var += mju_pow(th[order[e]][j] - mu, 2) / elites;
+      mean[j] = mu;
+      sigma[j] = std::fmax(0.6 * sigma[j] + 0.4 * std::sqrt(var), j % kKeyParams == 0 ? 0.03 : 0.02);
+    }
+    if (verbose)
+      std::printf("  iter %d best %.3f (chest %.2f%s) elite mean %.3f\n", it, res[order[0]].cost, res[order[0]].standScore,
+                  res[order[0]].stood ? ", stood" : "", res[order[elites - 1]].cost);
+  }
+  for (mjData* s : scratch) mj_deleteData(s);
+  return unpack(init, best.data());
+}
+
+int keysCmd(const std::string& startsPath, const std::string& outDir, int first, int count) {
+  initWorld(1, "/optimize/floor.xml");
+  const std::vector<Start> starts = readStarts(startsPath);
+  Task task;
+  mjData* start = mj_makeData(m);
+  mjData* dd = mj_makeData(m);
+  for (int i = first; i < std::min((int)starts.size(), first + count); i++) {
+    const std::string path = outDir + "/" + starts[i].tag + ".traj";
+    if (std::ifstream(path)) continue;
+    auto t0 = std::chrono::steady_clock::now();
+    setMuscles(starts[i]);
+    loadStart(start, starts[i]);
+    const std::vector<Key> keys = cem(start, initialKeys(start, starts[i]), task, std::getenv("DW_VERBOSE"));
+    Traj tr;
+    const KeyResult r = runKeys(dd, start, keys, task, &tr);
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    double total = kHold;
+    for (const Key& k : keys) total += k.dur;
+    std::printf("%s: %s, chest %.2f, %.1f s long, cost %.3f, %.0f s wall\n", starts[i].tag.c_str(), r.stood ? "stood" : "did not stand",
+                r.standScore, total, r.cost, wall);
+    std::fflush(stdout);
+    writeTraj(path, tr);
+  }
+  mj_deleteData(start);
+  mj_deleteData(dd);
   return 0;
 }
 
@@ -1016,8 +1322,10 @@ int framesCmd(const std::string& path, double every) {
       if (bodyZombie[m->geom_bodyid[g]] != 0) continue;
       const double* p = d->geom_xpos + 3 * g;
       const double* R = d->geom_xmat + 9 * g;
-      std::printf("%d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n", (int)m->geom_type[g], m->geom_size[3 * g], m->geom_size[3 * g + 1],
-                  p[0], p[1], p[2], R[2], R[5], R[8]);
+      const char* name = mj_id2name(m, mjOBJ_BODY, m->geom_bodyid[g]);
+      const int side = std::strstr(name, "right") ? 1 : std::strstr(name, "left") ? 2 : 0;
+      std::printf("%d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %d\n", (int)m->geom_type[g], m->geom_size[3 * g], m->geom_size[3 * g + 1],
+                  p[0], p[1], p[2], R[2], R[5], R[8], side);
     }
   }
   return 0;
@@ -1053,6 +1361,59 @@ int trackCmd(const std::string& startsPath, const std::string& dir, const std::s
   return 0;
 }
 
+// Feasibility probe: puts the zombie on all fours and holds the pose with PD at a start's
+// strength. Prints the chest and pelvis height over 3 s.
+int poseCmd(const std::string& startsPath, int idx, double armFwd) {
+  initWorld(1, "/optimize/floor.xml");
+  const std::vector<Start> starts = readStarts(startsPath);
+  Start st = starts[idx];
+  Zombie& z = zombies[0];
+  setMuscles(st);
+  mj_resetData(m, d);
+  const int mocap = m->body_mocapid[playerBody];
+  d->mocap_pos[3 * mocap] = 50;
+  double* q = d->qpos + z.qpos;
+  q[0] = 0, q[1] = 0, q[2] = 0.6;
+  q[3] = std::cos(mjPI / 4), q[4] = 0, q[5] = std::sin(mjPI / 4), q[6] = 0;
+  double target[kActCount] = {0};
+  for (int o : {0, kLegStride}) {
+    target[kHipYR + o] = -1.57;
+    target[kKneeR + o] = -1.57;
+  }
+  for (int side = 0; side < 2; side++) {
+    const double rel[3] = {armFwd, side == 0 ? -0.03 : 0.03, 0};
+    double local[3];
+    fromShoulder(z, side, rel, local);
+    for (int k = 0; k < kArmDof; k++) z.armQ[side][k] = 0;
+    for (int it = 0; it < 50; it++) armIK(z, side, local);
+    for (int k = 0; k < kArmDof; k++) target[kArmActs[side][k]] = z.armQ[side][k];
+  }
+  for (int a = 0; a < kActCount; a++) d->qpos[z.jq[a]] = target[a];
+  for (int a : {kElbR, kElbL}) std::printf("elbow IK %.2f rad\n", target[a]);
+  if (std::getenv("DW_LOCK")) target[kElbR] = target[kElbL] = env("DW_LOCK", 1.5);
+  for (int a = 0; a < kActCount; a++) d->ctrl[z.act[a]] = target[a];
+  mj_forward(m, d);
+  double lowest = 1;
+  for (int g = 0; g < m->ngeom; g++)
+    if (bodyZombie[m->geom_bodyid[g]] == 0) lowest = std::fmin(lowest, d->geom_xpos[3 * g + 2] - m->geom_size[3 * g]);
+  q[2] -= lowest - 0.002;
+  mj_forward(m, d);
+  for (int s = 0; s <= 600; s++) {
+    if (s % 100 == 0)
+      std::printf("t %.1f chest %.2f pelvis %.2f hands %.2f %.2f\n", s * kDt, d->xpos[3 * z.torso + 2], d->xpos[3 * z.pelvis + 2],
+                  d->xpos[3 * z.hand[0] + 2], d->xpos[3 * z.hand[1] + 2]);
+    mj_step(m, d);
+  }
+  if (const char* out = std::getenv("DW_SAVE")) {
+    std::ofstream f(out, std::ios::app);
+    Start pose = capture(z, "allfours-" + st.tag);
+    mju_copy(pose.strength, st.strength, kActCount);
+    pose.tone = st.tone;
+    writeStart(f, pose);
+  }
+  return 0;
+}
+
 int bench() {
   initWorld(1);
   dw_respawn(0, 4, 0, mjPI);
@@ -1072,6 +1433,8 @@ int main(int argc, char** argv) {
   if (cmd == "plan" && argc > 5) return planCmd(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]));
   if (cmd == "frames" && argc > 3) return framesCmd(argv[2], std::atof(argv[3]));
   if (cmd == "track" && argc > 5) return trackCmd(argv[2], argv[3], argv[4], argv[5]);
+  if (cmd == "pose" && argc > 4) return poseCmd(argv[2], std::atoi(argv[3]), std::atof(argv[4]));
+  if (cmd == "keys" && argc > 5) return keysCmd(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]));
   if (cmd == "harvest" && argc > 4) return harvest(std::atoi(argv[2]), std::atoi(argv[3]), argv[4]);
   std::fprintf(stderr, "usage: dwopt parity|bench\n");
   return 2;
