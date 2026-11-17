@@ -2168,12 +2168,20 @@ int rollCmd(const std::string& startsPath, double seconds) {
     // DW_STAGE: start the get-up at that stage instead, and count standing.
     const int stage = (int)env("DW_STAGE", -1);
     if (stage < 0 && faceDown(z)) continue;
+    // DW_SUPINE=1 keeps only starts lying on the back.
+    if (std::getenv("DW_SUPINE") && facing(z) < 0.5) continue;
     tried++;
     mju_copy(z.strength, st.strength, kActCount);
     z.trauma = (1 / st.tone - 1) / tune[kDrain];
     if (std::getenv("DW_FULL")) {
       for (double& s : z.strength) s = 1;
       z.trauma = 0;
+    }
+    // DW_TRUNK=<s>: the trunk's muscles at that strength, as after a shotgun blast to it.
+    if (std::getenv("DW_TRUNK")) {
+      for (int a = 0; a < kActCount; a++) {
+        if (kActuators[a].limb == kTorso) z.strength[a] = env("DW_TRUNK", 1);
+      }
     }
     if (stage >= 0) {
       armFromPose(z, 0);

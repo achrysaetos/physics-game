@@ -78,7 +78,7 @@ async function follow(kind, seed) {
   const speed = new Float64Array(n), acts = [];
   let prev = ids.map((id) => core.bodyPos(id)), last = null, getUps = 0;
   const gap = () => Math.hypot(core.zombie(0).x, core.zombie(0).y);
-  const gaps = [gap()], where = [], free = [], dragging = [], trace = [];
+  const gaps = [gap()], where = [], free = [], dragging = [], held = [], trace = [];
   for (let i = 0; i < n; i++) {
     core.step(kEvery);
     const p = ids.map((id) => core.bodyPos(id));
@@ -91,7 +91,9 @@ async function follow(kind, seed) {
     }
     getUps = core.zombie(0).getUps;
     if ((i + 1) % Math.round(1 / (kEvery * DT)) === 0) {
-      free.push(gaps.at(-1) > kThere && !['Agonal', 'Dead', ...STAGES].includes(a));
+      // A hand on the player's leg is at the player, however far its body lies behind the arm.
+      held.push(core.zombieState()[SF.grip] > 0);
+      free.push(gaps.at(-1) > kThere && !held.at(-1) && !['Agonal', 'Dead', ...STAGES].includes(a));
       dragging.push(a === 'Drag');
       const hd = core.bodyPos(core.bodyId('z0_head')), pv = core.bodyPos(core.bodyId('z0_pelvis'));
       const yawErr = Math.atan2(Math.sin(Math.atan2(hd[1] - pv[1], hd[0] - pv[0]) - Math.atan2(-pv[1], -pv[0])), Math.cos(Math.atan2(hd[1] - pv[1], hd[0] - pv[0]) - Math.atan2(-pv[1], -pv[0])));
@@ -131,7 +133,7 @@ async function follow(kind, seed) {
     for (const e of started) counts[e.a] = (counts[e.a] ?? 0) + 1;
     const top = Object.entries(counts).sort((x, y) => y[1] - x[1])[0] ?? ['-', 0];
     const g0 = gaps[Math.min(60 * m, gaps.length - 1)], g1 = gaps[Math.min(60 * (m + 1), gaps.length - 1)];
-    const going = g0 - g1 >= 0.3 || g1 <= kThere;
+    const going = g0 - g1 >= 0.3 || g1 <= kThere || held.slice(60 * m, 60 * (m + 1)).some(Boolean);
     minutes.push({ still: still / wins, move: (100 * sl.reduce((a, b) => a + b, 0)) / sl.length, acts: started.length, top, going });
   }
   // Effort over kEnvelope s windows at 10 Hz, after the first kEarly s, its autocorrelation at 6 to 60 s.
@@ -193,7 +195,7 @@ check('it heads for the player', runs.every((r) => r.heading <= 45), `heading er
 check('writhing belongs to the first seconds', runs.every((r) => lateShare(r, ['Writhe', 'Curl', 'Strain']) <= 0.1),
   `share of time writhing, curled or straining after ${kEarly} s ${runs.map((r) => `${fmt(100 * lateShare(r, ['Writhe', 'Curl', 'Strain']))}%`).join('/')} (need <= 10%)`);
 check('no loop going nowhere', runs.every((r) => r.minutes.slice(1).every((m) => m.going || m.top[1] <= 3)),
-  `most starts of one activity in a minute after the first that neither closed 30 cm nor was at the player: ${runs.map((r) => Math.max(0, ...r.minutes.slice(1).map((m) => (m.going ? 0 : m.top[1])))).join('/')} (need <= 3)`);
+  `most starts of one activity in a minute after the first that neither closed 30 cm nor was at the player (or on its leg): ${runs.map((r) => Math.max(0, ...r.minutes.slice(1).map((m) => (m.going ? 0 : m.top[1])))).join('/')} (need <= 3)`);
 check('get-up tries are few', runs.every((r) => r.acts.filter((e) => e.a === 'Track' || e.a === 'Kneel').length <= 3),
   `tries per run ${runs.map((r) => r.acts.filter((e) => e.a === 'Track' || e.a === 'Kneel').length).join('/')} (need <= 3)`);
 check('no fixed cycle', runs.every((r) => r.peak < 0.3), `strongest effort autocorrelation at 6-60 s lag per run ${runs.map((r) => fmt(r.peak, 2)).join('/')} (need < 0.3)`);

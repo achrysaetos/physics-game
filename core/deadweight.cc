@@ -484,6 +484,7 @@ struct Zombie {
   int falls, getups;
   int attempts;  // get-up attempts since it last walked
   double risePeak;  // m, highest the pelvis got in this get-up
+  double grabbedAt;  // z.t at which it last held the player's leg
   Stage stage;     // while GettingUp
   double stageT;   // s in this stage
   double stageCom; // COM height when the stage began
@@ -592,6 +593,7 @@ void enter(Zombie& z, Brain b) {
   if (b == Brain::Walk && z.brain == Brain::GettingUp) z.getups++;
   if (b == Brain::Walk) z.attempts = 0;
   if (b == Brain::GettingUp) z.attempts++, z.risePeak = 0;
+  if (b == Brain::Fallen && z.brain != Brain::Fallen) z.grabbedAt = -1e9;
   z.brain = b;
   z.t = 0;
   // A roll's clock runs on z.t: one carried across brains would never see itself stall.
@@ -1128,6 +1130,15 @@ void rollOver(Zombie& z, Muscle cmd[kActCount]) {
   // 0 flat on the back, 0.5 on the side, 1 on the front.
   const double over = clamp(0.5 - 0.5 * T[6], 0, 1);
   if (over > z.rollBest + 0.05) z.rollBest = over, z.rollAt = z.t;
+  // Most of the way onto the front it lets go and settles flat: held, the roll's own pose (near
+  // knee drawn up, near arm past the head) propped it three quarters over for good.
+  if (over > 0.72) {
+    for (int side = 0; side < 2; side++) {
+      armFromPose(z, side);
+      holdArm(z, side, 0.3, cmd);
+    }
+    return;
+  }
   if (z.t - z.rollAt > kRollStall) {
     z.rollSide = 1 - z.rollSide;
     z.rollAt = z.t;
@@ -3111,11 +3122,12 @@ void chooseDown(Zombie& z, const Sense& s) {
                              : 0;
   // Now and then it reaches out for the player rather than dragging on.
   w[(int)Down::Reach] = !armsWork || z.t < z.reachAfter ? 0 : s.dist < kNear ? 1 : s.dist < 6 ? 0.6 : 0;
-  // Close by it drags only toward a player ahead of it: a stroke off to one side at arm's length
-  // carries it past.
+  // Close by it drags only toward a player ahead of it, a stroke off to one side at arm's length
+  // carries it past; and not for a while after losing its grip, when it reaches for the leg again.
   const double* T = d->xmat + 9 * z.torso;
   const double ahead = std::remainder(std::atan2(player[1] - z.com[1], player[0] - z.com[0]) - std::atan2(T[5], T[2]), 2 * mjPI);
-  w[(int)Down::Drag] = armsWork && (s.dist >= kNear || std::fabs(ahead) < 0.6) ? 1 : 0;
+  const bool lostGrip = z.t < z.grabbedAt + 10;
+  w[(int)Down::Drag] = armsWork && (lostGrip ? s.dist >= 2 : s.dist >= kNear || std::fabs(ahead) < 0.6) ? 1 : 0;
   w[(int)Down::Side] = !armsWork && std::fabs(facing(z)) > 0.4 ? 0.5 : 0;
   w[(int)Down::Rest] = armsWork ? 0 : 1;
   double total = 0;
@@ -3361,7 +3373,7 @@ void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
   firm(cmd);
   // It rolls until it is face down and crawls until it is turned well off its front: one threshold
   // for both flipped it between them every time a stroke lifted the chest.
-  z.crawling = z.crawling ? facing(z) < -0.3 : faceDown(z);
+  z.crawling = z.crawling ? facing(z) < -0.3 : facing(z) < -0.75;
   if (!z.crawling) {
     rollOver(z, cmd);
     return;
@@ -3542,8 +3554,11 @@ void control(Zombie& z) {
       const bool resting = kDownSpecs[(int)z.down].spend < 0;
       // A grip is taken fresh and held until it tires; a rest is not cut short to take one.
       const bool fresh = z.energy >= (resting ? z.restTo : kTired + 0.5 * kWind * stamina(z));
+      // A roll is finished before it grabs: grabbing from three quarters over, it rolled back away.
       const bool inReach = grabbingArm(z, -1, z.down == Down::Grab ? kHoldReach : kArmReach) >= 0 && z.down != Down::Writhe && z.down != Down::Strain &&
+                           !(z.down == Down::Drag && !z.crawling) &&
                            (z.down == Down::Grab ? z.energy > kTired : fresh);
+      if (z.down == Down::Grab) z.grabbedAt = z.t;
       if (inReach && z.down != Down::Grab) {
         enterDown(z, Down::Grab);
       } else if (z.down == Down::Grab && !inReach) {
