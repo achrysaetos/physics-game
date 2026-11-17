@@ -2,6 +2,7 @@
 // plans on the exact model, muscles and damage rules the game runs.
 #include "../core/deadweight.cc"
 
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -1753,6 +1754,7 @@ int legshotCmd() {
   // others.
   const int phases = (int)env("DW_PHASES", 1), phase0 = (int)env("DW_PHASE0", 0);
   int held = 0, total = 0;
+  std::vector<std::array<double, 8>> land;
   for (int ph = phase0; ph < phase0 + phases; ph++)
   for (const Case& c : cases) {
     total++;
@@ -1777,9 +1779,24 @@ int legshotCmd() {
       }
     }
     double kneel = 0, best = 0, near = 0, nearBest = 0, kneelStage = 0, knelt = 0, leadDown = 0;
+    bool landed = false;
     for (int i = 0; i < 1000; i++) {
       dw_step(1);
       const Zombie& zk = zombies[0];
+      if (!landed && zk.brain == Brain::GettingUp && zk.stage == Stage::Kneel && zk.sub == 1) {
+        // The moment the hurt knee lands: where the COM is against the knee and the good foot, in
+        // the hips' heading frame (forward, and out toward the good side).
+        landed = true;
+        const double* P = d->xmat + 9 * zk.pelvis;
+        const double yaw = std::atan2(P[3], P[0]), cy = std::cos(yaw), sy = std::sin(yaw), out = zk.lead == 0 ? -1 : 1;
+        double f[3];
+        footCenter(zk, zk.lead, f);
+        const double* k = d->xpos + 3 * zk.shin[1 - zk.lead];
+        auto fw = [&](const double* a, const double* b) { return cy * (a[0] - b[0]) + sy * (a[1] - b[1]); };
+        auto lt = [&](const double* a, const double* b) { return out * (-sy * (a[0] - b[0]) + cy * (a[1] - b[1])); };
+        const double zero[3] = {0, 0, 0};
+        land.push_back({fw(zk.com, k), lt(zk.com, k), fw(f, k), lt(f, k), bodyZ("pelvis"), (double)zk.footDown[zk.lead], fw(zk.vel, zero), lt(zk.vel, zero)});
+      }
       if (zk.brain == Brain::GettingUp && zk.stage == Stage::Kneel) {
         kneelStage += 0.005;
         if (zk.sub == 1) knelt += 0.005, leadDown += zk.footDown[zk.lead] * 0.005;
@@ -1802,6 +1819,15 @@ int legshotCmd() {
     }
     held += best >= 1;
     std::printf("%s x%d: on one knee %.2f s, near %.2f s, kneel stage %.2f s (knelt %.2f s, good foot down %.2f s), brain %d, chest %.2f\n", c.leg, c.n, best, nearBest, kneelStage, knelt, leadDown, (int)zombies[0].brain, d->xpos[3 * zombies[0].torso + 2]);
+  }
+  if (!land.empty()) {
+    std::array<double, 8> mean{};
+    for (const auto& l : land)
+      for (int k = 0; k < 8; k++) mean[k] += l[k] / land.size();
+    std::printf("hurt knee landed in %zu: then the COM %+.2f m ahead of it and %+.2f m out toward the good side, the good foot %+.2f ahead and %+.2f out, pelvis %.2f m, good foot down in %.0f%%, COM moving %+.2f m/s ahead and %+.2f out (means)\n",
+                land.size(), mean[0], mean[1], mean[2], mean[3], mean[4], 100 * mean[5], mean[6], mean[7]);
+    if (std::getenv("DW_LANDINGS"))
+      for (const auto& l : land) std::printf("  landing: com %+.2f %+.2f foot %+.2f %+.2f pelvis %.2f down %.0f vel %+.2f %+.2f\n", l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]);
   }
   std::printf("held >= 1 s in %d of %d\n", held, total);
   return 0;
