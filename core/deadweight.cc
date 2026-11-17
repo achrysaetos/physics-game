@@ -1203,12 +1203,18 @@ struct Support {
   double w;  // share of the body's weight
 };
 
-// Joint torques that carry the body on its supports: each support in contact takes its share of
+double siteLowNow(int body);
+
+// Joint torques that carry the body on its supports: each support on the floor takes its share of
 // the weight, and of the virtual force F on the COM, through the joints between it and the trunk.
+// The share comes on over the last kSupportNear of the way down, not at the first contact: switched
+// by contact, it goes as the hand lifts, the hand drops back, takes it and lifts again, and the arm
+// shakes at that relay's rate (6 Hz, 15 deg at the shoulder, in a push-up).
+constexpr double kSupportNear = 0.03, kSupportOn = 0.01;
 void carry(const Zombie& z, Support* sup, int n, const double F[3], double tau[kActCount]) {
   double total = 0;
   for (int i = 0; i < n; i++) {
-    if (!touching[sup[i].body]) sup[i].w = 0;
+    sup[i].w *= clamp((kSupportNear - siteLowNow(sup[i].body)) / (kSupportNear - kSupportOn), 0, 1);
     total += sup[i].w;
   }
   if (total <= 0) return;
