@@ -2,8 +2,11 @@
 // pooled blood and debris particles, splats on the ground and walls, growing pools under bodies
 // that lie still, bullet marks on props, and the gun's flash and tracers.
 import * as THREE from 'three';
+import { MeshStandardNodeMaterial } from 'three/webgpu';
+import { texture, uv, attribute, vec3 } from 'three/tsl';
 import { SF } from './core.js';
 import { Mist } from './mist.js';
+import { createPools, LOBES } from './pools.js';
 
 const GRAVITY = 9.81;
 const DROP_CAP = 2500;
@@ -14,11 +17,12 @@ const POOLS_PER_ZOMBIE = 3;
 const TRACER_CAP = 12;
 const MUZZLE = new THREE.Vector3(0.17, -0.17, -0.5);
 const BLOOD_FLAG = 1;
+// Drops let go by blood that ran over the body and gathered at a low point, not by a wound.
+const HANGING_FLAG = 2;
 
 const FRESH = new THREE.Color(0.3, 0.012, 0.01);
 const DARK = new THREE.Color(0.12, 0.008, 0.006);
-const POOL = new THREE.Color(0.045, 0.003, 0.003);
-const MIST = new THREE.Color(0.2, 0.022, 0.02);
+const MIST = new THREE.Color(0.3, 0.028, 0.024);
 const DUST = new THREE.Color(0.42, 0.4, 0.37);
 const CHIP = new THREE.Color(0.2, 0.19, 0.18);
 
@@ -48,20 +52,72 @@ function blobPath(g, cx, cy, r, lobes, jag) {
   g.fill();
 }
 
-const splatTexture = () => spriteTexture(128, (g, r) => {
+// Ground and wall spatter, 4x4 tiles of 128 px with the direction of travel along +x:
+// row 0, near-vertical drops, round with a crown of satellites; row 1, oblique drops, oval with
+// a tail and spines thrown ahead; row 2, grazing drops, long streaks ending in a bead; row 3,
+// fine mist settling as scattered specks.
+export const SPLAT_ROWS = { round: 0, oval: 1, streak: 2, specks: 3 };
+const splatAtlas = () => spriteTexture(512, (g) => {
   g.fillStyle = '#fff';
-  blobPath(g, r, r, r * 0.42, 7, 0.35);
-  for (let k = 0; k < 14; k++) {
-    const t = Math.random() * 6.28, d = rand(0.5, 0.92) * r;
-    g.beginPath();
-    g.arc(r + d * Math.cos(t), r + d * Math.sin(t), rand(1.5, 5), 0, 6.28);
-    g.fill();
+  const T = 128;
+  for (let col = 0; col < 4; col++) {
+    for (let row = 0; row < 4; row++) {
+      g.save();
+      g.beginPath();
+      g.rect(col * T, row * T, T, T);
+      g.clip();
+      const cx = col * T + T / 2, cy = row * T + T / 2;
+      if (row === 0) {
+        blobPath(g, cx, cy, T * rand(0.2, 0.26), 9, 0.22);
+        for (let k = 0, n = 10 + Math.floor(Math.random() * 10); k < n; k++) {
+          const t = Math.random() * 6.28, d = T * rand(0.3, 0.46);
+          g.beginPath();
+          g.arc(cx + d * Math.cos(t), cy + d * Math.sin(t), rand(0.8, 3), 0, 6.28);
+          g.fill();
+        }
+      } else if (row === 1) {
+        g.save();
+        g.translate(cx - T * 0.12, cy);
+        g.scale(1.7, 1);
+        blobPath(g, 0, 0, T * 0.15, 7, 0.15);
+        g.restore();
+        // A tail of shed blood beyond the body, and spines thrown ahead.
+        g.beginPath();
+        g.ellipse(cx + T * 0.2, cy, T * 0.12, T * 0.05, 0, 0, 6.28);
+        g.fill();
+        for (let k = 0; k < 7; k++) {
+          const a = rand(-0.6, 0.6), d = T * rand(0.3, 0.46);
+          g.beginPath();
+          g.arc(cx + d * Math.cos(a), cy + d * Math.sin(a), rand(0.8, 2.4), 0, 6.28);
+          g.fill();
+        }
+      } else if (row === 2) {
+        // A teardrop: wide where the drop struck, narrowing to a tail, with a bead thrown off it.
+        g.beginPath();
+        g.moveTo(cx - T * 0.3, cy);
+        g.bezierCurveTo(cx - T * 0.3, cy - T * 0.13, cx, cy - T * 0.1, cx + T * 0.22, cy - T * 0.015);
+        g.lineTo(cx + T * 0.22, cy + T * 0.015);
+        g.bezierCurveTo(cx, cy + T * 0.1, cx - T * 0.3, cy + T * 0.13, cx - T * 0.3, cy);
+        g.fill();
+        g.beginPath();
+        g.ellipse(cx + T * 0.32, cy, T * 0.04, T * 0.028, 0, 0, 6.28);
+        g.fill();
+        for (let k = 0; k < 4; k++) {
+          g.beginPath();
+          g.arc(cx + T * rand(0.38, 0.47), cy + T * rand(-0.07, 0.07), rand(0.8, 2), 0, 6.28);
+          g.fill();
+        }
+      } else {
+        for (let k = 0, n = 25 + Math.floor(Math.random() * 20); k < n; k++) {
+          const t = Math.random() * 6.28, d = T * 0.45 * Math.sqrt(Math.random());
+          g.beginPath();
+          g.arc(cx + d * Math.cos(t), cy + d * Math.sin(t), rand(0.8, 2.6) * (1 - d / T), 0, 6.28);
+          g.fill();
+        }
+      }
+      g.restore();
+    }
   }
-});
-
-const poolTexture = () => spriteTexture(128, (g, r) => {
-  g.fillStyle = '#fff';
-  blobPath(g, r, r, r * 0.8, 5, 0.22);
 });
 
 const holeTexture = () => spriteTexture(64, (g, r) => {
@@ -164,7 +220,9 @@ class Particles {
       const speed = _w.length();
       _q.setFromUnitVectors(Z, speed > 1e-4 ? _w.divideScalar(speed) : Z);
       const s = this.size[i];
-      _m.compose(_v, _q, _s.set(s, s, s * Math.min(4, 1 + 0.05 * speed)));
+      // Flying blood reads as fine streaks, the distance a drop covers in a frame or so.
+      if (this.flags[i] & BLOOD_FLAG) _m.compose(_v, _q, _s.set(0.6 * s, 0.6 * s, s + Math.min(0.05, 0.008 * speed)));
+      else _m.compose(_v, _q, _s.set(s, s, s * Math.min(4, 1 + 0.05 * speed)));
       _m.toArray(this.mesh.instanceMatrix.array, 16 * i);
       i++;
     }
@@ -176,10 +234,12 @@ class Particles {
 
 // Flat world-space decals (splats, holes, pools) in a ring: the oldest is overwritten when full.
 class Marks {
-  constructor(scene, cap, material) {
+  constructor(scene, cap, material, tiled = false) {
     this.cap = cap;
     this.next = 0;
-    this.mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), material, cap);
+    const geometry = new THREE.PlaneGeometry(1, 1);
+    if (tiled) geometry.setAttribute('tile', (this.tile = new THREE.InstancedBufferAttribute(new Float32Array(2 * cap), 2)));
+    this.mesh = new THREE.InstancedMesh(geometry, material, cap);
     this.mesh.setColorAt(0, _c.setRGB(1, 1, 1));
     this.mesh.count = 0;
     this.mesh.frustumCulled = false;
@@ -187,10 +247,14 @@ class Marks {
     scene.add(this.mesh);
   }
 
-  add(pos, normal, along, sx, sy, color) {
+  add(pos, normal, along, sx, sy, color, row = 0) {
     const i = this.next;
     this.next = (this.next + 1) % this.cap;
     this.put(i, pos, normal, along, sx, sy, color);
+    if (this.tile) {
+      this.tile.setXY(i, Math.floor(Math.random() * 4), row);
+      this.tile.needsUpdate = true;
+    }
     return i;
   }
 
@@ -313,17 +377,22 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   const drops = new Particles(scene, DROP_CAP, new THREE.IcosahedronGeometry(1, 0),
     new THREE.MeshStandardMaterial({ roughness: 0.25 }));
   const mist = new Mist(scene, MIST_CAP);
-  const decal = (map, roughness, offset) => new THREE.MeshStandardMaterial({
-    map, alphaTest: 0.5, roughness, transparent: false, polygonOffset: true, polygonOffsetFactor: offset, polygonOffsetUnits: offset,
-  });
-  const splats = new Marks(scene, SPLAT_CAP, decal(splatTexture(), 0.3, -2));
+  const splatMat = new MeshStandardNodeMaterial({ roughness: 0.3, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+  {
+    const atlas = texture(splatAtlas(), uv().add(attribute('tile', 'vec2')).mul(0.25));
+    splatMat.colorNode = vec3(1);
+    splatMat.opacityNode = atlas.a;
+    splatMat.alphaTest = 0.5;
+  }
+  const splats = new Marks(scene, SPLAT_CAP, splatMat, true);
   const holes = new Marks(scene, HOLE_CAP, new THREE.MeshStandardMaterial({
     map: holeTexture(), transparent: true, depthWrite: false, roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
   }));
-  const pools = new Marks(scene, Math.max(1, nzombie * POOLS_PER_ZOMBIE), decal(poolTexture(), 0.15, -1));
+  const pools = createPools(scene, Math.max(1, nzombie * POOLS_PER_ZOMBIE));
+  let simTime = 0;
 
   const skins = new Map();
-  const poolState = Array.from({ length: nzombie }, () => ({ k: 0, slot: -1, center: new THREE.Vector3(), r: 0, angle: 0 }));
+  const poolState = Array.from({ length: nzombie }, () => ({ k: 0, slot: -1, center: new THREE.Vector3(), area: 0, born: 0, lobes: [], redraw: 0 }));
 
   const viewmodel = new THREE.Group();
   camera.add(viewmodel);
@@ -347,7 +416,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   let nextTracer = 0;
 
   const raycaster = new THREE.Raycaster();
-  const stats = { updateMs: 0, shotMs: 0, wounds: 0, splats: 0, holes: 0 };
+  const stats = { updateMs: 0, shotMs: 0, wounds: 0, splats: 0, holes: 0, parts: {} };
 
   function skinFor(mesh, sf) {
     let skin = skins.get(mesh);
@@ -368,7 +437,8 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     for (let k = 0; k < n; k++) {
       cone(_d, dir, spread).multiplyScalar(rand(speed[0], speed[1]));
       _c.copy(FRESH).lerp(DARK, Math.random());
-      drops.spawn(point, _d, rand(size[0], size[1]), 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG);
+      // Mostly fine drops and a few large ones, as a spray breaks up.
+      drops.spawn(point, _d, size[0] + (size[1] - size[0]) * Math.random() ** 2, 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG);
     }
     // A fine aerosol: mostly droplets of a centimeter or so that hang dense for a moment, among a
     // few soft puffs that fill the cloud in. Strong drag keeps it near the wound however fast it
@@ -394,8 +464,8 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     stats.wounds++;
     _n.copy(dir).negate();
     spray(at, _n, pellet
-      ? { n: 6, speed: [0.8, 2.5], spread: 0.6, size: [0.003, 0.007], mistN: 60, mistSize: 0.04, mistSpeed: 1.4 }
-      : { n: 12, speed: [1, 3], spread: 0.5, size: [0.003, 0.008], mistN: 140, mistSize: 0.045, mistSpeed: 1.8 });
+      ? { n: 5, speed: [0.8, 2.5], spread: 0.4, size: [0.002, 0.005], mistN: 14, mistSize: 0.035, mistSpeed: 1.2 }
+      : { n: 30, speed: [1.5, 5], spread: 0.3, size: [0.002, 0.006], mistN: 160, mistSize: 0.07, mistSpeed: 2.5 });
     if (pellet && segmentRadius(s.body) >= 0.05 && !head) return at;
     const exit = wounds.exit(z, entry, origin, dir);
     if (!exit) return at;
@@ -405,8 +475,8 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     stats.wounds++;
     spray(out, dir, head
       ? { n: 90, speed: [3, 11], spread: 0.45, size: [0.004, 0.014], mistN: 500, mistSize: 0.06, mistSpeed: 6 }
-      : pellet ? { n: 15, speed: [3, 8], spread: 0.35, size: [0.003, 0.008], mistN: 80, mistSize: 0.04, mistSpeed: 3.5 }
-        : { n: 45, speed: [3, 10], spread: 0.3, size: [0.003, 0.011], mistN: 280, mistSize: 0.05, mistSpeed: 5 });
+      : pellet ? { n: 18, speed: [3, 8], spread: 0.35, size: [0.0015, 0.007], mistN: 50, mistSize: 0.035, mistSpeed: 3.5 }
+        : { n: 110, speed: [3, 10], spread: 0.3, size: [0.0015, 0.009], mistN: 280, mistSize: 0.05, mistSpeed: 5 });
     return at;
   }
 
@@ -446,6 +516,20 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   }
 
   const SPLAT_UP = new THREE.Vector3(0, 0, 1);
+  // A drop of diameter 2 size striking a surface with normal n at velocity v: the stain's
+  // length over width is 1 / sin(impact angle), and fast drops throw satellites. The tile's +x,
+  // where tails and spines point, is laid along the drop's travel.
+  function splat(p, n, v, size, color) {
+    const speed = v.length(), into = Math.max(1e-3, -v.dot(n)) / Math.max(speed, 1e-3);
+    const elong = Math.min(6, 1 / into);
+    const fine = size < 0.0016;
+    // Stains from drops landing steeper than 60 degrees read round; below 30 degrees they tail.
+    const row = fine ? (speed < 3 ? SPLAT_ROWS.round : SPLAT_ROWS.specks) : elong < 1.15 ? SPLAT_ROWS.round : elong < 2 ? SPLAT_ROWS.oval : SPLAT_ROWS.streak;
+    // Stains spread to a few times the drop and more for faster ones.
+    const w = size * (4 + 0.6 * Math.min(speed, 6)) * (row === SPLAT_ROWS.round ? 1.6 : 1.4);
+    splats.add(p, n, v, w * (row === SPLAT_ROWS.round ? 1 : Math.min(3.2, 0.9 * elong)), w, color, row);
+    stats.splats++;
+  }
   function land(layer, i) {
     if (!(layer.flags[i] & BLOOD_FLAG)) return layer.p[3 * i + 2] < 0;
     _p.fromArray(layer.p, 3 * i);
@@ -453,10 +537,8 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     const size = layer.size[i], speed = _d.length();
     _c.fromArray(layer.mesh.instanceColor.array, 3 * i).multiplyScalar(0.8);
     if (_p.z <= 0.004) {
-      const horiz = Math.hypot(_d.x, _d.y);
       _p.z = 0.004;
-      splats.add(_p, SPLAT_UP, _d, size * (6 + 0.5 * horiz), size * 6, _c);
-      stats.splats++;
+      splat(_p, SPLAT_UP, _d, size, _c);
       return true;
     }
     for (const b of boxes) {
@@ -469,8 +551,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       _v.applyQuaternion(b.mesh.quaternion).add(b.mesh.position);
       _n.applyQuaternion(b.mesh.quaternion);
       _v.addScaledVector(_n, 0.004);
-      splats.add(_v, _n, _d, size * (6 + 0.5 * speed), size * 6, _c);
-      stats.splats++;
+      splat(_v, _n, _d, size, _c);
       return true;
     }
     return false;
@@ -489,8 +570,43 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
         drops.spawn(_p, _n, rand(0.003, 0.006), 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG);
       }
     }
+    for (const d of wounds.dripSources) {
+      if (!d.active) continue;
+      d.drip += d.rate * dt * rand(0.5, 1.5);
+      for (; d.drip >= 1; d.drip--) {
+        wounds.dripPoint(d, _p);
+        _c.copy(FRESH).lerp(DARK, Math.random() * 0.5);
+        drops.spawn(_p, _n.set(0, 0, -0.05), rand(0.0025, 0.0045), 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG | HANGING_FLAG);
+      }
+    }
   }
 
+  // A pool's lobes: the first sits over the wound, and each later one buds off an older one,
+  // pointing away from the pool's middle, so the spreading edge pushes out in tongues.
+  function budLobe(ps) {
+    const k = ps.lobes.length;
+    // The first ring of lobes spreads all round the source, under the body and out past it;
+    // later ones bud off that ring.
+    const parent = k === 0 ? -1 : k < 5 ? 0 : 1 + Math.floor(Math.random() * (k - 1));
+    const from = parent < 0 ? null : ps.lobes[parent];
+    const angle = parent <= 0 ? ps.spin + 2.4 * k + rand(-0.4, 0.4) : Math.atan2(from.y, from.x) + rand(-0.9, 0.9);
+    ps.lobes.push({ parent, angle, share: 0.15, x: from?.x ?? 0, y: from?.y ?? 0, r: 0.01 });
+  }
+
+  function layoutLobes(ps, dt) {
+    let total = 0;
+    for (const l of ps.lobes) { l.share = Math.min(1, l.share + dt * 0.08); total += l.share; }
+    for (const l of ps.lobes) {
+      l.r = Math.sqrt((ps.area * l.share) / total / Math.PI);
+      if (l.parent < 0) continue;
+      const p = ps.lobes[l.parent], reach = p.r + 0.35 * l.r;
+      l.x = p.x + reach * Math.cos(l.angle);
+      l.y = p.y + reach * Math.sin(l.angle);
+    }
+  }
+
+  // Blood leaves the strongest wound of a body lying still about as fast as it bleeds: a pool
+  // the size of a dinner plate in ten seconds from a chest wound, still creeping a minute later.
   function updatePools(dt, zombieState, stride) {
     for (let z = 0; z < nzombie; z++) {
       const height = zombieState[stride * z + SF.height], speed = zombieState[stride * z + SF.speed];
@@ -501,17 +617,26 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
         if (w.bleed > bleed) { bleed = w.bleed; src = w; }
       }
       const ps = poolState[z];
-      if (!src || height > 0.5 || speed > 0.25) continue;
+      if (!src || height > 0.5 || speed > 0.6) continue;
       wounds.worldPoint(src, _p);
-      _p.z = 0.0025;
+      _p.z = 0;
       if (ps.slot < 0 || ps.center.distanceTo(_p) > 0.5) {
         ps.slot = z * POOLS_PER_ZOMBIE + (ps.k++ % POOLS_PER_ZOMBIE);
         ps.center.copy(_p);
-        ps.r = 0.05;
-        ps.angle = Math.random() * 6.28;
+        ps.area = 0.002;
+        ps.born = simTime;
+        ps.lobes.length = 0;
+        ps.spin = Math.random() * 6.28;
+        budLobe(ps);
+        ps.redraw = 0;
       }
-      ps.r = Math.min(0.9, ps.r + dt * 0.012 * total / (1 + 3 * ps.r));
-      pools.put(ps.slot, ps.center, SPLAT_UP, _w.set(Math.cos(ps.angle), Math.sin(ps.angle), 0), 2 * ps.r, 1.6 * ps.r, POOL);
+      ps.area = Math.min(1.2, ps.area + dt * 0.016 * total / (1 + 2 * ps.area));
+      while (ps.lobes.length < LOBES && ps.area > 0.003 * 2 ** ps.lobes.length) budLobe(ps);
+      layoutLobes(ps, dt);
+      ps.redraw -= dt;
+      if (ps.redraw > 0) continue;
+      ps.redraw = 0.1;
+      pools.put(ps.slot, ps.center, ps.lobes, ps.born);
     }
   }
 
@@ -559,17 +684,33 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       const flesh = shots.filter((s) => s.zombie >= 0);
       if (weapon === 'shotgun' && flesh.length > 2) {
         const c = flesh.reduce((acc, s) => acc.add(_v.set(...s.point)), new THREE.Vector3()).divideScalar(flesh.length);
-        spray(c, _d.set(...flesh[0].dir), { n: 40, speed: [2, 8], spread: 0.8, size: [0.003, 0.01], mistN: 120, mistSize: 0.08, mistSpeed: 3 });
+        spray(c, _d.set(...flesh[0].dir).negate(), { n: 20, speed: [1.5, 5], spread: 0.6, size: [0.002, 0.006], mistN: 30, mistSize: 0.05, mistSpeed: 2 });
       }
+    },
+
+    // The pool under zombie z: where, how big, how many lobes, how old in seconds.
+    pool(z) {
+      const ps = poolState[z];
+      return ps.slot < 0 ? null : { center: ps.center.toArray(), area: ps.area, lobes: ps.lobes.length, age: simTime - ps.born };
+    },
+    // How many splats have landed, and the tile rows of those that landed after the first since.
+    splatCount: () => stats.splats,
+    splatRows(since) {
+      const rows = [0, 0, 0, 0], n = Math.min(stats.splats - since, splats.cap);
+      for (let k = 1; k <= n; k++) rows[splats.tile.getY((splats.next - k + splats.cap) % splats.cap)]++;
+      return rows;
     },
 
     clearZombie(z) {
       wounds.clear(z);
       poolState[z].slot = -1;
+      for (let k = 0; k < POOLS_PER_ZOMBIE; k++) pools.hide(z * POOLS_PER_ZOMBIE + k);
     },
 
     update(dt, zombieState, stride) {
       const t0 = performance.now();
+      simTime += dt;
+      pools.setTime(simTime);
       flashLeft -= dt;
       if (flashLeft <= 0 && flash.visible) {
         flash.visible = false;
@@ -584,12 +725,18 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
         t.mesh.quaternion.setFromUnitVectors(Z, t.dir);
         t.mesh.scale.set(0.006, 0.006, Math.max(0.05, head - tail));
       }
+      const t1 = performance.now();
       drops.update(dt, land);
       mist.update(dt);
+      const t2 = performance.now();
       updateDrips(dt);
-      wounds.update(dt);
       if (zombieState) updatePools(dt, zombieState, stride);
-      stats.updateMs = performance.now() - t0;
+      const t3 = performance.now();
+      wounds.update(dt);
+      const t4 = performance.now();
+      stats.updateMs = t4 - t0;
+      // Where the frame's time went, for the cost check in test/gore.mjs.
+      Object.assign(stats.parts, { particles: t2 - t1, dripsPools: t3 - t2, wounds: t4 - t3, rest: t1 - t0 });
     },
   };
 }

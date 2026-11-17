@@ -4,7 +4,7 @@
 // usage: node scripts/build-body.mjs [base.obj]   (downloads the mesh when no path is given)
 import fs from 'fs';
 import path from 'path';
-import { bakeTextures, makeShader } from './bake-skin.mjs';
+import { bakeTextures, makeShader, makeRelief, makeHair } from './bake-skin.mjs';
 import { lodIndex } from './body-lod.mjs';
 
 const OUT = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'assets', 'visual');
@@ -205,6 +205,67 @@ function skinWeights(geo, S, lines, nb, smoothIters) {
 }
 
 const gauss = (d, sigma) => Math.exp(-((d / sigma) ** 2));
+const norm = (a) => scale(a, 1 / (Math.hypot(...a) || 1));
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const smoothstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+// Rodrigues rotation of p about the line through c along unit axis a.
+function rotateAbout(p, c, a, angle) {
+  const v = sub(p, c), cs = Math.cos(angle), sn = Math.sin(angle), d = dot(a, v);
+  return add(c, add(add(scale(v, cs), scale(cross(a, v), sn)), scale(a, d * (1 - cs))));
+}
+
+// Pushes the skin out by the relief the average mesh lacks on a wasted body (see relief in
+// bake-skin.mjs), then curls the fingers into a relaxed half fist, since MakeHuman's are splayed flat.
+function shapeLimbs(geo, J, skin, S) {
+  const n = geo.src.length, P = geo.pos, normals = vertexNormals(P, geo.tris, geo.src);
+  const hand = new Set(S.flatMap((s, k) => (s.name.startsWith('hand_') ? [k] : [])));
+  const at = (i) => [P[3 * i], P[3 * i + 1], P[3 * i + 2]];
+  const bump = makeRelief(J);
+  const offset = new Float32Array(n);
+  for (let i = 0; i < n; i++) if (geo.group[i] === 'body') offset[i] = bump(at(i));
+  for (const [s, side] of [['r', 'right'], ['l', 'left']]) {
+    const sign = side === 'right' ? -1 : 1, wr = J[`${s}-hand`];
+    const palm = norm(cross(sub(J[`${s}-finger-2-1`], J[`${s}-finger-5-1`]), sub(J[`${s}-finger-3-1`], wr)));
+    const palmN = dot(palm, [0, -sign, 0]) > 0 ? palm : scale(palm, -1);
+    // Each joint bends toward the palm, most at the middle joint, blended over a few millimeters
+    // so the knuckles round instead of folding.
+    const CURL = [0.38, 0.62, 0.42];
+    for (let f = 1; f <= 5; f++) {
+      const chain = [1, 2, 3, 4].map((k) => J[`${s}-finger-${f}-${k}`]);
+      const pts = [...chain, add(chain[3], scale(sub(chain[3], chain[2]), 0.7))];
+      const thumb = f === 1;
+      for (let i = 0; i < n; i++) {
+        if (geo.group[i] !== 'body' || !hand.has(skin.index[4 * i]) || Math.sign(P[3 * i + 1]) !== sign) continue;
+        const p = at(i);
+        let best = Infinity, other = Infinity;
+        for (let k = 0; k < 4; k++) best = Math.min(best, distToSegment(p, pts[k], pts[k + 1]));
+        if (best > 0.013) continue;
+        for (let g = 1; g <= 5; g++) {
+          if (g === f) continue;
+          for (let k = 1; k < 4; k++) other = Math.min(other, distToSegment(p, J[`${s}-finger-${g}-${k}`], J[`${s}-finger-${g}-${k + 1}`]));
+        }
+        if (other < best) continue;
+        // Distal joints first, each about its rest position; the proximal ones then carry them.
+        let q = p;
+        for (let k = 2; k >= 0; k--) {
+          const dir = norm(sub(pts[k + 1], pts[k]));
+          const w = smoothstep(-0.004, 0.006, dot(sub(p, pts[k]), dir));
+          if (w > 0) q = rotateAbout(q, pts[k], norm(cross(dir, palmN)), w * (thumb ? 0.45 : 1) * CURL[k]);
+        }
+        P.set(q, 3 * i);
+      }
+    }
+  }
+  // Copies of a vertex split by UV seams move together, along the shared normal.
+  const shared = new Map();
+  for (let i = 0; i < n; i++) shared.set(geo.src[i], [...(shared.get(geo.src[i]) ?? []), i]);
+  for (const ids of shared.values()) {
+    const o = ids.reduce((a, i) => a + offset[i], 0) / ids.length;
+    const p = [0, 1, 2].map((c) => P[3 * ids[0] + c] + o * normals[3 * ids[0] + c]);
+    for (const i of ids) P.set(p, 3 * i);
+  }
+}
 
 // Wastes the average adult toward a starved one (flat chest, sunken belly and cheeks), then pushes
 // clothed skin out along its normal so the clothes have thickness: loose trousers, a thin shirt.
@@ -265,6 +326,7 @@ const geo = buildGeometry(obj, ['body', 'helper-l-eye', 'helper-r-eye']);
 const nb = adjacency(geo);
 const skin = skinWeights(geo, S, assignLines(S, J), nb, 12);
 const restPos = Float32Array.from(geo.pos);
+shapeLimbs(geo, J, skin, S);
 const cloth = sculpt(geo, vertexNormals(geo.pos, geo.tris, geo.src), J, skin, nb, makeShader(J, S));
 const normals = vertexNormals(geo.pos, geo.tris, geo.src);
 
@@ -273,9 +335,11 @@ const LODS = [0.45, 0.2];
 const lods = LODS.map((keep) => lodIndex(geo.pos, geo.uv, geo.tris, (t) => geo.group[geo.tris[3 * t]] === 'body', keep));
 
 const n = geo.src.length;
-const parts = [geo.pos, normals, geo.uv, skin.index, skin.weight, cloth, geo.tris, ...lods];
+const hairAt = makeHair(J);
+const hair = Uint8Array.from({ length: n }, (_, i) => (geo.group[i] === 'body' ? Math.round(255 * hairAt([restPos[3 * i], restPos[3 * i + 1], restPos[3 * i + 2]])) : 0));
+const parts = [geo.pos, normals, geo.uv, skin.index, skin.weight, cloth, hair, geo.tris, ...lods];
 const bytes = parts.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength));
-bytes.splice(6, 0, Buffer.alloc((4 - (n % 4)) % 4));
+bytes.splice(7, 0, Buffer.alloc((4 - ((2 * n) % 4)) % 4));
 const bin = Buffer.concat(bytes);
 const eyes = { right: J['r-eye'], left: J['l-eye'] };
 fs.mkdirSync(OUT, { recursive: true });
@@ -286,7 +350,7 @@ fs.writeFileSync(path.join(OUT, 'body.json'), JSON.stringify({
   vertices: n,
   triangles: geo.tris.length / 3,
   lodTriangles: lods.map((l) => l.length / 3),
-  layout: ['position f32x3', 'normal f32x3', 'uv f32x2', 'skinIndex u8x4', 'skinWeight u8x4', 'cloth u8', 'pad to 4 bytes', 'index u32x3', 'lodIndex u32x3 per lodTriangles entry'],
+  layout: ['position f32x3', 'normal f32x3', 'uv f32x2', 'skinIndex u8x4', 'skinWeight u8x4', 'cloth u8', 'hair cover u8', 'pad to 4 bytes', 'index u32x3', 'lodIndex u32x3 per lodTriangles entry'],
   segments: S.map(({ name, from, to, roll }) => ({ name, from, to, roll })),
   joints: J,
   eyes,

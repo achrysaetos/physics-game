@@ -1,8 +1,9 @@
 // Browser checks for wound ballistics on the live page with 20 zombies: hits come back with wound
 // data, wounds bleed from where the segment is now, misses leave marks, effects stay inside their
 // pools, the skinned mesh follows the physics bodies through a fall, a wound stays put on the
-// moving mesh, blood runs across segments, and what the effects and skinning cost per frame while
-// all 20 are being shot.
+// moving mesh, blood runs across segments, the shirt soaks and the hands that clutch the wound
+// come away bloody, a pool spreads under a downed body, spatter lands in shapes that show its
+// direction, and what the effects and skinning cost per frame while all 20 are being shot.
 // usage: NODE_PATH=$(npm root -g) node test/gore.mjs
 import { createRequire } from 'module';
 import { spawn } from 'child_process';
@@ -33,15 +34,16 @@ try {
 
   // Samples each animation frame's interval and the effects' own update time.
   const sample = (ms) => page.evaluate((dur) => new Promise((resolve) => {
-    const frames = [], gore = [];
+    const frames = [], gore = [], parts = [];
     let last = performance.now();
     const t0 = last;
     const tick = (now) => {
       frames.push(now - last);
       gore.push(window.__dw.gore().stats.updateMs + window.__dw.bodies().stats.updateMs);
+      parts.push({ ...window.__dw.gore().stats.parts, skinning: window.__dw.bodies().stats.updateMs });
       last = now;
       if (now - t0 < dur) requestAnimationFrame(tick);
-      else resolve({ frames, gore });
+      else resolve({ frames, gore, parts });
     };
     requestAnimationFrame(tick);
   }), ms);
@@ -52,10 +54,19 @@ try {
 
   {
     // Straight down beside the player's feet, before the horde closes in and blocks the floor.
-    const before = await page.evaluate(() => window.__dw.gore().stats.holes);
-    await page.evaluate(() => window.__dw.shoot('pistol', [0.25, -0.25, -1]));
-    const ok = await page.waitForFunction((n) => window.__dw.gore().stats.holes > n, before, { timeout: 5000 }).then(() => true, () => false);
-    check('misses leave a mark', ok, ok ? 'floor shot left a bullet hole and a dust puff' : 'no hole after a floor shot');
+    // Counted in frames, not wall time: the first frames compile shaders and take seconds on a loaded machine.
+    const { frames, ms } = await page.evaluate(async () => {
+      const before = window.__dw.gore().stats.holes, t0 = performance.now();
+      window.__dw.shoot('pistol', [0.25, -0.25, -1]);
+      let n = 0;
+      while (window.__dw.gore().stats.holes <= before && n < 10 && performance.now() - t0 < 60000) {
+        await new Promise((r) => requestAnimationFrame(r));
+        n++;
+      }
+      return { frames: window.__dw.gore().stats.holes > before ? n : null, ms: performance.now() - t0 };
+    });
+    check('misses leave a mark', frames != null && frames <= 5,
+      frames != null ? `floor shot left a bullet hole and a dust puff after ${frames} frames, ${ms.toFixed(0)} ms (need <= 5 frames)` : `no hole ${ms.toFixed(0)} ms after a floor shot`);
   }
 
   await page.waitForTimeout(1500);
@@ -74,30 +85,39 @@ try {
 
   {
     // Drips must leave the wound where the torso is now, not where it was when shot or last frame.
+    // Drops let go from where blood ran to (flag 2: a fingertip, an elbow) are not the wound's.
     // Drops born this frame with a drip's low speed are drips; their distance to the chest's bone is checked every
     // frame from 1 s after the shot, until a dozen have been seen and the chest has moved 40 cm.
     await page.waitForTimeout(1000);
     const drift = await page.evaluate(() => new Promise((resolve) => {
       const B = window.__dw.bodies(), chest = B.zombies[0].bones[B.segments.indexOf('torso')].matrixWorld;
       const at = () => [chest.elements[12], chest.elements[13]];
-      const start = at(), near = [], t0 = performance.now();
+      const W = window.__dw.wounds(), V = B.zombies[0].bones[0].position.constructor, q = new V();
+      // For a drip far from the chest, the nearest live wound and whose it is, so a failure says where the drip came from.
+      const source = (x, y, z) => W.wounds.filter((w) => w.active)
+        .map((w) => (W.worldPoint(w, q), { z: w.z, kind: w.kind, d: Math.hypot(q.x - x, q.y - y, q.z - z) }))
+        .sort((a, b) => a.d - b.d)[0];
+      const start = at(), near = [], strays = [], t0 = performance.now();
       let moved = 0;
       const tick = (now) => {
         const d = window.__dw.gore().drops, [x, y] = at();
         moved = Math.max(moved, Math.hypot(x - start[0], y - start[1]));
         for (let i = 0; i < d.n; i++) {
           const speed = Math.hypot(d.v[3 * i], d.v[3 * i + 1]);
-          if (d.flags[i] & 1 && d.age[i] === 0 && speed < 0.3) near.push(Math.hypot(d.p[3 * i] - x, d.p[3 * i + 1] - y));
+          if ((d.flags[i] & 3) !== 1 || d.age[i] !== 0 || speed >= 0.3) continue;
+          const r = Math.hypot(d.p[3 * i] - x, d.p[3 * i + 1] - y);
+          near.push(r);
+          if (r > 0.25 && strays.length < 3) strays.push(source(d.p[3 * i], d.p[3 * i + 1], d.p[3 * i + 2]));
         }
-        if ((now - t0 < 4000 || near.length < 12 || moved < 0.4) && now - t0 < 20000) requestAnimationFrame(tick);
-        else resolve({ moved, near });
+        if ((now - t0 < 4000 || near.length < 12 || moved < 0.4) && now - t0 < 45000) requestAnimationFrame(tick);
+        else resolve({ moved, near, strays });
       };
       requestAnimationFrame(tick);
     }));
     const moved = drift.moved;
     const far = drift.near.filter((r) => r > 0.25).length;
     check('wounds ride the body', moved > 0.4 && drift.near.length >= 5 && far === 0,
-      `chest moved ${fmt(moved)} m; ${drift.near.length} fresh drips seen, ${far} more than 0.25 m from the chest (farthest ${fmt(Math.max(...drift.near))} m)`);
+      `chest moved ${fmt(moved)} m; ${drift.near.length} fresh drips seen, ${far} more than 0.25 m from the chest (farthest ${fmt(Math.max(...drift.near))} m)${far ? `; nearest live wounds to the first far ones ${JSON.stringify(drift.strays.map((w) => w && { ...w, d: +w.d.toFixed(2) }))}` : ''}`);
   }
 
   // Sustained fire for 20 s, so the slow software renderer still gives the percentiles enough frames:
@@ -110,8 +130,43 @@ try {
       window.__dw.shootBody(parts[Math.floor(Math.random() * parts.length)], k++ % 4 === 3 ? 'shotgun' : 'pistol', z);
     }, 150);
   });
+  // V8's sampling profiler runs alongside, so each frame's effect cost can also be read as CPU
+  // time: a sample is taken only while the main thread runs, so time the thread spends
+  // descheduled by other processes (or by the software renderer's own threads) is not counted,
+  // as it is in the wall-clock times.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Profiler.enable');
+  await cdp.send('Profiler.setSamplingInterval', { interval: 50 });
+  await cdp.send('Profiler.start');
   const firing = await sample(20000);
+  const { profile } = await cdp.send('Profiler.stop');
   await page.evaluate(() => clearInterval(window.__fire));
+  const cpuFrames = (() => {
+    const byId = new Map(profile.nodes.map((n) => [n.id, n])), parent = new Map();
+    for (const n of profile.nodes) for (const c of n.children ?? []) parent.set(c, n.id);
+    const isRoot = (n) => n.callFrame.functionName === 'update' && /\/src\/(gore|zombies)\.js/.test(n.callFrame.url);
+    const inside = new Map();
+    const within = (id) => {
+      if (inside.has(id)) return inside.get(id);
+      const n = byId.get(id), p = parent.get(id);
+      const v = isRoot(n) || (p != null && within(p));
+      inside.set(id, v);
+      return v;
+    };
+    // Effect samples grouped into frames: frames are hundreds of ms apart here.
+    const frames = [];
+    let t = profile.startTime, last = -Infinity;
+    profile.samples.forEach((id, k) => {
+      t += profile.timeDeltas[k];
+      if (!within(id)) return;
+      if (t - last > 50000) frames.push(0);
+      frames[frames.length - 1] += 1;
+      last = t;
+    });
+    // The sampling interval actually achieved, in ms: the median gap between samples.
+    const gaps = [...profile.timeDeltas].sort((a, b) => a - b), dt = gaps[Math.floor(gaps.length / 2)] / 1000;
+    return frames.map((n) => n * dt);
+  })();
   const after = await page.evaluate(() => {
     const g = window.__dw.gore();
     return { children: g.viewmodel.parent.parent.children.length, drops: g.drops.n, dropCap: g.drops.cap, mist: g.mist.n, mistCap: g.mist.cap, ...g.stats };
@@ -119,12 +174,16 @@ try {
   check('pools hold', after.children === children && after.drops <= after.dropCap && after.mist <= after.mistCap,
     `scene objects ${children} -> ${after.children}; live drops ${after.drops}/${after.dropCap}, mist ${after.mist}/${after.mistCap}; ${after.wounds} wounds, ${after.splats} splats, ${after.holes} holes so far`);
 
-  const g = summary(firing.gore), fi = summary(firing.frames), fd = summary(idle.frames);
+  const g = summary(firing.gore), fi = summary(firing.frames), fd = summary(idle.frames), cpu = summary(cpuFrames);
   // Wall-clock times, so other processes taking this core inflate the tail; the load average says
   // how busy the machine was while measuring.
   const load = os.loadavg()[0];
-  check('effects affordable', g.mean < 3 && g.p50 < 3,
-    `effects and skinning ${fmt(g.mean)} ms mean, ${fmt(g.p50)} ms median, ${fmt(g.p95)} ms p95, ${fmt(g.max)} ms max per frame under fire, load average ${fmt(load, 1)} on ${os.cpus().length} cores (need mean and median < 3 ms)`);
+  check('effects affordable', cpu.p95 < 3 && cpu.mean < 3 && g.p50 < 3,
+    `effects and skinning ${fmt(cpu.mean)} ms mean, ${fmt(cpu.p50)} ms median, ${fmt(cpu.p95)} ms p95, ${fmt(cpu.max)} ms max of main-thread CPU per frame under fire over ${cpuFrames.length} frames (need mean and p95 < 3 ms); wall clock ${fmt(g.mean)} ms mean, ${fmt(g.p50)} ms median, ${fmt(g.p95)} ms p95, ${fmt(g.max)} ms max with load average ${fmt(load, 1)} on ${os.cpus().length} cores (need median < 3 ms)`);
+  {
+    const names = Object.keys(firing.parts[0] ?? {});
+    console.log(`INFO  per part under fire, mean / p95 ms: ${names.map((n) => { const x = summary(firing.parts.map((p) => p[n] ?? 0)); return `${n} ${fmt(x.mean)} / ${fmt(x.p95)}`; }).join(', ')}`);
+  }
   console.log(`INFO  frame interval idle ${fmt(fd.mean, 1)} ms mean (p95 ${fmt(fd.p95, 1)}), under fire ${fmt(fi.mean, 1)} ms mean (p95 ${fmt(fi.p95, 1)}); software rendering, so these are upper bounds`);
 
   // The rest of the checks stop the clock and step it with the page's film hook, so they see every
@@ -263,6 +322,40 @@ try {
       `${marked.join(' and ')} wounds over 6 s as the body moved ${fmt(end.moved)} m: ${fmt(100 * drift, 1)} cm from where their segment carried them, decal patches within ${fmt(100 * decal, 1)} cm, blood under them at alpha ${end.alpha.map((a) => fmt(a)).join(', ')} (need < 2 cm, < 2 cm, > 0.5)`);
   }
   {
+    // Six seconds after the pistol hit: the shirt has soaked through well beyond the hole, and the
+    // hand that went to the wound came away bloody. Both read from the rendered blood layer.
+    const r = await page.evaluate(async () => {
+      const W = window.__dw.wounds(), S = W.surface, segs = window.__dw.bodies().segments;
+      const entry = W.wounds.find((w) => w.active && w.z === 0 && w.kind === 'entry');
+      const near = (p) => {
+        let best = 0, bd = Infinity;
+        for (let t = 0; t < S.nt; t++) {
+          const d = (S.triCenter[3 * t] - p.x) ** 2 + (S.triCenter[3 * t + 1] - p.y) ** 2 + (S.triCenter[3 * t + 2] - p.z) ** 2;
+          if (d < bd) { bd = d; best = t; }
+        }
+        return best;
+      };
+      const ring = [];
+      for (let k = 0; k < 8; k++) {
+        const a = (k / 8) * 2 * Math.PI;
+        const p = entry.bind.clone().addScaledVector(entry.T1, 0.05 * Math.cos(a)).addScaledVector(entry.T2, 0.05 * Math.sin(a));
+        const t = near(p);
+        ring.push(await window.__alphaAt(0, W.locate(0, t, p, p.clone()).uv));
+      }
+      const hands = segs.flatMap((n, k) => (n.startsWith('hand_') ? [k] : []));
+      let hand = 0, sampled = 0;
+      for (let v = 0; v < S.nv && sampled < 400; v += 3) {
+        if (!hands.includes(S.skinIndex[4 * v]) || S.skinWeight[4 * v] < 200) continue;
+        sampled++;
+        hand = Math.max(hand, await window.__alphaAt(0, [S.uv[2 * v], S.uv[2 * v + 1]]));
+      }
+      return { ring, cloth: entry.cloth, touched: W.wounds.filter((w) => w.z === 0).reduce((n, w) => n + (w.touched ?? 0), 0), hand, sampled };
+    });
+    const soaked = r.ring.filter((a) => a > 0.5).length;
+    check('shirt soaks and hands bleed', r.cloth && soaked >= 6 && r.touched > 0 && r.hand > 0.3,
+      `${soaked} of 8 points on the shirt 5 cm from the entry hole stained at alpha > 0.5 (${r.ring.map((a) => fmt(a)).join(' ')}); a hand touched a wound on ${r.touched} checks and the bloodiest of ${r.sampled} hand points is at alpha ${fmt(r.hand)} (need >= 6, > 0, > 0.3)`);
+  }
+  {
     const run = await page.evaluate(async () => {
       const W = window.__dw.wounds(), S = W.surface, segs = window.__dw.bodies().segments;
       const exit = W.wounds.find((w) => w.active && w.z === 0 && w.kind === 'exit');
@@ -301,6 +394,46 @@ try {
     }
     check('skin follows the bodies in a fall', low < 0.5 && worst.err < 0.02 && neck > 5 && clav > 0.5,
       `three shotgun blasts dropped the pelvis to ${fmt(low)} m, turned the head ${fmt(neck, 0)} deg on the neck and moved a shoulder ${fmt(clav, 1)} cm on its clavicle; worst joint ring ${fmt(100 * worst.err, 1)} cm from where its two bodies carry it (${worst.name}) over 2.5 s (need < 2 cm, neck > 5 deg, clavicle > 0.5 cm)`);
+  }
+  {
+    // Twenty seconds more on the ground: a pool has spread out from under the body in lobes and
+    // shows from above as a red area of about the size the pool says it is.
+    for (let k = 0; k < 20; k++) await film(1000);
+    const pool = await page.evaluate(() => window.__dw.gore().pool(0));
+    let red = 0;
+    if (pool) {
+      await page.evaluate((c) => { window.__dw.view = { follow: false, eye: [c[0], c[1] + 0.01, 2.5], look: [c[0], c[1], 0] }; }, pool.center);
+      await film(0);
+      const shot = await page.screenshot({ type: 'png' });
+      red = await page.evaluate(async (b64) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${b64}`;
+        await img.decode();
+        const c = document.createElement('canvas');
+        c.width = img.width; c.height = img.height;
+        const g = c.getContext('2d');
+        g.drawImage(img, 0, 0);
+        const d = g.getImageData(0, 0, c.width, c.height).data;
+        let n = 0;
+        for (let i = 0; i < d.length; i += 4) if (d[i] > 25 && d[i] > 2.2 * d[i + 1] && d[i] > 2.2 * d[i + 2]) n++;
+        // The view's footprint on the ground at 2.5 m, 75 degrees vertical field of view.
+        const h = 2 * 2.5 * Math.tan((37.5 * Math.PI) / 180);
+        return (n / (c.width * c.height)) * h * h * (c.width / c.height);
+      }, shot.toString('base64'));
+      await page.evaluate(() => { window.__dw.view = null; });
+    }
+    check('blood pools under the body', pool && pool.lobes >= 4 && pool.area > 0.05 && red > 0.5 * pool.area,
+      pool ? `pool of ${fmt(pool.area, 3)} m2 in ${pool.lobes} lobes after ${fmt(pool.age, 0)} s; ${fmt(red, 3)} m2 of red seen from above, body included (need >= 4 lobes, > 0.05 m2, red > half the pool)` : 'no pool');
+    // A fresh pistol hit on a zombie standing clear of the pool: what its spray leaves.
+    await page.evaluate(() => { window.__dw.respawn(4, -2, Math.PI, 1); });
+    await film(800);
+    const since = await page.evaluate(() => window.__dw.gore().splatCount());
+    await page.evaluate(() => window.__dw.shootBody('torso', 'pistol', 1, [0, 0, -0.1]));
+    for (let k = 0; k < 4; k++) await film(250);
+    const rows = await page.evaluate((n) => window.__dw.gore().splatRows(n), since);
+    const total = rows.reduce((a, b) => a + b, 0), shaped = (rows[1] + rows[2]) / Math.max(1, total);
+    check('spatter has direction', total > 20 && shaped > 0.25 && rows[0] > 0,
+      `a pistol hit's spray left ${total} splats in a second: ${rows[0]} round, ${rows[1]} oval, ${rows[2]} streaks, ${rows[3]} specks (need > 20, a quarter or more oval or streaked, some round)`);
   }
 } finally {
   await browser.close();

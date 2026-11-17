@@ -13,7 +13,7 @@ const HEAD_RAISE = 0.035;
 const GIRTH = {
   pelvis: [0.92, 0.9], waist_lower: [0.86, 0.78], torso: [0.97, 0.86], head: [0.97, 0.97],
   thigh: [0.82, 0.82], shin: [0.82, 0.82], foot: [0.95, 0.95],
-  upper_arm: [0.82, 0.82], lower_arm: [0.85, 0.85], hand: [0.95, 0.95],
+  upper_arm: [0.9, 0.9], lower_arm: [0.92, 0.92], hand: [0.95, 0.95],
 };
 const PARENT = {
   waist_lower: 'pelvis', torso: 'waist_lower', head: 'torso',
@@ -146,8 +146,8 @@ export async function loadBodyAsset(base) {
   return {
     meta,
     position: take(Float32Array, 3 * n), normal: take(Float32Array, 3 * n), uv: take(Float32Array, 2 * n),
-    skinIndex: take(Uint8Array, 4 * n), skinWeight: take(Uint8Array, 4 * n), cloth: take(Uint8Array, n),
-    index: (o += (4 - (n % 4)) % 4, take(Uint32Array, 3 * t)),
+    skinIndex: take(Uint8Array, 4 * n), skinWeight: take(Uint8Array, 4 * n), cloth: take(Uint8Array, n), hair: take(Uint8Array, n),
+    index: (o += (4 - ((2 * n) % 4)) % 4, take(Uint32Array, 3 * t)),
     lods: meta.lodTriangles.map((n) => take(Uint32Array, 3 * n)),
   };
 }

@@ -22,10 +22,14 @@ npm run bench        # Node and headless Chromium per-step cost; rewrites docs/m
 npm run screenshot   # headless Chromium screenshot to docs/m1-screenshot.png
 NODE_PATH=$(npm root -g) node test/gore.mjs        # wound ballistics checks and effect cost, 20 zombies
 NODE_PATH=$(npm root -g) node test/filmstrip.mjs torso shotgun out.png 4 1 side
+NODE_PATH=$(npm root -g) node test/stills.mjs out.png 'film:1200;shoot:chest:pistol;film:3000;snap:player,chest'
+NODE_PATH=$(npm root -g) node test/neckclip.mjs    # how close the chin comes to the chest as the neck bends
 ```
 
 `test/filmstrip.mjs` steps the live page by exact sim time, so frames land where they are asked for
-however slowly headless Chromium renders. `docs/visceral/` holds the filmstrips of the wound effects.
+however slowly headless Chromium renders. `test/stills.mjs` takes stills from named cameras at
+scripted moments (`SCREEN=1920x1080` keeps the middle 640x480 at one pixel per pixel, to judge size
+on a real screen). `docs/visceral/` holds the filmstrips of the wound effects.
 
 `npm run bench` and `npm run screenshot` use the globally installed `playwright` package.
 
@@ -40,14 +44,18 @@ however slowly headless Chromium renders. `docs/visceral/` holds the filmstrips 
   `src/main.js` renders and handles input.
 - `src/body.js` fits the skinned body asset to the humanoid's rest pose by body name, and
   `src/zombies.js` drives one bone per MuJoCo body from the physics pose, with three levels of detail.
-- `src/gore.js` is the wound ballistics: pooled blood and dust particles, splats on floor and walls,
-  pools under bodies that lie still, muzzle flash and tracers. `src/wounds.js` puts wounds on the
-  skinned body: a decal per wound (a dark cavity with a normal-mapped rim, or a torn exit) and stains,
-  runs and cloth soak painted into one blood layer per zombie over the whole UV atlas
-  (`src/bloodlayer.js`). `src/mist.js` is the aerosol. `src/sfx.js` synthesizes the gunshots and the
+- `src/hair.js` grows the short crop as skinned fur shells over the scalp.
+- `src/gore.js` is the wound ballistics: pooled blood and dust particles, splats on floor and walls
+  shaped by the angle they land at, muzzle flash and tracers. `src/pools.js` draws the pools under
+  bodies that lie still: lobes that bud outward, a glossy meniscus and a coagulating rim.
+  `src/wounds.js` puts wounds on the skinned body: a decal per wound (a dark cavity with a
+  normal-mapped rim, or a torn exit), and stains, runs, cloth soak and blood on the hands that press
+  a wound, painted into one blood layer per zombie over the whole UV atlas (`src/bloodlayer.js`).
+  `src/mist.js` is the aerosol. `src/sfx.js` synthesizes the gunshots and the
   flesh and hard-surface impacts.
-- `scripts/build-body.mjs` builds `assets/visual/body.*` from the MakeHuman base mesh and runs
-  `scripts/bake-skin.mjs` for the skin and clothes textures; `scripts/bake-wounds.mjs` draws the wound
+- `scripts/build-body.mjs` builds `assets/visual/body.*` from the MakeHuman base mesh (muscle and
+  bone relief, fingers curled into a relaxed half fist, hair cover per vertex) and runs
+  `scripts/bake-skin.mjs` for the skin, hair line, brows and clothes textures; `scripts/bake-wounds.mjs` draws the wound
   decal atlas. `node test/gore.mjs` checks the wound effects, the skinning and their cost with 20
   zombies; `node test/filmstrip.mjs` films a shot.
 - `assets/humanoid.xml` is MuJoCo's humanoid (Apache-2.0, see `assets/LICENSE.mujoco`), used as the

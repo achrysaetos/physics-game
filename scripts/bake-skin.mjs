@@ -44,6 +44,105 @@ const ridge = (p, f) => 1 - Math.abs(noise(p[0] * f, p[1] * f, p[2] * f));
 const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const mix3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
 
+const v = {
+  sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+  add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+  scale: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  len: (a) => Math.hypot(a[0], a[1], a[2]),
+};
+v.cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+v.norm = (a) => v.scale(a, 1 / (v.len(a) || 1));
+v.perp = (a, axis) => v.norm(v.sub(a, v.scale(axis, v.dot(a, axis))));
+const gauss = (d, sigma) => Math.exp(-((d / sigma) ** 2));
+
+// How far the skin of a wasted but sinewy body stands out from MakeHuman's average mesh at p,
+// in meters along the normal: deltoid, biceps, triceps and forearm bellies over a thin wrist, a
+// knobbed elbow with a crease in front, knuckles, a brow ridge and cheekbones. The build moves the
+// mesh by it and the bake puts the same shape, sharpened, into the normal map.
+export function makeRelief(J) {
+  const arms = [['r', -1], ['l', 1]].map(([s, sign]) => {
+    const sh = J[`${s}-shoulder`], el = J[`${s}-elbow`], wr = J[`${s}-hand`];
+    const ua = v.norm(v.sub(el, sh)), fa = v.norm(v.sub(wr, el));
+    const palm = v.norm(v.cross(v.sub(J[`${s}-finger-2-1`], J[`${s}-finger-5-1`]), v.sub(J[`${s}-finger-3-1`], wr)));
+    return {
+      sign, sh, el, wr,
+      front: v.perp([1, 0, 0], ua), out: v.perp([0, sign, 0], ua),
+      thumb: v.perp(v.sub(J[`${s}-finger-2-1`], J[`${s}-finger-5-1`]), fa),
+      back: v.perp(v.sub(el, v.scale(v.add(sh, wr), 0.5)), ua),
+      knuckles: [2, 3, 4, 5].map((f) => J[`${s}-finger-${f}-1`]),
+      backOfHand: v.dot(palm, [0, -sign, 0]) > 0 ? v.scale(palm, -1) : palm,
+    };
+  });
+  // Position along a bone (0 at a, 1 at b), distance from its axis and the unit direction out.
+  const radial = (p, a, b) => {
+    const ab = v.sub(b, a), t = v.dot(v.sub(p, a), ab) / v.dot(ab, ab);
+    const d = v.sub(p, v.add(a, v.scale(ab, t)));
+    return { t, d: v.len(d), r: v.norm(d) };
+  };
+  const step = (a, b, x) => smooth(a, b, x);
+  return function relief(p) {
+    return 1.35 * shape(p);
+  };
+  function shape(p) {
+    let o = 0;
+    for (const A of arms) {
+      if (Math.sign(p[1]) !== A.sign) continue;
+      const u = radial(p, A.sh, A.el);
+      const wu = step(-0.15, 0, u.t) * (1 - step(0.95, 1.08, u.t)) * step(0.075, 0.05, u.d);
+      if (wu > 0) {
+        const delt = 0.008 * gauss(u.t - 0.1, 0.17) * Math.max(0, 0.35 + 0.65 * v.dot(u.r, A.out));
+        const bic = 0.0075 * gauss(u.t - 0.55, 0.22) * Math.max(0, v.dot(u.r, A.front)) ** 1.5;
+        const tri = 0.006 * gauss(u.t - 0.38, 0.24) * Math.max(0, -v.dot(u.r, A.front)) ** 1.5;
+        // The groove between deltoid and biceps, and the flat sides above the elbow.
+        const groove = -0.0018 * gauss(u.t - 0.3, 0.06) * Math.max(0, v.dot(u.r, A.out));
+        const flat = -0.002 * step(0.78, 1, u.t) * Math.abs(v.dot(u.r, A.out));
+        o += wu * (delt + bic + tri + groove + flat);
+      }
+      const f = radial(p, A.el, A.wr);
+      const wf = step(-0.08, 0.06, f.t) * (1 - step(1.0, 1.1, f.t)) * step(0.06, 0.04, f.d);
+      if (wf > 0) {
+        const belly = 0.0085 * gauss(f.t - 0.22, 0.22) * (0.6 + 0.4 * v.dot(f.r, A.thumb));
+        const wrist = -0.003 * step(0.55, 0.95, f.t);
+        // Tendons on the inside of the wrist.
+        const tendon = 0.0008 * step(0.6, 0.85, f.t) * Math.max(0, Math.cos(9 * Math.atan2(v.dot(f.r, A.thumb), v.dot(f.r, A.front))));
+        o += wf * (belly + wrist + tendon);
+      }
+      o += 0.0055 * gauss(v.len(v.sub(p, v.add(A.el, v.scale(A.back, 0.024)))), 0.013);
+      o -= 0.0025 * gauss(v.len(v.sub(p, v.add(A.el, v.scale(A.back, -0.028)))), 0.011);
+      for (const k of A.knuckles) o += 0.0024 * gauss(v.len(v.sub(p, v.add(k, v.scale(A.backOfHand, 0.004)))), 0.0065);
+    }
+    if (p[2] > J.neck[2] + 0.06) {
+      for (const e of [J['r-eye'], J['l-eye']]) {
+        const ys = Math.sign(e[1]);
+        o += 0.0035 * gauss(Math.hypot((p[0] - e[0] - 0.035) * 1.2, (p[1] - e[1] - ys * 0.004) * 0.55, p[2] - e[2] - 0.021), 0.012);
+        o += 0.0028 * gauss(Math.hypot(p[0] - e[0] - 0.02, p[1] - e[1] - ys * 0.026, p[2] - e[2] + 0.03), 0.014);
+      }
+    }
+    return o;
+  };
+}
+
+// How densely hair covers the scalp at p, 0 to 1: a short crop whose hairline sits high on the
+// forehead, recedes at the temples, runs above the ears and drops to the nape, thinned in patches.
+export function makeHair(J) {
+  const eyeZ = J['r-eye'][2], cx = J.neck[0] + 0.01, top = J['head-2'][2];
+  // Hairline height above the eyes by angle from the front: [angle, height].
+  const LINE = [[0, 0.068], [0.55, 0.08], [0.9, 0.06], [1.45, 0.015], [1.9, -0.01], [2.4, -0.05], [Math.PI, -0.065]];
+  return function hair(p) {
+    if (p[2] < J.neck[2] + 0.04) return 0;
+    const phi = Math.abs(Math.atan2(p[1], p[0] - cx));
+    let k = 0;
+    while (k < LINE.length - 2 && phi > LINE[k + 1][0]) k++;
+    const [a0, h0] = LINE[k], [a1, h1] = LINE[k + 1];
+    const u = smooth(0, 1, (phi - a0) / (a1 - a0));
+    const line = eyeZ + h0 + (h1 - h0) * u + 0.004 * noise(p[0] * 90, p[1] * 90, p[2] * 90);
+    const cover = smooth(-0.003, 0.009, p[2] - line);
+    const patch = smooth(0.22, 0.42, fbm(p, 13, 2)) * smooth(top - 0.09, top - 0.03, p[2]);
+    return cover * (1 - 0.75 * patch);
+  };
+}
+
 // Rasterizes every triangle into UV space: per texel the mesh position, normal, dominant segment
 // and source group.
 function rasterize(geo, normals, skin) {
@@ -103,6 +202,7 @@ function dilate(img, channels, mask, passes) {
 // 0-255), roughness, whether cloth covers it, and a height for the normal map. The build uses the
 // same answer per vertex to give the clothes their thickness.
 export function makeShader(J, S) {
+  const relief = makeRelief(J), hair = makeHair(J);
   const along = (k, p) => {
     const s = S[k], a = s.from, b = s.to;
     const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], l2 = ab[0] ** 2 + ab[1] ** 2 + ab[2] ** 2;
@@ -134,10 +234,18 @@ export function makeShader(J, S) {
     return { col, rough: 0.95, cloth: 1, hgt: 0.45 * fbm([p[0], p[1], p[2] * 3], 22, 3) + 0.08 * noise(p[0] * 900, p[1] * 900, p[2] * 300) };
   }
 
+  // How far along the upper arm the torn sleeve ends.
+  const sleeveEnd = (p) => (Math.sign(p[1]) < 0 ? 0.16 : 0.42) + 0.07 * fbm(p, 25, 2);
+
   function shirt(p, name, t) {
-    const h = p[2], side = Math.sign(p[1]) || 1;
+    const h = p[2];
+    let hem = 1, folds = 0;
     if (name.startsWith('upper_arm')) {
-      if (t > (side < 0 ? 0.16 : 0.42) + 0.07 * fbm(p, 25, 2)) return null;
+      const left = sleeveEnd(p) - t;
+      if (left < 0) return null;
+      // A rolled, grimy hem, and creases ringing the sleeve that bunch toward the armpit.
+      hem = smooth(0, 0.05, left);
+      folds = Math.max(0, Math.sin(2 * Math.PI * (t * 9 + 1.5 * fbm(p, 12, 2)))) ** 3 * (0.4 + 0.6 * smooth(0.2, -0.05, t));
     } else if (!(name === 'torso' || name === 'waist_lower' || name === 'pelvis')) {
       return null;
     }
@@ -149,12 +257,17 @@ export function makeShader(J, S) {
     const rip2 = Math.hypot((p[2] - (waistZ + 0.22)) / 0.075, (p[1] - 0.07) / 0.03) + 0.9 * fbm(p, 23, 3) + 0.3 * fbm(p, 61, 2);
     if (rip2 < 1 && p[0] < J['spine-2'][0]) return null;
     let col = mix3([200, 196, 184], [164, 154, 132], smooth(-0.2, 0.4, fbm(p, 5, 4)));
-    col = mix3(col, [118, 104, 82], 0.75 * smooth(0.1, 0.5, fbm([p[0] + 9, p[1], p[2]], 4, 3)));
+    col = mix3(col, [128, 116, 96], 0.4 * smooth(0.1, 0.5, fbm([p[0] + 9, p[1], p[2]], 4, 3)));
     const pit = Math.min(...[J['r-shoulder'], J['l-shoulder']].map((s) => Math.hypot(p[1] - 0.75 * s[1], p[2] - s[2] + 0.1)));
     col = mix3(col, [170, 150, 96], 0.5 * smooth(0.12, 0.04, pit));
     const fray = Math.min(rip - 1, rip2 - 1);
     col = mix3(col, [96, 88, 76], 0.6 * smooth(0.12, 0, fray));
-    return { col, rough: 0.9, cloth: 1, hgt: 0.25 * fbm([p[0] * 1.5, p[1] * 2, p[2]], 14, 3) + 0.06 * noise(p[0] * 1000, p[1] * 1000, p[2] * 1000) };
+    col = mix3(col, [112, 102, 86], 0.55 * (1 - hem));
+    col = col.map((c) => c * (1 - 0.18 * folds));
+    return {
+      col, rough: 0.9, cloth: 1,
+      hgt: 0.25 * fbm([p[0] * 1.5, p[1] * 2, p[2]], 14, 3) + 0.06 * noise(p[0] * 1000, p[1] * 1000, p[2] * 1000) + 0.5 * (1 - hem) * hem * 4 - 0.6 * folds,
+    };
   }
 
   return function shade(p, sk, group) {
@@ -173,7 +286,12 @@ export function makeShader(J, S) {
     const veins = smooth(0.9, 0.975, ridge(p, 26) * (0.6 + 0.4 * ridge(p, 61)));
     col = mix3(col, [92, 100, 118], 0.6 * veins * smooth(0.0, 0.3, fbm(p, 5, 2) + 0.15));
     col = mix3(col, [112, 84, 96], 0.6 * smooth(0.25, 0.5, fbm([p[0] + 3, p[1], p[2]], 4, 3)));
-    let rough = 0.5 + 0.1 * mottle, hgt = 0.15 * veins;
+    const rel = relief(p);
+    let rough = 0.5 + 0.1 * mottle, hgt = 0.15 * veins + 110 * rel;
+    // Skin in the shadow of the sleeve's lip, and grime rubbed onto it.
+    if (name.startsWith('upper_arm')) col = mix3(col, [84, 80, 66], 0.5 * smooth(0.06, 0, t - sleeveEnd(p)));
+    // Bony points and bellies catch light and dirt sits in the creases.
+    col = col.map((c) => c * (1 + Math.max(-0.35, Math.min(0.15, 22 * rel))));
 
     if (name === 'head') {
       const face = p[0] > J.neck[0] + 0.03 && h < eyeZ + 0.06;
@@ -186,16 +304,18 @@ export function makeShader(J, S) {
         col = mix3(col, [112, 86, 90], smooth(1.3, 0.7, lip));
         if (h < mouthZ + 0.022 && h > mouthZ - 0.07) col = mix3(col, [104, 96, 86], 0.35 * smooth(0, 0.3, fbm(p, 60, 2) + 0.2));
       }
-      // A short, thinning crop: dense above a hairline that recedes at the temples, patchy on top.
-      const temple = 0.25 * Math.max(0, Math.abs(p[1]) - 0.02);
-      const hairline = face ? eyeZ + 0.065 + temple : J.neck[2] + 0.075 + 0.03 * Math.max(0, p[0] - J.neck[0]);
-      const cover = smooth(-0.004, 0.008, h - hairline - 0.006 * noise(p[0] * 80, p[1] * 80, p[2] * 80));
-      const thin = smooth(-0.15, 0.25, fbm(p, 45, 2)) * smooth(0.06, 0.1, h - eyeZ);
-      const hair = cover * (0.8 - 0.55 * thin) * (0.7 + 0.3 * noise(p[0] * 700, p[1] * 700, p[2] * 700));
-      col = mix3(col, [74, 66, 58], hair);
-      rough = lerp(rough, 0.9, hair);
-      hgt += 0.2 * hair * noise(p[0] * 600, p[1] * 600, p[2] * 200);
-      if (!face && h < hairline) col = mix3(col, [120, 114, 100], 0.2);
+      // Under the hair the scalp is dark with stubble, so gaps between the strands read as hair.
+      const cover = hair(p);
+      col = mix3(col, mix3([62, 56, 50], [44, 40, 36], 0.5 + 0.5 * noise(p[0] * 700, p[1] * 700, p[2] * 700)), 0.85 * cover);
+      rough = lerp(rough, 0.85, cover);
+      hgt += 0.15 * cover * noise(p[0] * 600, p[1] * 600, p[2] * 200);
+      for (const e of [J['r-eye'], J['l-eye']]) {
+        const ys = Math.sign(e[1]), dy = (p[1] - e[1] - ys * 0.006) / 0.021;
+        const d = Math.hypot(dy, (h - e[2] - 0.023 + 0.006 * dy * dy) / 0.005);
+        const brow = smooth(1.15, 0.75, d) * (p[0] > e[0] ? 1 : 0) * (0.55 + 0.45 * noise(p[0] * 300, p[1] * 1400, p[2] * 300));
+        col = mix3(col, [52, 45, 40], 0.85 * brow);
+        hgt += 0.1 * brow;
+      }
     }
     if (name.startsWith('hand') || name.startsWith('foot')) {
       col = mix3(col, [82, 68, 54], 0.6 * smooth(-0.1, 0.4, fbm(p, 12, 3)));
