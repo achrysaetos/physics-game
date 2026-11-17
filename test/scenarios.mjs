@@ -1,4 +1,5 @@
 import { makeWorld } from './world.mjs';
+import { loadCoreEnums } from './state.mjs';
 import { DT, EYE_HEIGHT, GUN_IMPULSE, SHOTGUN_IMPULSE, SHOVE_IMPULSE, SHOVE_RANGE } from '../src/core.js';
 
 const core = await makeWorld(1);
@@ -8,6 +9,9 @@ const check = (name, ok, detail) => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}  ${detail}`);
 };
 const fmt = (x, d = 2) => Number(x).toFixed(d);
+const { fields: SF } = await loadCoreEnums();
+// Too hurt to stand: the core's own judgment (dead, or not fit to rise).
+const severe = () => core.zombieState()[SF.severe] === 1;
 
 function reset(x = 6, y = 0) {
   core.setPlayer(0, 0, 0);
@@ -81,7 +85,8 @@ for (const kind of ['pistol torso shot', 'shove']) {
     `hit=${hit}, always Walk=${allWalk}, min torso height ${fmt(minH)} m, max tilt ${fmt(maxTilt, 1)} deg`);
 }
 
-// A shotgun blast to the chest floors it; it must then keep coming, on its feet or on all fours.
+// A shotgun blast to the chest floors it and it stays down like a badly hurt person: alive, never
+// back on its feet, still moving on the floor.
 {
   reset(4, 0);
   run(1.5);
@@ -89,12 +94,12 @@ for (const kind of ['pistol torso shot', 'shove']) {
   const trace = run(12);
   const tFall = timeUntil(trace, (s) => s.brain === 'Fallen');
   const minH = Math.min(...trace.map((s) => s.height));
-  const fallIdx = trace.findIndex((s) => s.brain === 'Fallen');
-  const down = trace[Math.min(trace.length - 1, Math.max(fallIdx, 0) + Math.round(2 / DT))];
+  const after = trace.slice(Math.round(2 / DT));
+  const stood = after.some((s) => s.brain === 'Walk');
+  const moved = after.slice(1).reduce((a, s, k) => a + Math.hypot(s.x - after[k].x, s.y - after[k].y, s.height - after[k].height), 0);
   const z = trace[trace.length - 1];
-  const closed = Math.hypot(down.x, down.y) - Math.hypot(z.x, z.y);
-  check('shotgun knockdown and comeback', hit && tFall < 0.5 && minH < 0.5 && (z.brain === 'Walk' || closed >= 0.5),
-    `hit=${hit}, Fallen after ${fmt(tFall)} s, min torso height ${fmt(minH)} m, then ${z.brain} with ${fmt(closed)} m closed in the last 10 s (need Walk or >= 0.5 m)`);
+  check('shotgun knockdown: stays down', hit && tFall < 0.5 && minH < 0.5 && !stood && z.brain !== 'Dead' && severe() && moved >= 0.3,
+    `hit=${hit}, Fallen after ${fmt(tFall)} s, min torso height ${fmt(minH)} m, then ${z.brain} (stood=${stood}, too hurt to rise=${severe()}), the trunk travelled ${fmt(moved)} m on the floor in the last 10 s (need >= 0.3)`);
 }
 
 {
@@ -135,7 +140,7 @@ for (const kind of ['pistol torso shot', 'shove']) {
   const targets = ['torso', 'waist_lower', 'pelvis', 'thigh_right', 'thigh_left', 'shin_right', 'shin_left',
     'foot_right', 'upper_arm_left', 'upper_arm_right', 'lower_arm_left'];
   const SEQUENCES = 300;
-  let unstable = 0, fellSeqs = 0, recovered = 0, deaths = 0, falls = 0, getUps = 0, events = 0;
+  let unstable = 0, fellSeqs = 0, recovered = 0, deaths = 0, falls = 0, getUps = 0, events = 0, hurt = 0;
   const failures = [];
   const warn0 = core.warnings();
   const t0 = performance.now();
@@ -172,17 +177,20 @@ for (const kind of ['pistol torso shot', 'shove']) {
     if (z.brain === 'Dead') deaths++;
     else if (z.falls > 0) {
       fellSeqs++;
-      if (z.brain === 'Walk' || closed >= 0.5) recovered++;
+      // Too hurt to rise, staying down is the right outcome; fit, it must be coming again.
+      const down = severe();
+      hurt += down;
+      if (down ? z.brain !== 'Walk' : z.brain === 'Walk' || closed >= 0.5) recovered++;
       else failures.push(`seed ${seed}: ${z.brain} h=${fmt(z.height)} tilt=${fmt(z.tiltDeg, 0)} closed ${fmt(closed)} legs ${fmt(z.strength.legR)}/${fmt(z.strength.legL)}`);
     }
   }
   const warnings = core.warnings() - warn0;
   const rate = fellSeqs ? recovered / fellSeqs : 1;
   const secs = (performance.now() - t0) / 1000;
-  console.log(`      gauntlet: ${SEQUENCES} sequences, ${events} events, ${falls} falls, ${getUps} get-ups, ${deaths} deaths, ${fmt(secs, 1)} s wall`);
+  console.log(`      gauntlet: ${SEQUENCES} sequences, ${events} events, ${falls} falls, ${getUps} get-ups, ${deaths} deaths, ${hurt} fallen too hurt to rise, ${fmt(secs, 1)} s wall`);
   if (failures.length) console.log(`      not recovered: ${failures.slice(0, 8).join('; ')}${failures.length > 8 ? ' ...' : ''}`);
   check('brawl gauntlet', unstable === 0 && warnings === 0 && rate >= 0.9,
-    `non-finite states ${unstable}, MuJoCo warnings ${warnings}, back to Walk or crawled >= 0.5 m closer in the last 9 s: ${recovered}/${fellSeqs} sequences that fell = ${fmt(100 * rate, 1)}% (target >= 90%)`);
+    `non-finite states ${unstable}, MuJoCo warnings ${warnings}, fit ones back to Walk or crawled >= 0.5 m closer in the last 9 s, too hurt ones still down: ${recovered}/${fellSeqs} sequences that fell = ${fmt(100 * rate, 1)}% (target >= 90%)`);
 }
 
 const failed = results.filter((ok) => !ok).length;

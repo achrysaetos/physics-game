@@ -2,7 +2,7 @@
 // is the reaction alone. Prints one line per check; exits nonzero if any fails.
 import { makeWorld } from './world.mjs';
 import { DT, EYE_HEIGHT, PISTOL_IMPULSE, SHOTGUN_IMPULSE } from '../src/core.js';
-import { knockdown, knockdownPlan, lightKnockdown } from './getup.mjs';
+import { knockdownPlan, lightKnockdown } from './getup.mjs';
 import { loadCoreEnums } from './state.mjs';
 import { tuneOverrides } from './tune.mjs';
 
@@ -336,18 +336,6 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
   check('a leg shot drops it to one knee', held > 0, `on one knee for >= 1 s in ${held} of ${cases.length} leg-shot cases (longest ${cases.map((t) => fmt(t, 1)).join(' / ')} s)`);
 }
 
-{
-  let stood = 0, n = 0;
-  const core = await world(1);
-  for (let seed = 1; seed <= 12; seed++) {
-    const r = knockdown(core, seed);
-    if (r.fellAt < 0) continue;
-    n++;
-    if (r.stood <= 12) stood++;
-  }
-  check('back on its feet after a shotgun knockdown', stood >= 0.5 * n, `stood within 12 s on muscle alone in ${stood} of ${n} knockdowns (need half)`);
-}
-
 // Wounds bleed, and the blood lost takes the muscles, then the mind, then the life.
 const { fields: SFX, down: DOWN } = await loadCoreEnums();
 const state = (core) => {
@@ -468,7 +456,7 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
     core.shoot([0, 0, EYE_HEIGHT], sub(t0, [0, 0, EYE_HEIGHT]), SHOTGUN_IMPULSE);
     const seq = [];
     let stood = false, rise = 0, floor = 1, side = false, reach = 0, prev = null, still = 0, last = null, closed = 0;
-    let dragFrom = null;
+    let dragFrom = null, dragT = 0;
     const toPlayer = () => Math.hypot(core.zombie(0).x, core.zombie(0).y);
     for (let i = 1; i <= steps(60); i++) {
       core.step(1);
@@ -482,6 +470,7 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
         last = st.down;
       }
       if (st.down === 'Strain') rise = Math.max(rise, chestZ(core) - floor);
+      if (st.down === 'Drag') dragT += DT;
       if (st.down === 'Side' && Math.abs(st.facing) < 0.35) side = true;
       if (st.down === 'Reach') {
         const h = [part(core, 'hand_right'), part(core, 'hand_left')], sh = [part(core, 'upper_arm_right'), part(core, 'upper_arm_left')];
@@ -495,7 +484,7 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
       }
     }
     if (last === 'Drag' && dragFrom !== null) closed += dragFrom - toPlayer();
-    runs.push({ seed, seq, stood, rise, side, reach, still, closed });
+    runs.push({ seed, seq, stood, rise, side, reach, still, closed, dragT });
   }
   const n = runs.length;
   check('shotgun knockdown: stays down and struggles', runs.every((r) => !r.stood && r.still === 0),
@@ -510,8 +499,11 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
   check('on the floor: no two alike, no loop', distinct === n && runs.every((r) => !looped(r.seq) && new Set(r.seq).size >= 4),
     `${distinct} distinct sequences of ${n}; looping ${runs.filter((r) => looped(r.seq)).length}; kinds per run ${runs.map((r) => new Set(r.seq).size).join('/')} (need >= 4); e.g. ${runs[0].seq.slice(0, 9).join(' ')}`);
   if (process.env.VERBOSE) for (const r of runs) console.log(`  seed ${r.seed}: ${r.seq.join(' ')}`);
-  const dragged = runs.reduce((a, r) => a + r.closed, 0);
-  console.log(`INFO  dragging: ${runs.map((r) => fmt(100 * r.closed)).join('/')} cm closed on the player while dragging, ${fmt(100 * dragged / n)} cm per minute on average`);
+  // Dragging itself toward the player on its forearms: how fast that closes the gap, over all the
+  // time spent at it (rolling face down first included).
+  const dragged = runs.reduce((a, r) => a + r.closed, 0), dragT = runs.reduce((a, r) => a + r.dragT, 0);
+  check('on the floor: drags itself toward the player', runs.filter((r) => r.closed >= 0.2).length >= 2 && dragged / dragT >= 0.05,
+    `closed ${runs.map((r) => fmt(100 * r.closed)).join('/')} cm on the player while dragging (need >= 20 in two), ${fmt(100 * dragged / dragT, 1)} cm/s over ${fmt(dragT)} s of dragging (need >= 5), ${fmt(100 * dragged / n)} cm per minute on the floor`);
 }
 
 {
@@ -551,7 +543,7 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
     if (r.stood <= 8) stood++, times.push(r.stood);
   }
   check('lightly hurt: back on its feet', stood >= 0.7 * n,
-    `stood within 8 s in ${stood} of ${n} shove and trip knockdowns at full or nearly full strength (need 70%), in ${times.map((t) => fmt(t, 1)).join('/')} s`);
+    `stood within 8 s in ${stood} of ${n} shove and trip knockdowns at full or nearly full strength (need 70%)${times.length ? `, in ${times.map((t) => fmt(t, 1)).join('/')} s` : ''}`);
 }
 
 {
