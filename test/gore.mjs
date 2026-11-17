@@ -522,14 +522,18 @@ try {
     // Zombie 0, shot through the head where it lies, drains by gravity alone: the core reports the
     // blood still leaving it, and its pool takes in that blood and nothing besides.
     const read = () => page.evaluate(() => ({ pool: window.__dw.gore().pool(0), z: window.__dw.zombies[0] }));
-    await page.evaluate(() => window.__dw.shootBody('head', 'pistol', 0));
+    // A raised arm can take the round meant for the head, so it is shot again until it dies.
+    for (let k = 0; k < 4 && (await read()).z.brain !== 'Dead'; k++) {
+      await page.evaluate(() => window.__dw.shootBody('head', 'pistol', 0));
+      await film(250);
+    }
     await film(1000);
     const d0 = await read();
     await film(10000);
     const d1 = await read();
     const coreDrain = (d1.z.blood - d0.z.blood) * 0.005, poolDrain = d1.pool.volume + d1.pool.held - d0.pool.volume - d0.pool.held;
     check('a corpse drains into its pool', d0.z.brain === 'Dead' && d1.z.bleed > 0 && coreDrain > 0 && Math.abs(poolDrain - coreDrain) <= 0.05 * coreDrain && Math.abs(d1.pool.volume + d1.pool.held - d1.pool.shed) <= 0.03 * d1.pool.shed,
-      `${d0.z.brain} after a pistol round to the head, draining ${fmt(d1.z.bleed)} ml/s: over 10 s the core lost ${fmt(1e6 * coreDrain, 2)} ml and the pool took in ${fmt(1e6 * poolDrain, 2)} ml; it holds ${fmt(1e6 * (d1.pool.volume + d1.pool.held), 1)} of the ${fmt(1e6 * d1.pool.shed, 1)} ml the core says the body lost lying there (need dead, still draining, within 5%, within 3%)`);
+      `${d0.z.brain} after pistol rounds to the head, draining ${fmt(d1.z.bleed)} ml/s: over 10 s the core lost ${fmt(1e6 * coreDrain, 2)} ml and the pool took in ${fmt(1e6 * poolDrain, 2)} ml; it holds ${fmt(1e6 * (d1.pool.volume + d1.pool.held), 1)} of the ${fmt(1e6 * d1.pool.shed, 1)} ml the core says the body lost lying there (need dead, still draining, within 5%, within 3%)`);
   }
 } finally {
   await browser.close();
