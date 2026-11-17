@@ -55,12 +55,13 @@ try {
     const where = (f) => `${f.functionName || '(anon)'} ${f.url.split('/').pop()}:${f.lineNumber + 1}`;
     return self === own ? where(self) : `${where(own)} > ${where(self)}`;
   };
-  // The call under the root a sample was made from: the effect it is the cost of.
+  // The two calls under the root a sample was made from: the effect it is the cost of.
   const phase = (id) => {
-    let x = id, below = null;
-    for (; x != null && !isRoot(byId.get(x)); x = parent.get(x)) below = x;
-    const r = byId.get(x).callFrame.url.split('/').pop(), f = below == null ? null : byId.get(below).callFrame;
-    return `${r} > ${f ? `${f.functionName || '(anon)'}:${f.lineNumber + 1}` : '(self)'}`;
+    const chain = [];
+    let x = id;
+    for (; x != null && !isRoot(byId.get(x)); x = parent.get(x)) chain.unshift(byId.get(x).callFrame);
+    const name = (f) => `${f.functionName || '(anon)'} ${f.url.split('/').pop()}:${f.lineNumber + 1}`;
+    return [byId.get(x).callFrame.url.split('/').pop(), ...chain.slice(0, Number(process.env.DEPTH ?? 2)).map(name)].join(' > ') + (chain.length ? '' : ' (self)');
   };
   const gaps = [...profile.timeDeltas].sort((a, b) => a - b), dt = gaps[Math.floor(gaps.length / 2)] / 1000;
   const frames = [];
@@ -82,7 +83,7 @@ try {
   for (const f of frames) for (const [k, v] of f.phases) phases.set(k, (phases.get(k) ?? 0) + v / frames.length);
   const costs = frames.map(total).sort((a, b) => a - b);
   console.log(`${frames.length} frames, load average ${os.loadavg()[0].toFixed(1)}; effects and skinning CPU per frame: mean ${(costs.reduce((a, b) => a + b, 0) / costs.length).toFixed(2)} ms, p50 ${costs[Math.floor(0.5 * (costs.length - 1))].toFixed(2)}, p95 ${costs[Math.floor(0.95 * (costs.length - 1))].toFixed(2)}, max ${costs.at(-1).toFixed(2)}`);
-  console.log(`  mean per frame by effect:\n${top(phases, 20)}`);
+  console.log(`  mean per frame by effect:\n${top(phases, 30)}`);
   console.log(`  mean per frame by function:\n${top(all, 25)}`);
   for (const f of [...frames].sort((a, b) => total(b) - total(a)).slice(0, Number(process.env.WORST ?? 3))) {
     console.log(`  a worst frame, ${total(f).toFixed(2)} ms, by effect:\n${top(f.phases, 6)}\n  by function:\n${top(f, 10)}`);

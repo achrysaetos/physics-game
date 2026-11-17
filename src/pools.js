@@ -306,6 +306,15 @@ export function createPools(scene, cap) {
       mesh.instanceMatrix.needsUpdate = true;
     },
 
+    // Whether any live pool's film comes within r of (x, y).
+    near(x, y, r) {
+      for (const s of state) {
+        if (!s.live || s.i1 < s.i0) continue;
+        if (x > s.x0 + (s.i0 - 1) * CELL - r && x < s.x0 + (s.i1 + 2) * CELL + r && y > s.y0 + (s.j0 - 1) * CELL - r && y < s.y0 + (s.j1 + 2) * CELL + r) return true;
+      }
+      return false;
+    },
+
     // Film thickness in meters at (x, y) over every live pool.
     depthAt(x, y) {
       let h = 0;

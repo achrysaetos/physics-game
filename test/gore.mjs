@@ -52,8 +52,20 @@ try {
     return { mean: xs.reduce((a, b) => a + b, 0) / xs.length, p50: s[Math.floor(0.5 * (s.length - 1))], p95: s[Math.floor(0.95 * (s.length - 1))], max: s.at(-1) };
   };
 
+  // On a slow, loaded machine the page takes long enough to start that the horde has reached the
+  // player by now, and a zombie standing on the floor spot below takes the shot meant for it and
+  // bleeds where the checks below expect only zombie 0 to. The horde starts again 10 to 14 m
+  // behind the player, clear of the floor spot and of zombie 0 in front.
+  const scatter = () => page.evaluate(() => {
+    for (let z = 1; z < window.__dw.zombies.length; z++) {
+      const a = Math.PI * (0.75 + 0.5 * Math.random()), r = 10 + 4 * Math.random();
+      window.__dw.respawn(r * Math.cos(a), r * Math.sin(a), a + Math.PI, z);
+    }
+  });
+  await scatter();
+  await page.waitForTimeout(300);
   {
-    // Straight down beside the player's feet, before the horde closes in and blocks the floor.
+    // Straight down beside the player's feet, clear of the horde.
     // Counted in frames, not wall time: the first frames compile shaders and take seconds on a loaded machine.
     const { frames, ms } = await page.evaluate(async () => {
       const before = window.__dw.gore().stats.holes, t0 = performance.now();
@@ -266,7 +278,7 @@ try {
           c.add(B.vertex(z, i, v));
           for (let j = 0; j < 4; j++) {
             const wt = S.skinWeight[4 * i + j] / 255;
-            if (wt) e.addScaledVector(q.fromArray(S.pos, 3 * i).applyMatrix4(skin(S.skinIndex[4 * i + j])), wt);
+            if (wt) e.addScaledVector(B.bindPosition(z, i, q).applyMatrix4(skin(S.skinIndex[4 * i + j])), wt);
           }
         }
         const err = c.distanceTo(e) / r.verts.length;
@@ -298,6 +310,9 @@ try {
   });
   const film = (ms) => page.evaluate((m) => window.__dw.film(m), ms);
   await film(100);
+  // Zombie 0 alone in front again, so how it falls, bleeds and pools is not changed by others
+  // that happen to stand round it after the firing.
+  await scatter();
   await page.evaluate(() => { window.__dw.respawn(3, 0.2, Math.PI, 0); window.__dw.player.yaw = 0; });
   await film(600);
   await page.evaluate(() => window.__dw.shootBody('torso', 'pistol', 0, [0, 0, -0.1]));
@@ -439,28 +454,43 @@ try {
     const radius = grow.map((a) => Math.sqrt(a / Math.PI)), early = (radius[1] - radius[0]) / 5, late = (radius[2] - radius[1]) / 10;
     check('blood pools under the body', pool && pool.area > 0.05 && filmMm > 0.5 && filmMm < 4 && late > 0 && late < early && pool.fill < 0.7 && red > 0.5 * pool.area,
       pool ? `pool of ${fmt(pool.area, 3)} m2 holding ${fmt(1000 * pool.volume, 2)} L after ${fmt(pool.age, 0)} s (the core reports ${fmt(lost, 2)} L lost from 5 L, ${fmt(1000 * pool.drained, 2)} L drained from the wounds after death), a ${fmt(filmMm, 1)} mm film; its edge moved ${fmt(1000 * early, 1)} mm/s over 5-10 s and ${fmt(1000 * late, 1)} mm/s over 10-20 s; covers ${fmt(100 * pool.fill, 0)}% of the disc out to its farthest edge; ${fmt(red, 3)} m2 of red seen from above, body included (need > 0.05 m2, film 0.5-4 mm, edge still moving but slower, < 70% of the disc, red > half the pool)` : 'no pool');
-    // Skin and cloth lying in the pool, the hands among them, have taken up its blood. The blood
-    // layers draw one zombie's queued stains a frame, and the software renderer gives two frames
-    // a second, so the stopped clock is left to run a few seconds of frames first.
+    // Skin and cloth lying in the pool, the hands among them, take up its blood. The game tests
+    // each contact point about once a second while the clock runs, so the points lying in the
+    // pool now are read after three more seconds. Where the floor runs away from the body the
+    // pool can take a while to reach it, so the clock runs on until five points lie in it.
+    const lying = () => page.evaluate(() => {
+      const S = window.__dw.wounds().surface, B = window.__dw.bodies(), g = window.__dw.gore(), v3 = B.zombies[0].mesh.position.clone(), out = [];
+      for (let v = 0; v < S.nv && out.length < 120; v += 7) {
+        B.vertex(0, v, v3);
+        if (v3.z <= 0.02 && g.poolDepth(v3.x, v3.y) >= 0.0003) out.push(v);
+      }
+      return out;
+    });
+    let inPool = await lying(), waited = 0;
+    for (; inPool.length < 5 && waited < 30; waited += 2) {
+      await film(2000);
+      inPool = await lying();
+    }
+    await film(3000);
+    // The blood layers draw one zombie's queued stains a frame, and the software renderer gives
+    // two frames a second, so the stopped clock is left to run a few seconds of frames first.
     await page.waitForTimeout(12000);
-    const wet = await page.evaluate(async () => {
+    const wet = await page.evaluate(async (verts) => {
       const W = window.__dw.wounds(), S = W.surface, B = window.__dw.bodies(), g = window.__dw.gore();
       const hands = B.segments.flatMap((n, k) => (n.startsWith('hand_') ? [k] : []));
       const v3 = B.zombies[0].mesh.position.clone();
-      const out = { touching: 0, stained: 0, hands: 0, handsStained: 0, floorHands: W.stats.floorHands, dry: [] };
-      for (let v = 0; v < S.nv && out.touching < 120; v += 7) {
-        B.vertex(0, v, v3);
-        if (v3.z > 0.02 || g.poolDepth(v3.x, v3.y) < 0.0003) continue;
+      const out = { touching: verts.length, stained: 0, hands: 0, handsStained: 0, floorHands: W.stats.floorHands, dry: [] };
+      for (const v of verts) {
         const a = await window.__alphaAt(0, [S.uv[2 * v], S.uv[2 * v + 1]]), hand = hands.includes(S.skinIndex[4 * v]);
-        out.touching++;
+        B.vertex(0, v, v3);
         if (a > 0.3) out.stained++;
         else if (out.dry.length < 4) out.dry.push(`${B.segments[S.skinIndex[4 * v]]} at ${(100 * v3.z).toFixed(1)} cm in ${(1000 * g.poolDepth(v3.x, v3.y)).toFixed(1)} mm`);
         if (hand) { out.hands++; if (a > 0.3) out.handsStained++; }
       }
       return out;
-    });
+    }, inPool);
     check('what lies in the pool takes up its blood', wet.touching >= 5 && wet.stained >= 0.8 * wet.touching && wet.floorHands > 0,
-      `${wet.stained} of ${wet.touching} sampled body points lying in the pool stained at alpha > 0.3 (${wet.handsStained} of ${wet.hands} on the hands); hands were stained by the floor ${wet.floorHands} times${wet.dry.length ? `; unstained: ${wet.dry.join(', ')}` : ''} (need >= 5 points, 80% stained, hands stained by the floor)`);
+      `${wet.stained} of ${wet.touching} sampled body points lying in the pool${waited ? ` (after ${waited} s more for the pool to reach the body)` : ''} stained at alpha > 0.3 3 s later (${wet.handsStained} of ${wet.hands} on the hands); hands were stained by the floor ${wet.floorHands} times${wet.dry.length ? `; unstained: ${wet.dry.join(', ')}` : ''} (need >= 5 points, 80% stained, hands stained by the floor)`);
     // A fresh pistol hit on a zombie standing clear of the pool: what its spray leaves.
     await page.evaluate(() => { window.__dw.respawn(4, -2, Math.PI, 1); });
     await film(800);

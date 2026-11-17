@@ -18,6 +18,9 @@ const POOLS_PER_ZOMBIE = 3;
 const BLOOD_VOLUME = 0.005;
 // Main-thread milliseconds per frame for spreading pools.
 const POOL_BUDGET = 0.2;
+// Main-thread milliseconds per frame the effects aim to stay within: work that can wait (painting,
+// stamping, spreading) shrinks or waits a frame once a frame's fixed work has used this up.
+const FRAME_BUDGET = 1.5;
 // Once the heart stops the core stops the bleeding, but open wounds low on a body still drain by
 // gravity for a minute or two: about this much blood in m^3 from an exit wound, less from an entry.
 const DRAIN_EXIT = 0.00015, DRAIN_TAU = 40;
@@ -412,7 +415,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     map: holeTexture(), transparent: true, depthWrite: false, roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
   }));
   const pools = createPools(scene, Math.max(1, nzombie * POOLS_PER_ZOMBIE));
-  wounds.setFloor((x, y) => pools.depthAt(x, y));
+  wounds.setFloor((x, y) => pools.depthAt(x, y), (x, y, r) => pools.near(x, y, r));
   let simTime = 0;
 
   const skins = new Map();
@@ -616,8 +619,8 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     }
   }
 
-  // The parts of zombie z resting on the floor, as capsules, and whether the floor at (x, y) is
-  // under one of them.
+  // The parts of zombie z resting on the floor, as capsules, and how far the floor at (x, y) is
+  // inside the nearest edge of the one it is deepest under (0 or less when under none).
   const UNDER = 0.015;
   function coverOf(z) {
     const capsules = [...new Set(bodies.zombies[z].boneGeom)].filter((g) => g >= 0 && meshes[g]).map((g) => {
@@ -625,12 +628,12 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       const a = new THREE.Vector3(0, 0, half).applyQuaternion(m.quaternion);
       return { a: m.position.clone().add(a), b: m.position.clone().sub(a), r };
     }).filter((c) => Math.min(c.a.z, c.b.z) - c.r < 0.04);
-    const under = (x, y) => capsules.some(({ a, b, r }) => {
+    const depth = (x, y) => capsules.reduce((m, { a, b, r }) => {
       const bx = b.x - a.x, by = b.y - a.y, px = x - a.x, py = y - a.y;
       const t = Math.min(1, Math.max(0, (px * bx + py * by) / Math.max(bx * bx + by * by, 1e-9)));
-      return Math.hypot(px - t * bx, py - t * by) < r + UNDER;
-    });
-    return { capsules, under };
+      return Math.max(m, r + UNDER - Math.hypot(px - t * bx, py - t * by));
+    }, 0);
+    return { capsules, depth };
   }
 
   // Where blood from a wound at p with outward normal n reaches the floor: straight below when
@@ -642,7 +645,11 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     if (dirs[0].lengthSq() < 0.5) dirs.splice(0, dirs.length, new THREE.Vector3(1, 0, 0));
     for (const d of dirs) {
       _ro.set(p.x, p.y, 0);
-      for (let k = 0; k < 25 && cover.under(_ro.x, _ro.y); k++) _ro.addScaledVector(d, 0.02);
+      // No edge is nearer than the depth, so the walk can stride that far without passing one.
+      for (let gone = 0, h = cover.depth(_ro.x, _ro.y); gone < 0.5 && h > 0; h = cover.depth(_ro.x, _ro.y)) {
+        _ro.addScaledVector(d, Math.max(0.02, h));
+        gone += Math.max(0.02, h);
+      }
       out.push(_ro.clone());
     }
   }
@@ -652,7 +659,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   const _p2 = new THREE.Vector3(), _n2 = new THREE.Vector3();
   const POUR_PER_FRAME = 1;
   let pourFrom = 0;
-  function updatePools(dt, zombieState, stride) {
+  function updatePools(dt, zombieState, stride, deadline) {
     let pours = 0;
     for (let k = 0; k < nzombie; k++) {
       const z = (pourFrom + k) % nzombie;
@@ -705,7 +712,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       ps.held = 0;
     }
     const t = performance.now();
-    pools.update(dt, POOL_BUDGET);
+    pools.update(dt, Math.max(0.05, Math.min(POOL_BUDGET, deadline - t)));
     return t;
   }
 
@@ -818,14 +825,14 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       mist.update(dt);
       const t2 = performance.now();
       updateDrips(dt);
+      const tw = performance.now(), deadline = t0 + FRAME_BUDGET;
+      wounds.update(dt, deadline);
       const tp = performance.now();
-      const ts = zombieState ? updatePools(dt, zombieState, stride) : tp;
-      const t3 = performance.now();
-      wounds.update(dt);
+      const ts = zombieState ? updatePools(dt, zombieState, stride, deadline) : tp;
       const t4 = performance.now();
       stats.updateMs = t4 - t0;
       // Where the frame's time went, for the cost check in test/gore.mjs.
-      Object.assign(stats.parts, { particles: t2 - t1, drips: tp - t2, pour: ts - tp, spread: t3 - ts, wounds: t4 - t3, rest: t1 - t0 });
+      Object.assign(stats.parts, { particles: t2 - t1, drips: tw - t2, wounds: tp - tw, pour: ts - tp, spread: t4 - ts, rest: t1 - t0 });
     },
   };
 }
