@@ -224,46 +224,52 @@ try {
       return { drift: now.distanceTo(pred), decal: c.divideScalar(n).distanceTo(now) };
     };
     // Each joint's ring of vertices blended between a segment and its parent: skinned now, against
-    // where the two physics bodies, read straight from the physics pose, carry that ring from the
-    // rest pose (the mean of the child's and the parent's carry). Zero when the mesh moves with
-    // the bodies; a stale, misassigned or wrongly composed bone moves it by the body's travel.
+    // where its weights put it with every bone's matrix rebuilt from the physics pose. Zero when
+    // the mesh moves with the bodies; a stale, misassigned or wrongly composed bone moves it by
+    // the body's travel.
     const rest = dw.rest(), fit = dw.fit(), S = W.surface;
     const restGeom = fit.boneBody.map((b) => rest.get(b).geoms[0]);
     const parentSeg = fit.boneBody.map((b) => fit.boneBody.indexOf(rest.get(b).parent));
     const rings = fit.boneBody.map((_, k) => {
       const p = parentSeg[k];
-      if (p < 0) return null;
+      if (p < 0 || fit.helpers.some((h) => h.bone === k)) return null;
       const verts = [];
       for (let v = 0; v < S.nv; v++) {
         const w = [0, 1, 2, 3].map((j) => [S.skinIndex[4 * v + j], S.skinWeight[4 * v + j] / 255]).sort((a, b) => b[1] - a[1]);
         if (w[1][1] >= 0.3 && ((w[0][0] === k && w[1][0] === p) || (w[0][0] === p && w[1][0] === k))) verts.push(v);
       }
-      const c = W.wounds[0].bind.clone().set(0, 0, 0), v3 = c.clone(), m = restGeom[0].clone();
-      for (const v of verts) {
-        for (let j = 0; j < 4; j++) {
-          const wt = S.skinWeight[4 * v + j] / 255;
-          if (!wt) continue;
-          const b = S.skinIndex[4 * v + j];
-          m.multiplyMatrices(restGeom[b], fit.boneInverses[b]);
-          c.addScaledVector(v3.fromArray(S.pos, 3 * v).applyMatrix4(m), wt);
-        }
-      }
-      return { k, p, verts, rest: c.divideScalar(verts.length || 1) };
+      return { k, verts };
     }).filter((r) => r && r.verts.length);
     const geomNow = (z, k, out) => {
       const pose = dw.pose(), o = 7 * B.zombies[z].boneGeom[k];
       return out.compose({ x: pose[o], y: pose[o + 1], z: pose[o + 2] },
         { _w: pose[o + 3], _x: pose[o + 4], _y: pose[o + 5], _z: pose[o + 6] }, { x: 1, y: 1, z: 1 });
     };
+    // Where bone b's skinning matrix should be, from the physics pose alone; a shoulder helper's
+    // halves the turn between its two segments' and sits where the two carry their joint on average.
+    const Q = B.zombies[0].mesh.quaternion.constructor;
+    const skinNow = (z, b) => {
+      const h = fit.helpers.find((x) => x.bone === b);
+      if (!h) return geomNow(z, b, restGeom[0].clone()).multiply(fit.boneInverses[b]);
+      const ka = skinNow(z, h.parent), kb = skinNow(z, h.child);
+      const m = restGeom[0].clone().makeRotationFromQuaternion(new Q().setFromRotationMatrix(ka).slerp(new Q().setFromRotationMatrix(kb), 0.5));
+      const j = h.joint.clone().applyMatrix4(ka).add(h.joint.clone().applyMatrix4(kb)).multiplyScalar(0.5);
+      return m.setPosition(j.sub(h.joint.clone().applyMatrix4(m)));
+    };
     window.__jointError = (z) => {
       let worst = { err: 0, name: '' };
-      const m = restGeom[0].clone();
+      const K = new Map(), v = W.wounds[0].bind.clone(), q = v.clone();
+      const skin = (b) => K.get(b) ?? K.set(b, skinNow(z, b)).get(b);
       for (const r of rings) {
-        const c = r.rest.clone().set(0, 0, 0), v = c.clone();
-        for (const i of r.verts) c.add(B.vertex(z, i, v));
-        c.divideScalar(r.verts.length);
-        const carry = (k) => r.rest.clone().applyMatrix4(m.copy(restGeom[k]).invert().premultiply(geomNow(z, k, m.clone())));
-        const err = c.distanceTo(carry(r.k).add(carry(r.p)).multiplyScalar(0.5));
+        const c = v.clone().set(0, 0, 0), e = c.clone();
+        for (const i of r.verts) {
+          c.add(B.vertex(z, i, v));
+          for (let j = 0; j < 4; j++) {
+            const wt = S.skinWeight[4 * i + j] / 255;
+            if (wt) e.addScaledVector(q.fromArray(S.pos, 3 * i).applyMatrix4(skin(S.skinIndex[4 * i + j])), wt);
+          }
+        }
+        const err = c.distanceTo(e) / r.verts.length;
         if (err > worst.err) worst = { err, name: B.segments[r.k] };
       }
       return worst;
