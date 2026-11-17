@@ -1748,11 +1748,17 @@ int legshotCmd() {
   const Case cases[] = {{"thigh_left", "shin_left", 2, 1}, {"thigh_right", "shin_right", 2, 1}, {"shin_left", nullptr, 2, 1.5},
                         {"shin_right", nullptr, 2, 1.5}, {"thigh_left", "shin_left", 1, 2}, {"thigh_right", "shin_right", 1, 2},
                         {"thigh_left", "shin_left", 3, 1}, {"shin_left", nullptr, 1, 2}};
-  int held = 0;
+  // DW_PHASES=n repeats the cases from n gait phases (walks 0.1 s longer each time), phase 0 being
+  // the test's; DW_PHASE0 starts at another, so a search can train on some phases and be judged on
+  // others.
+  const int phases = (int)env("DW_PHASES", 1), phase0 = (int)env("DW_PHASE0", 0);
+  int held = 0, total = 0;
+  for (int ph = phase0; ph < phase0 + phases; ph++)
   for (const Case& c : cases) {
+    total++;
     dw_set_player(0, 0, 0);
     dw_respawn(0, 6, 0.3, mjPI);
-    dw_step(300);
+    dw_step(300 + 20 * ph);
     for (int k = 0; k < c.n; k++) {
       char a[64], b[64];
       std::snprintf(a, sizeof(a), "z0_%s", c.leg);
@@ -1760,19 +1766,32 @@ int legshotCmd() {
       const double* pa = d->xpos + 3 * dw_body_id(a);
       const double* pb = d->xpos + 3 * dw_body_id(b);
       dw_shoot(0, 0, kEye, (pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2 - kEye, c.impulse * 2.88);
-      dw_step(60);
+      for (int i = 0; i < 60; i++) {
+        dw_step(1);
+        const Zombie& z = zombies[0];
+        if (std::getenv("DW_FRAMES") && &c == cases + (int)env("DW_CASE", 0) && i % (int)env("DW_FRAMES", 50) == 0) dumpFrame(0.3 * k + i * 0.005);
+        if (std::getenv("DW_TRACE") && &c == cases + (int)env("DW_CASE", 0) && i % 4 == 0)
+          std::printf("  shot %d +%.2f brain %d stage %d sub %d lead %d pelvis %.2f vz %.2f shins %.2f %.2f feet %d %d knees %.2f %.2f buckle %.2f %.2f\n", k, i * 0.005, (int)z.brain,
+                      (int)z.stage, z.sub, z.lead, bodyZ("pelvis"), z.vel[2], bodyZ("shin_right"), bodyZ("shin_left"), z.footDown[0], z.footDown[1], z.strength[kKneeR],
+                      z.strength[kKneeL], z.buckle[0], z.buckle[1]);
+      }
     }
-    double kneel = 0, best = 0, near = 0, nearBest = 0;
+    double kneel = 0, best = 0, near = 0, nearBest = 0, kneelStage = 0, knelt = 0, leadDown = 0;
     for (int i = 0; i < 1000; i++) {
       dw_step(1);
+      const Zombie& zk = zombies[0];
+      if (zk.brain == Brain::GettingUp && zk.stage == Stage::Kneel) {
+        kneelStage += 0.005;
+        if (zk.sub == 1) knelt += 0.005, leadDown += zk.footDown[zk.lead] * 0.005;
+      }
       const double l = bodyZ("shin_left"), r = bodyZ("shin_right"), pelvis = bodyZ("pelvis");
       const bool down = std::fmin(l, r) < 0.15 && std::fmax(l, r) > 0.3 && pelvis > 0.45;
       kneel = down ? kneel + 0.005 : 0;
       best = std::fmax(best, kneel);
       near = std::fmin(l, r) < 0.2 && pelvis > 0.3 ? near + 0.005 : 0;
       nearBest = std::fmax(nearBest, near);
-      if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 50) == 0 && &c == cases + (int)env("DW_CASE", 0)) dumpFrame(i * 0.005);
-      if (std::getenv("DW_VERBOSE") && i % (int)env("DW_VERBOSE", 100) == 0)
+      if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 50) == 0 && &c == cases + (int)env("DW_CASE", 0)) dumpFrame(0.3 * c.n + i * 0.005);
+      if (std::getenv("DW_VERBOSE") && i % (int)env("DW_VERBOSE", 100) == 0 && &c == cases + (int)env("DW_CASE", 0))
         {
           const Zombie& z = zombies[0];
           auto tq = [&](int a) { return d->actuator_force[z.act[a]] * m->actuator_gear[6 * z.act[a]]; };
@@ -1782,9 +1801,9 @@ int legshotCmd() {
         }
     }
     held += best >= 1;
-    std::printf("%s x%d: on one knee %.2f s, near %.2f s, brain %d, chest %.2f\n", c.leg, c.n, best, nearBest, (int)zombies[0].brain, d->xpos[3 * zombies[0].torso + 2]);
+    std::printf("%s x%d: on one knee %.2f s, near %.2f s, kneel stage %.2f s (knelt %.2f s, good foot down %.2f s), brain %d, chest %.2f\n", c.leg, c.n, best, nearBest, kneelStage, knelt, leadDown, (int)zombies[0].brain, d->xpos[3 * zombies[0].torso + 2]);
   }
-  std::printf("held >= 1 s in %d of 8\n", held);
+  std::printf("held >= 1 s in %d of %d\n", held, total);
   return 0;
 }
 
