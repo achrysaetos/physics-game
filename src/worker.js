@@ -30,8 +30,9 @@ const normalize = (v) => {
 function fire(a) {
   applyActions();
   const weapon = Weapons[a.weapon];
+  const offset = a.target?.offset ?? [0, 0, 0];
   const aim = normalize(a.target
-    ? core.bodyPos(core.bodyId(`z${a.target.zombie ?? 0}_${a.target.name}`)).map((v, k) => v - a.origin[k])
+    ? core.bodyPos(core.bodyId(`z${a.target.zombie ?? 0}_${a.target.name}`)).map((v, k) => v + offset[k] - a.origin[k])
     : a.dir);
   const side = normalize(Math.abs(aim[2]) < 0.9 ? [-aim[1], aim[0], 0] : [1, 0, 0]);
   const up = [aim[1] * side[2] - aim[2] * side[1], aim[2] * side[0] - aim[0] * side[2], aim[0] * side[1] - aim[1] * side[0]];

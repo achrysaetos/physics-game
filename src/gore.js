@@ -1,16 +1,16 @@
-// Wound ballistics on the render side: wounds painted into each body segment's own texture (so
-// they ride the segment exactly), pooled blood and debris particles, splats on the ground and
-// walls, growing pools under bodies that lie still, and the gun's flash and tracers.
+// Wound ballistics on the render side: wounds on the zombies' skinned bodies (src/wounds.js),
+// pooled blood and debris particles, splats on the ground and walls, growing pools under bodies
+// that lie still, bullet marks on props, and the gun's flash and tracers.
 import * as THREE from 'three';
 import { SF } from './core.js';
+import { Mist } from './mist.js';
 
 const GRAVITY = 9.81;
 const DROP_CAP = 2500;
-const MIST_CAP = 800;
+const MIST_CAP = 6000;
 const SPLAT_CAP = 1500;
 const HOLE_CAP = 300;
 const POOLS_PER_ZOMBIE = 3;
-const WOUNDS_PER_ZOMBIE = 12;
 const TRACER_CAP = 12;
 const MUZZLE = new THREE.Vector3(0.17, -0.17, -0.5);
 const BLOOD_FLAG = 1;
@@ -18,7 +18,7 @@ const BLOOD_FLAG = 1;
 const FRESH = new THREE.Color(0.3, 0.012, 0.01);
 const DARK = new THREE.Color(0.12, 0.008, 0.006);
 const POOL = new THREE.Color(0.045, 0.003, 0.003);
-const MIST = new THREE.Color(0.11, 0.008, 0.008);
+const MIST = new THREE.Color(0.2, 0.022, 0.02);
 const DUST = new THREE.Color(0.42, 0.4, 0.37);
 const CHIP = new THREE.Color(0.2, 0.19, 0.18);
 
@@ -35,15 +35,6 @@ function spriteTexture(size, draw) {
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
-
-const softTexture = () => spriteTexture(64, (g, r) => {
-  const grad = g.createRadialGradient(r, r, 0, r, r, r);
-  grad.addColorStop(0, 'rgba(255,255,255,1)');
-  grad.addColorStop(0.45, 'rgba(255,255,255,0.5)');
-  grad.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = grad;
-  g.fillRect(0, 0, 2 * r, 2 * r);
-});
 
 // A lobed blob: the main body of a drop or pool, with satellite droplets when spattered.
 function blobPath(g, cx, cy, r, lobes, jag) {
@@ -106,11 +97,10 @@ const flashTexture = () => spriteTexture(128, (g, r) => {
 // Fixed-capacity particles kept packed in [0, n): a dead one is swapped with the last, so nothing
 // is allocated per shot. A full layer recycles its oldest slots.
 class Particles {
-  constructor(scene, cap, geometry, material, billboard) {
+  constructor(scene, cap, geometry, material) {
     this.cap = cap;
     this.n = 0;
     this.evict = 0;
-    this.billboard = billboard;
     this.p = new Float32Array(3 * cap);
     this.v = new Float32Array(3 * cap);
     this.size = new Float32Array(cap);
@@ -158,7 +148,7 @@ class Particles {
     this.mesh.instanceColor.array.copyWithin(3 * i, 3 * j, 3 * j + 3);
   }
 
-  update(dt, camera, land) {
+  update(dt, land) {
     const { p, v } = this;
     for (let i = 0; i < this.n;) {
       this.age[i] += dt;
@@ -170,17 +160,11 @@ class Particles {
       for (let k = 0; k < 3; k++) p[3 * i + k] += v[3 * i + k] * dt;
       if (land && land(this, i)) { this.kill(i); continue; }
       _v.fromArray(p, 3 * i);
-      if (this.billboard) {
-        const fade = Math.min(1, (this.life[i] - this.age[i]) / (0.4 * this.life[i]));
-        const s = this.size[i] * (1 + this.grow[i] * this.age[i]) * fade;
-        _m.compose(_v, camera.quaternion, _s.set(s, s, s));
-      } else {
-        _w.fromArray(v, 3 * i);
-        const speed = _w.length();
-        _q.setFromUnitVectors(Z, speed > 1e-4 ? _w.divideScalar(speed) : Z);
-        const s = this.size[i];
-        _m.compose(_v, _q, _s.set(s, s, s * Math.min(4, 1 + 0.05 * speed)));
-      }
+      _w.fromArray(v, 3 * i);
+      const speed = _w.length();
+      _q.setFromUnitVectors(Z, speed > 1e-4 ? _w.divideScalar(speed) : Z);
+      const s = this.size[i];
+      _m.compose(_v, _q, _s.set(s, s, s * Math.min(4, 1 + 0.05 * speed)));
       _m.toArray(this.mesh.instanceMatrix.array, 16 * i);
       i++;
     }
@@ -294,64 +278,6 @@ function pixelFrame(sf, skin) {
   return { a, b, c, d, x: sf.uv.x * W, y: (1 - sf.uv.y) * H };
 }
 
-// Soaked skin around a wound, sagging downhill; overlapping stains from repeat hits darken the
-// segment further.
-function stain(g, R, down, alpha) {
-  g.save();
-  g.rotate(Math.atan2(down[1], down[0]));
-  g.translate(0.35 * R, 0);
-  g.scale(1.4, 1);
-  const grad = g.createRadialGradient(0, 0, 0, 0, 0, R);
-  grad.addColorStop(0, `rgba(58,5,5,${alpha})`);
-  grad.addColorStop(0.6, `rgba(52,5,5,${0.5 * alpha})`);
-  grad.addColorStop(1, 'rgba(50,5,5,0)');
-  g.fillStyle = grad;
-  g.beginPath();
-  g.arc(0, 0, R, 0, 6.28);
-  g.fill();
-  g.restore();
-}
-
-function entryWound(r, down) {
-  return (g) => {
-    stain(g, 0.05, down, 0.55);
-    runLine(g, down, 0, 3.5 * r, 1.3 * r);
-    g.fillStyle = '#5c1611';
-    g.beginPath();
-    g.arc(0, 0, 1.7 * r, 0, 6.28);
-    g.fill();
-    g.fillStyle = '#0c0101';
-    g.beginPath();
-    g.arc(0, 0, r, 0, 6.28);
-    g.fill();
-  };
-}
-
-function exitWound(r, down) {
-  return (g) => {
-    stain(g, 3 * r, down, 0.8);
-    runLine(g, down, 0, 2 * r, 0.7 * r);
-    g.fillStyle = '#3a0705';
-    blobPath(g, 0, 0, 1.1 * r, 6, 0.9);
-    for (const color of ['#7a1a12', '#962d22', '#5a0d09']) {
-      g.fillStyle = color;
-      for (let k = 0; k < 3; k++) blobPath(g, rand(-0.6, 0.6) * r, rand(-0.6, 0.6) * r, rand(0.15, 0.35) * r, 4, 0.8);
-    }
-    g.fillStyle = '#100101';
-    blobPath(g, 0, 0, 0.45 * r, 5, 0.7);
-  };
-}
-
-function runLine(g, down, from, to, width) {
-  g.strokeStyle = 'rgba(78,5,5,0.85)';
-  g.lineCap = 'round';
-  g.lineWidth = width;
-  g.beginPath();
-  g.moveTo(from * down[0], from * down[1]);
-  g.lineTo(to * down[0], to * down[1]);
-  g.stroke();
-}
-
 const holeMark = (r) => (g) => {
   g.fillStyle = 'rgba(30,22,14,0.7)';
   g.beginPath();
@@ -363,8 +289,8 @@ const holeMark = (r) => (g) => {
   g.fill();
 };
 
-export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombie }) {
-  const byBody = new Map();
+export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombie, wounds }) {
+  const byBody = new Map(), radiusOfBody = new Map();
   const boxes = [];
   const white = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
   white.colorSpace = THREE.SRGBColorSpace;
@@ -372,20 +298,21 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   meshes.forEach((mesh, g) => {
     if (!mesh) return;
     const o = infoStride * g, body = geomInfo[o + 8];
+    if (!radiusOfBody.has(body)) radiusOfBody.set(body, geomInfo[o + 1]);
+    if (geomInfo[o + 9] === 1) return;
     if (!byBody.has(body)) byBody.set(body, []);
     byBody.get(body).push(mesh);
     mesh.userData.baseColor = mesh.material.color.clone();
     mesh.userData.radius = geomInfo[o + 1];
-    // Every segment samples a map from the start, so painting the first wound swaps a texture
-    // instead of compiling a new shader mid-fight.
-    if (geomInfo[o + 9] === 1) mesh.material.map = white;
+    // Props sample a map from the start, so the first bullet mark swaps a texture instead of
+    // compiling a new shader mid-fight.
+    if (body !== 0) mesh.material.map = white;
     if (body === 0 && geomInfo[o] === 6) boxes.push({ mesh, half: new THREE.Vector3(geomInfo[o + 1], geomInfo[o + 2], geomInfo[o + 3]) });
   });
 
   const drops = new Particles(scene, DROP_CAP, new THREE.IcosahedronGeometry(1, 0),
-    new THREE.MeshStandardMaterial({ roughness: 0.25 }), false);
-  const mist = new Particles(scene, MIST_CAP, new THREE.PlaneGeometry(1, 1),
-    new THREE.MeshBasicMaterial({ map: softTexture(), transparent: true, depthWrite: false, opacity: 0.5 }), true);
+    new THREE.MeshStandardMaterial({ roughness: 0.25 }));
+  const mist = new Mist(scene, MIST_CAP);
   const decal = (map, roughness, offset) => new THREE.MeshStandardMaterial({
     map, alphaTest: 0.5, roughness, transparent: false, polygonOffset: true, polygonOffsetFactor: offset, polygonOffsetUnits: offset,
   });
@@ -396,12 +323,6 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   const pools = new Marks(scene, Math.max(1, nzombie * POOLS_PER_ZOMBIE), decal(poolTexture(), 0.15, -1));
 
   const skins = new Map();
-  const zombieSkins = Array.from({ length: nzombie }, () => new Set());
-  const wounds = Array.from({ length: nzombie * WOUNDS_PER_ZOMBIE }, () => ({
-    active: false, mesh: null, local: new THREE.Vector3(), normal: new THREE.Vector3(), bleed: 0,
-    skin: null, frame: null, down: [0, 1], run: 0, runMax: 0, width: 0, nextRun: 0, drip: 0,
-  }));
-  const nextWound = new Int32Array(nzombie);
   const poolState = Array.from({ length: nzombie }, () => ({ k: 0, slot: -1, center: new THREE.Vector3(), r: 0, angle: 0 }));
 
   const viewmodel = new THREE.Group();
@@ -426,7 +347,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   let nextTracer = 0;
 
   const raycaster = new THREE.Raycaster();
-  const stats = { updateMs: 0, wounds: 0, splats: 0, holes: 0 };
+  const stats = { updateMs: 0, shotMs: 0, wounds: 0, splats: 0, holes: 0 };
 
   function skinFor(mesh, sf) {
     let skin = skins.get(mesh);
@@ -435,30 +356,6 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       skins.set(mesh, skin);
     }
     return skin;
-  }
-
-  // World down, as a unit direction in the wound's tangent frame, so blood runs downhill.
-  function downIn(mesh, sf) {
-    _v.set(0, 0, -1).applyQuaternion(_q.copy(mesh.quaternion).invert());
-    const x = _v.dot(sf.t1), y = _v.dot(sf.t2), l = Math.hypot(x, y);
-    return l < 0.2 ? [0, 0] : [x / l, y / l];
-  }
-
-  function addWound(zombie, hit, kind) {
-    const sf = surfaceFrame(hit);
-    if (!sf) return;
-    const mesh = hit.object, skin = skinFor(mesh, sf), frame = pixelFrame(sf, skin), down = downIn(mesh, sf);
-    const r = kind === 'exit' ? rand(0.022, 0.034) : kind === 'head' ? rand(0.04, 0.055) : rand(0.0055, 0.0075);
-    skin.paint(frame, kind === 'entry' ? entryWound(r, down) : exitWound(r, down));
-    zombieSkins[zombie].add(mesh);
-    const w = wounds[zombie * WOUNDS_PER_ZOMBIE + (nextWound[zombie]++ % WOUNDS_PER_ZOMBIE)];
-    Object.assign(w, { active: true, mesh, skin, frame, down, bleed: kind === 'entry' ? 0.6 : 1, nextRun: 0.25, drip: 0 });
-    w.run = kind === 'entry' ? 3.5 * r : 2 * r;
-    w.runMax = w.run + rand(0.04, 0.09);
-    w.width = kind === 'entry' ? 1.3 * r : 0.6 * r;
-    w.local.copy(sf.n).multiplyScalar(0.004).add(mesh.worldToLocal(_v.copy(hit.point)));
-    w.normal.copy(sf.n);
-    stats.wounds++;
   }
 
   function cone(out, dir, spread) {
@@ -473,34 +370,47 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       _c.copy(FRESH).lerp(DARK, Math.random());
       drops.spawn(point, _d, rand(size[0], size[1]), 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG);
     }
+    // A fine aerosol: mostly droplets of a centimeter or so that hang dense for a moment, among a
+    // few soft puffs that fill the cloud in. Strong drag keeps it near the wound however fast it
+    // left, so it reads at a distance without throwing blood further than it goes.
     for (let k = 0; k < mistN; k++) {
-      cone(_d, dir, spread * 1.6).multiplyScalar(rand(0.3, 1) * mistSpeed);
-      _c.copy(MIST).multiplyScalar(rand(0.7, 1.2));
-      mist.spawn(point, _d, rand(0.6, 1) * mistSize, rand(0.4, 0.8), _c, 7, 0.4, 4, 0);
+      const fine = Math.random() < 0.75;
+      cone(_d, dir, spread * 1.6).multiplyScalar(rand(0.2, 1) * mistSpeed);
+      _c.copy(MIST).multiplyScalar(rand(0.6, 1.3));
+      const size = (fine ? rand(0.3, 0.6) : rand(1, 2)) * mistSize;
+      mist.spawn(point, _d, size, rand(0.25, 0.7), _c, fine ? 7 : 10, 0.3, fine ? 0.8 : 2.5, fine ? 0.8 : 0.3);
     }
   }
 
-  function fleshHit(s, entry, dir, weapon) {
-    const head = s.limb === 0;
-    const mesh = entry.object;
-    addWound(s.zombie, entry, 'entry');
+  // A round through a zombie: entry wound and back-spatter, then, unless a pellet stops in a
+  // thick segment, the exit wound and the forward spray.
+  const _o = new THREE.Vector3();
+  function fleshHit(s, origin, dir, weapon) {
+    const z = s.zombie, head = s.limb === 0, pellet = weapon === 'shotgun';
+    const entry = wounds.entry(z, s.body, origin, dir, _p.set(...s.point));
+    if (!entry) return null;
+    const at = wounds.point(z, entry, new THREE.Vector3());
+    wounds.add(z, entry, 'entry', dir);
+    stats.wounds++;
     _n.copy(dir).negate();
-    const pellet = weapon === 'shotgun';
-    spray(entry.point, _n, pellet
-      ? { n: 6, speed: [0.8, 2.5], spread: 0.6, size: [0.003, 0.007], mistN: 3, mistSize: 0.06, mistSpeed: 1.2 }
-      : { n: 10, speed: [1, 3], spread: 0.5, size: [0.003, 0.008], mistN: 4, mistSize: 0.08, mistSpeed: 1.5 });
-    if (pellet && mesh.userData.radius >= 0.05 && !head) return;
-    raycaster.set(_v.copy(entry.point).addScaledVector(dir, 0.8), _w.copy(dir).negate());
-    raycaster.far = 0.8;
-    const exit = raycaster.intersectObject(mesh, false)[0];
-    if (!exit || exit.point.distanceTo(entry.point) < 0.01) return;
-    addWound(s.zombie, exit, head ? 'head' : 'exit');
-    spray(exit.point, dir, head
-      ? { n: 90, speed: [3, 11], spread: 0.45, size: [0.004, 0.014], mistN: 24, mistSize: 0.13, mistSpeed: 6 }
-      : pellet ? { n: 15, speed: [3, 8], spread: 0.35, size: [0.003, 0.008], mistN: 5, mistSize: 0.1, mistSpeed: 4 }
-        : { n: 40, speed: [3, 10], spread: 0.3, size: [0.003, 0.011], mistN: 14, mistSize: 0.14, mistSpeed: 5 });
+    spray(at, _n, pellet
+      ? { n: 6, speed: [0.8, 2.5], spread: 0.6, size: [0.003, 0.007], mistN: 60, mistSize: 0.04, mistSpeed: 1.4 }
+      : { n: 12, speed: [1, 3], spread: 0.5, size: [0.003, 0.008], mistN: 140, mistSize: 0.045, mistSpeed: 1.8 });
+    if (pellet && segmentRadius(s.body) >= 0.05 && !head) return at;
+    const exit = wounds.exit(z, entry, origin, dir);
+    if (!exit) return at;
+    const out = wounds.point(z, exit, _o);
+    if (out.distanceTo(at) < 0.01) return at;
+    wounds.add(z, exit, head ? 'head' : 'exit', dir);
+    stats.wounds++;
+    spray(out, dir, head
+      ? { n: 90, speed: [3, 11], spread: 0.45, size: [0.004, 0.014], mistN: 500, mistSize: 0.06, mistSpeed: 6 }
+      : pellet ? { n: 15, speed: [3, 8], spread: 0.35, size: [0.003, 0.008], mistN: 80, mistSize: 0.04, mistSpeed: 3.5 }
+        : { n: 45, speed: [3, 10], spread: 0.3, size: [0.003, 0.011], mistN: 280, mistSize: 0.05, mistSpeed: 5 });
+    return at;
   }
 
+  const segmentRadius = (body) => radiusOfBody.get(body) ?? 0.1;
   function surfaceHit(entry, dir, isStatic) {
     _n.copy(entry.face.normal).transformDirection(entry.object.matrixWorld);
     if (isStatic) {
@@ -517,7 +427,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     _w.copy(dir).reflect(_n).lerp(_n, 0.5).normalize();
     for (let k = 0; k < 12; k++) {
       cone(_d, _w, 0.7).multiplyScalar(rand(0.6, 3));
-      mist.spawn(entry.point, _d, rand(0.06, 0.13), rand(0.5, 1.1), _c.copy(DUST).multiplyScalar(rand(0.8, 1.3)), 5, -0.2, 2.5, 0);
+      mist.spawn(entry.point, _d, rand(0.06, 0.13), rand(0.5, 1.1), _c.copy(DUST).multiplyScalar(rand(0.8, 1.3)), 5, -0.2, 2.5, 0.5);
     }
     for (let k = 0; k < 5; k++) {
       cone(_d, _w, 0.6).multiplyScalar(rand(1.5, 4));
@@ -566,25 +476,17 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     return false;
   }
 
-  function updateWounds(dt) {
-    for (const w of wounds) {
+  // Drips fall from where each bleeding wound is now on the skinned body.
+  function updateDrips(dt) {
+    for (const w of wounds.wounds) {
       if (!w.active) continue;
-      w.bleed *= Math.exp(-dt / 30);
-      if (w.bleed < 0.05) { w.active = false; continue; }
       // Accumulated so the drip rate does not depend on the frame rate.
-      w.drip += w.bleed * 2.5 * dt * rand(0.5, 1.5);
+      w.drip = (w.drip ?? 0) + w.bleed * 2.5 * dt * rand(0.5, 1.5);
       for (; w.drip >= 1; w.drip--) {
-        w.mesh.localToWorld(_p.copy(w.local));
-        _n.copy(w.normal).transformDirection(w.mesh.matrixWorld).multiplyScalar(rand(0.05, 0.25));
+        wounds.worldPoint(w, _p);
+        wounds.worldNormal(w, _n).multiplyScalar(rand(0.05, 0.25));
         _c.copy(FRESH).lerp(DARK, Math.random() * 0.5);
         drops.spawn(_p, _n, rand(0.003, 0.006), 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG);
-      }
-      w.nextRun -= dt;
-      if (w.nextRun <= 0 && w.run < w.runMax && (w.down[0] || w.down[1])) {
-        const step = rand(0.006, 0.015);
-        w.skin.paint(w.frame, (g) => runLine(g, w.down, w.run, w.run + step, w.width * Math.max(0.35, 1 - w.run / (w.runMax + 0.05))));
-        w.run += step;
-        w.nextRun = rand(0.15, 0.4);
       }
     }
   }
@@ -592,25 +494,21 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   function updatePools(dt, zombieState, stride) {
     for (let z = 0; z < nzombie; z++) {
       const height = zombieState[stride * z + SF.height], speed = zombieState[stride * z + SF.speed];
-      let bleed = 0, src = null;
-      for (let k = 0; k < WOUNDS_PER_ZOMBIE; k++) {
-        const w = wounds[z * WOUNDS_PER_ZOMBIE + k];
-        if (w.active && w.bleed > bleed) { bleed = w.bleed; src = w; }
+      let bleed = 0, src = null, total = 0;
+      for (const w of wounds.wounds) {
+        if (!w.active || w.z !== z) continue;
+        total += w.bleed;
+        if (w.bleed > bleed) { bleed = w.bleed; src = w; }
       }
       const ps = poolState[z];
       if (!src || height > 0.5 || speed > 0.25) continue;
-      src.mesh.localToWorld(_p.copy(src.local));
+      wounds.worldPoint(src, _p);
       _p.z = 0.0025;
       if (ps.slot < 0 || ps.center.distanceTo(_p) > 0.5) {
         ps.slot = z * POOLS_PER_ZOMBIE + (ps.k++ % POOLS_PER_ZOMBIE);
         ps.center.copy(_p);
         ps.r = 0.05;
         ps.angle = Math.random() * 6.28;
-      }
-      let total = 0;
-      for (let k = 0; k < WOUNDS_PER_ZOMBIE; k++) {
-        const w = wounds[z * WOUNDS_PER_ZOMBIE + k];
-        if (w.active) total += w.bleed;
       }
       ps.r = Math.min(0.9, ps.r + dt * 0.012 * total / (1 + 3 * ps.r));
       pools.put(ps.slot, ps.center, SPLAT_UP, _w.set(Math.cos(ps.angle), Math.sin(ps.angle), 0), 2 * ps.r, 1.6 * ps.r, POOL);
@@ -622,7 +520,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     viewmodel,
     drops,
     mist,
-    wounds,
+    wounds: wounds.wounds,
 
     // The gun fires on input, before the worker answers, so the flash never waits on physics.
     muzzle(weapon) {
@@ -637,6 +535,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     shot({ weapon, origin, shots }) {
       const o = new THREE.Vector3(...origin);
       const from = viewmodel.visible ? camera.localToWorld(_u.copy(MUZZLE)).clone() : o.clone().addScaledVector(_u.set(...shots[0].dir), 0.5);
+      const t0 = performance.now();
       for (const m of meshes) m?.updateMatrixWorld();
       shots.forEach((s, k) => {
         const dir = new THREE.Vector3(...s.dir);
@@ -645,25 +544,27 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
           return;
         }
         const point = new THREE.Vector3(...s.point);
+        if (s.zombie >= 0) {
+          const at = fleshHit(s, o, dir, weapon);
+          if (k < 3) tracer(from, at ?? point);
+          return;
+        }
         raycaster.set(o, dir);
         raycaster.far = o.distanceTo(point) + 0.3;
         const entry = raycaster.intersectObjects(byBody.get(s.body) ?? [], false)[0];
         if (k < 3) tracer(from, entry?.point ?? point);
-        if (!entry) return;
-        if (s.zombie >= 0) fleshHit(s, entry, dir, weapon);
-        else surfaceHit(entry, dir, s.body === 0);
+        if (entry) surfaceHit(entry, dir, s.body === 0);
       });
+      stats.shotMs += performance.now() - t0;
       const flesh = shots.filter((s) => s.zombie >= 0);
       if (weapon === 'shotgun' && flesh.length > 2) {
         const c = flesh.reduce((acc, s) => acc.add(_v.set(...s.point)), new THREE.Vector3()).divideScalar(flesh.length);
-        spray(c, _d.set(...flesh[0].dir), { n: 40, speed: [2, 8], spread: 0.8, size: [0.003, 0.01], mistN: 16, mistSize: 0.16, mistSpeed: 4 });
+        spray(c, _d.set(...flesh[0].dir), { n: 40, speed: [2, 8], spread: 0.8, size: [0.003, 0.01], mistN: 120, mistSize: 0.08, mistSpeed: 3 });
       }
     },
 
     clearZombie(z) {
-      for (const mesh of zombieSkins[z]) skins.get(mesh).clear();
-      zombieSkins[z].clear();
-      for (let k = 0; k < WOUNDS_PER_ZOMBIE; k++) wounds[z * WOUNDS_PER_ZOMBIE + k].active = false;
+      wounds.clear(z);
       poolState[z].slot = -1;
     },
 
@@ -683,9 +584,10 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
         t.mesh.quaternion.setFromUnitVectors(Z, t.dir);
         t.mesh.scale.set(0.006, 0.006, Math.max(0.05, head - tail));
       }
-      drops.update(dt, camera, land);
-      mist.update(dt, camera, null);
-      updateWounds(dt);
+      drops.update(dt, land);
+      mist.update(dt);
+      updateDrips(dt);
+      wounds.update(dt);
       if (zombieState) updatePools(dt, zombieState, stride);
       stats.updateMs = performance.now() - t0;
     },

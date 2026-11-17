@@ -1,8 +1,10 @@
 import * as THREE from 'three';
+import { WebGPURenderer } from 'three/webgpu';
 import { Brain, Limbs, SF, EYE_HEIGHT, DT, Weapons } from './core.js';
 import { createGore } from './gore.js';
 import { restSkeleton, loadBodyAsset, fitBody } from './body.js';
-import { createZombieBodies, skinMaterial } from './zombies.js';
+import { createZombieBodies, loadSkin, loadWoundAtlas, SHADOW_LAYER } from './zombies.js';
+import { createWounds } from './wounds.js';
 import { createSfx } from './sfx.js';
 
 const params = new URLSearchParams(location.search);
@@ -14,19 +16,11 @@ const GEOM = { plane: 0, sphere: 2, capsule: 3, ellipsoid: 4, cylinder: 5, box: 
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
-async function makeRenderer() {
-  try {
-    const { WebGPURenderer } = await import('three/webgpu');
-    const r = new WebGPURenderer({ antialias: true });
-    await r.init();
-    return { renderer: r, backend: r.backend.isWebGPUBackend ? 'WebGPU' : 'WebGPU renderer (WebGL2 backend)' };
-  } catch (err) {
-    console.warn('WebGPURenderer unavailable, using WebGLRenderer', err);
-    return { renderer: new THREE.WebGLRenderer({ antialias: true }), backend: 'WebGL2' };
-  }
-}
-
-const { renderer, backend } = await makeRenderer();
+// WebGPURenderer runs on WebGPU where it can and on WebGL2 otherwise; the skin and wound
+// materials are node materials, so there is no WebGLRenderer path.
+const renderer = new WebGPURenderer({ antialias: true });
+await renderer.init();
+const backend = renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGPU renderer (WebGL2 backend)';
 renderer.setPixelRatio(devicePixelRatio);
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
@@ -41,6 +35,7 @@ scene.add(new THREE.HemisphereLight(0xb8c4c8, 0x2a2620, 1.4));
 const sun = new THREE.DirectionalLight(0xfff1dc, 2.2);
 sun.position.set(-6, -8, 14);
 sun.castShadow = true;
+sun.shadow.camera.layers.enable(SHADOW_LAYER);
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.bias = -0.0005;
 sun.shadow.normalBias = 0.03;
@@ -67,12 +62,15 @@ function geomMesh(info, o) {
 }
 
 const showCapsules = params.has('capsules');
-const [rest, bodyAsset] = await Promise.all([
+const visual = new URL('../assets/visual/', import.meta.url);
+const [rest, bodyAsset, woundAtlas] = await Promise.all([
   fetch(new URL('../assets/humanoid.xml', import.meta.url)).then((r) => r.text()).then(restSkeleton),
-  loadBodyAsset(new URL('../assets/visual/', import.meta.url)),
+  loadBodyAsset(visual),
+  loadWoundAtlas(visual),
 ]);
+const skin = loadSkin(visual);
 const bodyFit = fitBody(bodyAsset, rest);
-let zombieBodies = null;
+let zombieBodies = null, wounds = null;
 
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
 const meshes = [];
@@ -106,7 +104,7 @@ function respawn(zombie, x, y, yaw) {
 }
 
 window.__dw = { ready: false, backend, bench, player, stats: null, zombies: [], resetStats: () => worker.postMessage({ type: 'resetStats' }),
-  shootBody: (name, w = 'pistol', zombie = 0) => fire(w, { target: { name, zombie } }, true),
+  shootBody: (name, w = 'pistol', zombie = 0, offset) => fire(w, { target: { name, zombie, offset } }, true),
   shoot: (w, dir) => fire(w, { dir }, true),
   film: (ms) => new Promise((resolve) => {
     filming = true;
@@ -115,14 +113,15 @@ window.__dw = { ready: false, backend, bench, player, stats: null, zombies: [], 
   }),
   shove: () => worker.postMessage({ type: 'shove' }),
   respawn: (x, y, yaw, zombie = 0) => respawn(zombie, x, y, yaw),
-  gore: () => gore, bodies: () => zombieBodies };
+  gore: () => gore, bodies: () => zombieBodies, wounds: () => wounds, rest: () => rest, fit: () => bodyFit, pose: () => latest?.pose, renderer };
 
 worker.onmessage = ({ data }) => {
   switch (data.type) {
     case 'loaded': worker.postMessage({ type: 'init', nzombies, bodies: bodyFit.boneBody }); break;
     case 'ready':
       nzombie = data.nzombie;
-      zombieBodies = createZombieBodies({ scene, asset: bodyAsset, material: skinMaterial(new URL('../assets/visual/', import.meta.url)), fit: bodyFit, nzombie, boneBodyIds: data.boneBodyIds, geomInfo: data.geomInfo, infoStride });
+      zombieBodies = createZombieBodies({ scene, asset: bodyAsset, fit: bodyFit, nzombie, boneBodyIds: data.boneBodyIds, geomInfo: data.geomInfo, infoStride });
+      wounds = createWounds({ renderer, scene, bodies: zombieBodies, asset: bodyAsset, skin, atlas: woundAtlas });
       for (let g = 0; g < data.ngeom; g++) {
         const o = infoStride * g;
         const mesh = data.geomInfo[o + 9] === 3 ? null : geomMesh(data.geomInfo, o);
@@ -132,7 +131,7 @@ worker.onmessage = ({ data }) => {
         }
         meshes.push(mesh);
       }
-      gore = createGore({ scene, camera, meshes, geomInfo: data.geomInfo, infoStride, nzombie });
+      gore = createGore({ scene, camera, meshes, geomInfo: data.geomInfo, infoStride, nzombie, wounds });
       window.__dw.ready = true;
       break;
     case 'frame':
@@ -206,7 +205,7 @@ function movePlayer(dt) {
 }
 
 function applyPose(pose) {
-  zombieBodies?.update(pose);
+  zombieBodies?.update(pose, camera);
   for (let g = 0; g < meshes.length; g++) {
     const mesh = meshes[g];
     if (!mesh) continue;

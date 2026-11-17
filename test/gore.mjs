@@ -1,6 +1,8 @@
 // Browser checks for wound ballistics on the live page with 20 zombies: hits come back with wound
 // data, wounds bleed from where the segment is now, misses leave marks, effects stay inside their
-// pools, and what the effects cost per frame while all 20 are being shot.
+// pools, the skinned mesh follows the physics bodies through a fall, a wound stays put on the
+// moving mesh, blood runs across segments, and what the effects and skinning cost per frame while
+// all 20 are being shot.
 // usage: NODE_PATH=$(npm root -g) node test/gore.mjs
 import { createRequire } from 'module';
 import { spawn } from 'child_process';
@@ -35,7 +37,7 @@ try {
     const t0 = last;
     const tick = (now) => {
       frames.push(now - last);
-      gore.push(window.__dw.gore().stats.updateMs);
+      gore.push(window.__dw.gore().stats.updateMs + window.__dw.bodies().stats.updateMs);
       last = now;
       if (now - t0 < dur) requestAnimationFrame(tick);
       else resolve({ frames, gore });
@@ -72,7 +74,7 @@ try {
   {
     // Drips must leave the wound where the torso is now, not where it was when shot. Drops born this
     // frame with a drip's low speed are drips; their distance to the torso is checked every frame
-    // from 1 s after the shot, once the zombie has walked on.
+    // from 1 s after the shot, once the zombie has walked on, until a dozen have been seen.
     const start = await page.evaluate(() => [window.__dw.zombies[0].x, window.__dw.zombies[0].y]);
     await page.waitForTimeout(1000);
     const drift = await page.evaluate(() => new Promise((resolve) => {
@@ -83,7 +85,7 @@ try {
           const speed = Math.hypot(d.v[3 * i], d.v[3 * i + 1]);
           if (d.flags[i] & 1 && d.age[i] <= 0.051 && speed < 0.3) near.push(Math.hypot(d.p[3 * i] - z.x, d.p[3 * i + 1] - z.y));
         }
-        if (now - t0 < 4000) requestAnimationFrame(tick);
+        if (now - t0 < 4000 || (near.length < 12 && now - t0 < 20000)) requestAnimationFrame(tick);
         else resolve({ x: z.x, y: z.y, near });
       };
       requestAnimationFrame(tick);
@@ -94,7 +96,8 @@ try {
       `torso walked ${fmt(moved)} m; ${drift.near.length} fresh drips seen, ${far} more than 0.35 m from the torso`);
   }
 
-  // Sustained fire: a pistol shot every 150 ms and a shotgun blast every 600 ms at random zombies.
+  // Sustained fire for 20 s, so the slow software renderer still gives the percentiles enough frames:
+  // a pistol shot every 150 ms and a shotgun blast every 600 ms at random zombies.
   await page.evaluate(() => {
     const parts = ['torso', 'head', 'waist_lower', 'thigh_left', 'shin_right', 'upper_arm_left'];
     let k = 0;
@@ -103,7 +106,7 @@ try {
       window.__dw.shootBody(parts[Math.floor(Math.random() * parts.length)], k++ % 4 === 3 ? 'shotgun' : 'pistol', z);
     }, 150);
   });
-  const firing = await sample(10000);
+  const firing = await sample(20000);
   await page.evaluate(() => clearInterval(window.__fire));
   const after = await page.evaluate(() => {
     const g = window.__dw.gore();
@@ -113,8 +116,159 @@ try {
     `scene objects ${children} -> ${after.children}; live drops ${after.drops}/${after.dropCap}, mist ${after.mist}/${after.mistCap}; ${after.wounds} wounds, ${after.splats} splats, ${after.holes} holes so far`);
 
   const g = summary(firing.gore), fi = summary(firing.frames), fd = summary(idle.frames);
-  check('effects affordable', g.p95 < 2, `effects update ${fmt(g.mean)} ms mean, ${fmt(g.p95)} ms p95, ${fmt(g.max)} ms max per frame under fire (need p95 < 2 ms)`);
+  check('effects affordable', g.p95 < 3, `effects and skinning ${fmt(g.mean)} ms mean, ${fmt(g.p95)} ms p95, ${fmt(g.max)} ms max per frame under fire (need p95 < 3 ms)`);
   console.log(`INFO  frame interval idle ${fmt(fd.mean, 1)} ms mean (p95 ${fmt(fd.p95, 1)}), under fire ${fmt(fi.mean, 1)} ms mean (p95 ${fmt(fi.p95, 1)}); software rendering, so these are upper bounds`);
+
+  // The rest of the checks stop the clock and step it with the page's film hook, so they see every
+  // frame however slow the renderer is.
+  await page.evaluate(() => {
+    const dw = window.__dw, W = dw.wounds(), B = dw.bodies();
+    const bone = (z, k) => B.zombies[z].mesh.skeleton.bones[k].matrixWorld;
+    // Max alpha of zombie z's blood layer in a 7 px window around uv.
+    window.__alphaAt = async (z, uv) => {
+      const N = 1024, rt = W.blood.targets[z], x = Math.round(uv[0] * N) - 3;
+      const y = Math.round((dw.backend.includes('WebGL') ? 1 - uv[1] : uv[1]) * N) - 3;
+      const px = await dw.renderer.readRenderTargetPixelsAsync(rt, x, y, 7, 7);
+      let a = 0;
+      for (let i = 3; i < px.length; i += 4) a = Math.max(a, px[i]);
+      return a / 255;
+    };
+    // How far wound w is from where its segment's bone carries the spot it was made at, and how far
+    // the centroid of its skinned decal patch is from it.
+    window.__anchor = (w) => {
+      const now = W.worldPoint(w, w.bind.clone()), seg = w.seg;
+      const pred = w.made.clone().applyMatrix4(w.madeInv).applyMatrix4(bone(w.z, seg));
+      const d = W.decals[w.z], A = d.mesh.geometry.attributes, sk = d.mesh.skeleton;
+      const c = w.bind.clone().set(0, 0, 0), v = c.clone(), m = bone(w.z, 0).clone();
+      let n = 0;
+      for (let o = w.slot * 72 * 3; o < (w.slot + 1) * 72 * 3; o++) {
+        if (A.skinWeight.getX(o) + A.skinWeight.getY(o) + A.skinWeight.getZ(o) + A.skinWeight.getW(o) < 0.5) continue;
+        const acc = v.clone().set(0, 0, 0);
+        for (let k = 0; k < 4; k++) {
+          const wt = A.skinWeight.getComponent(o, k);
+          if (!wt) continue;
+          const b = A.skinIndex.getComponent(o, k);
+          m.multiplyMatrices(sk.bones[b].matrixWorld, sk.boneInverses[b]);
+          acc.addScaledVector(v.fromBufferAttribute(A.position, o).applyMatrix4(m), wt);
+        }
+        c.add(acc);
+        n++;
+      }
+      return { drift: now.distanceTo(pred), decal: c.divideScalar(n).distanceTo(now) };
+    };
+    // Each joint's ring of vertices blended between a segment and its parent: skinned now, against
+    // where the two physics bodies, read straight from the physics pose, carry that ring from the
+    // rest pose (the mean of the child's and the parent's carry). Zero when the mesh moves with
+    // the bodies; a stale, misassigned or wrongly composed bone moves it by the body's travel.
+    const rest = dw.rest(), fit = dw.fit(), S = W.surface;
+    const restGeom = fit.boneBody.map((b) => rest.get(b).geoms[0]);
+    const parentSeg = fit.boneBody.map((b) => fit.boneBody.indexOf(rest.get(b).parent));
+    const rings = fit.boneBody.map((_, k) => {
+      const p = parentSeg[k];
+      if (p < 0) return null;
+      const verts = [];
+      for (let v = 0; v < S.nv; v++) {
+        const w = [0, 1, 2, 3].map((j) => [S.skinIndex[4 * v + j], S.skinWeight[4 * v + j] / 255]).sort((a, b) => b[1] - a[1]);
+        if (w[1][1] >= 0.3 && ((w[0][0] === k && w[1][0] === p) || (w[0][0] === p && w[1][0] === k))) verts.push(v);
+      }
+      const c = W.wounds[0].bind.clone().set(0, 0, 0), v3 = c.clone(), m = restGeom[0].clone();
+      for (const v of verts) {
+        for (let j = 0; j < 4; j++) {
+          const wt = S.skinWeight[4 * v + j] / 255;
+          if (!wt) continue;
+          const b = S.skinIndex[4 * v + j];
+          m.multiplyMatrices(restGeom[b], fit.boneInverses[b]);
+          c.addScaledVector(v3.fromArray(S.pos, 3 * v).applyMatrix4(m), wt);
+        }
+      }
+      return { k, p, verts, rest: c.divideScalar(verts.length || 1) };
+    }).filter((r) => r && r.verts.length);
+    const geomNow = (z, k, out) => {
+      const pose = dw.pose(), o = 7 * B.zombies[z].boneGeom[k];
+      return out.compose({ x: pose[o], y: pose[o + 1], z: pose[o + 2] },
+        { _w: pose[o + 3], _x: pose[o + 4], _y: pose[o + 5], _z: pose[o + 6] }, { x: 1, y: 1, z: 1 });
+    };
+    window.__jointError = (z) => {
+      let worst = { err: 0, name: '' };
+      const m = restGeom[0].clone();
+      for (const r of rings) {
+        const c = r.rest.clone().set(0, 0, 0), v = c.clone();
+        for (const i of r.verts) c.add(B.vertex(z, i, v));
+        c.divideScalar(r.verts.length);
+        const carry = (k) => r.rest.clone().applyMatrix4(m.copy(restGeom[k]).invert().premultiply(geomNow(z, k, m.clone())));
+        const err = c.distanceTo(carry(r.k).add(carry(r.p)).multiplyScalar(0.5));
+        if (err > worst.err) worst = { err, name: B.segments[r.k] };
+      }
+      return worst;
+    };
+  });
+  const film = (ms) => page.evaluate((m) => window.__dw.film(m), ms);
+  await film(100);
+  await page.evaluate(() => { window.__dw.respawn(3, 0.2, Math.PI, 0); window.__dw.player.yaw = 0; });
+  await film(600);
+  await page.evaluate(() => window.__dw.shootBody('torso', 'pistol', 0, [0, 0, -0.1]));
+  await film(50);
+  const marked = await page.evaluate(() => {
+    const W = window.__dw.wounds(), live = W.wounds.filter((w) => w.active && w.z === 0);
+    for (const w of live) {
+      w.made = W.worldPoint(w, w.bind.clone());
+      w.madeInv = window.__dw.bodies().zombies[0].mesh.skeleton.bones[w.seg].matrixWorld.clone().invert();
+    }
+    return live.map((w) => w.kind);
+  });
+  let drift = 0, decal = 0;
+  for (let k = 0; k < 60; k++) {
+    await film(100);
+    const a = await page.evaluate(() => window.__dw.wounds().wounds.filter((w) => w.active && w.z === 0 && w.made).map(window.__anchor));
+    for (const x of a) { drift = Math.max(drift, x.drift); decal = Math.max(decal, x.decal); }
+  }
+  {
+    const end = await page.evaluate(async () => {
+      const W = window.__dw.wounds(), live = W.wounds.filter((w) => w.active && w.z === 0 && w.made);
+      const alpha = [];
+      for (const w of live) alpha.push(await window.__alphaAt(0, W.locate(0, w.tri, w.bind, w.bind.clone()).uv));
+      return { alpha, moved: Math.hypot(window.__dw.zombies[0].x - 3, window.__dw.zombies[0].y - 0.2) };
+    });
+    const painted = end.alpha.length === 2 && end.alpha.every((a) => a > 0.5);
+    check('wound stays on the skinned body', marked.length === 2 && drift < 0.02 && decal < 0.02 && painted,
+      `${marked.join(' and ')} wounds over 6 s as the body moved ${fmt(end.moved)} m: ${fmt(100 * drift, 1)} cm from where their segment carried them, decal patches within ${fmt(100 * decal, 1)} cm, blood under them at alpha ${end.alpha.map((a) => fmt(a)).join(', ')} (need < 2 cm, < 2 cm, > 0.5)`);
+  }
+  {
+    const run = await page.evaluate(async () => {
+      const W = window.__dw.wounds(), S = W.surface, segs = window.__dw.bodies().segments;
+      const exit = W.wounds.find((w) => w.active && w.z === 0 && w.kind === 'exit');
+      const runs = W.runs.filter((r) => r.z === 0 && r.segs.size > 1);
+      const best = runs.sort((a, b) => b.segs.size - a.segs.size)[0];
+      if (!best || !exit) return { crossed: [], runs: W.runs.filter((r) => r.z === 0 && r.segs.size).length };
+      const at = W.locate(0, best.tri, best.p, best.p.clone());
+      return {
+        crossed: [...best.segs].map((k) => segs[k]),
+        drop: W.worldPoint(exit, exit.bind.clone()).z - at.world.z,
+        alpha: await window.__alphaAt(0, at.uv),
+        runs: runs.length,
+        cloth: S.cloth[S.idx[3 * best.tri]],
+      };
+    });
+    check('blood runs across segments', run.crossed.length > 1 && run.drop > 0.03 && run.alpha > 0.2,
+      run.crossed.length > 1
+        ? `a run from the exit wound crossed ${run.crossed.join(' -> ')}, ending ${fmt(100 * run.drop, 1)} cm lower, painted at alpha ${fmt(run.alpha)} where it ended (need > 1 segment, > 3 cm, > 0.2)`
+        : `no run crossed a segment boundary (${run.runs} runs)`);
+  }
+  {
+    for (let k = 0; k < 3; k++) {
+      await page.evaluate(() => window.__dw.shootBody('torso', 'shotgun', 0));
+      await film(400);
+    }
+    let worst = { err: 0, name: '' }, low = Infinity;
+    for (let k = 0; k < 50; k++) {
+      await film(50);
+      const j = await page.evaluate(() => ({ ...window.__jointError(0), height: window.__dw.zombies[0].height }));
+      if (j.err > worst.err) worst = j;
+      low = Math.min(low, j.height);
+    }
+    check('skin follows the bodies in a fall', low < 0.5 && worst.err < 0.02,
+      `three shotgun blasts dropped the pelvis to ${fmt(low)} m; worst joint ring ${fmt(100 * worst.err, 1)} cm from where its two bodies carry it (${worst.name}) over 2.5 s (need < 2 cm)`);
+  }
 } finally {
   await browser.close();
   server.kill();

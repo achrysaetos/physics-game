@@ -26,13 +26,16 @@ try {
   // Test cameras follow the zombie: side is 1.6 m off the line of fire, a little behind it, so the
   // exit side and the ground under it stay in frame; back looks at the exit wounds.
   const views = { side: { eye: [0.5, -1.6, 1.3], look: [0.25, 0, 0.8] }, back: { eye: [1.3, -0.5, 1.5], look: [0, 0, 0.9] },
-    front: { eye: [-0.9, -0.25, 1.35], look: [0, 0, 1.0] }, down: { eye: [0.9, -1.5, 1.4], look: [0, 0, 0.25] } };
+    front: { eye: [-0.9, -0.25, 1.35], look: [0, 0, 1.0] }, down: { eye: [0.9, -1.5, 1.4], look: [0, 0, 0.25] },
+    close: { eye: [-0.45, -0.7, 1.4], look: [0, 0, 1.15] }, closeback: { eye: [0.55, -0.6, 1.4], look: [0, 0, 1.15] } };
   if (views[view]) await page.evaluate((v) => { window.__dw.view = { follow: true, ...v }; }, views[view]);
   const film = (ms) => page.evaluate((m) => window.__dw.film(m), ms);
   await film(1200);
   // 'floor' aims at the ground half a meter beside the zombie's feet, to show a miss.
   const shoot = () => page.evaluate(({ n, w }) => {
     const { player, zombies } = window.__dw;
+    // 'chest' is mid-sternum: the torso body's origin sits at the top of the chest.
+    if (n === 'chest') return window.__dw.shootBody('torso', w, 0, [0, 0, -0.1]);
     if (n !== 'floor') return window.__dw.shootBody(n, w);
     return window.__dw.shoot(w, [zombies[0].x - player.x, zombies[0].y + 0.5 - player.y, -1.6]);
   }, { n: name, w: weapon });
