@@ -117,6 +117,17 @@ const SCENES = {
   };
 }
 
+{
+  // test/floorlife.mjs's leg-shot fall: pistol rounds to alternate thighs, half a second apart.
+  const seed = Number(process.env.SEED ?? 1), walk = 1.5 + 0.13 * seed;
+  SCENES['legs-floor'] = {
+    follow: true, eye: [1.4, -2.2, 1.8], lookZ: 0.2, showPlayer: true,
+    events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: 4 + (seed % 3), y: 0.3 * (seed % 2 ? 1 : -1), yaw: Math.PI },
+      ...[0, 1].map((n) => ({ t: walk + 0.5 * n, type: 'shoot', body: (seed + n) % 2 ? 'thigh_left' : 'thigh_right', child: (seed + n) % 2 ? 'shin_left' : 'shin_right', impulse: PISTOL_IMPULSE }))],
+    frames: range(walk + 2, 2, 90), title: `leg-shot fall seed ${seed}: pistol rounds to the thighs from ${walk.toFixed(2)} s; on the floor, 2 s apart`,
+  };
+}
+
 const [name = 'walk', out = `docs/realism/${name}.png`, from, step, count] = process.argv.slice(2);
 const scene = SCENES[name];
 if (!scene) throw new Error(`unknown scene ${name}; known: ${Object.keys(SCENES).join(' ')}`);
