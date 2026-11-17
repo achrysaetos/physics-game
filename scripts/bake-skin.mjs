@@ -178,10 +178,11 @@ function rasterize(geo, normals, skin) {
   return { P, Nm, seg, grp };
 }
 
-// Pads every UV island outward so filtering and mipmaps never pull in the background.
-function dilate(img, channels, mask, passes) {
+// Pads every UV island outward until the whole atlas is filled, so filtering and mipmaps never
+// pull in the background, and nor does a coarse level's triangle that spans two islands.
+function dilate(img, channels, mask) {
   const m = Uint8Array.from(mask);
-  for (let pass = 0; pass < passes; pass++) {
+  for (let more = true; more;) {
     const add = [];
     for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
       const k = y * N + x;
@@ -197,6 +198,7 @@ function dilate(img, channels, mask, passes) {
       if (n) add.push([k, acc.map((a) => a / n)]);
     }
     for (const [k, v] of add) { m[k] = 1; for (let c = 0; c < channels; c++) img[channels * k + c] = v[c]; }
+    more = add.length > 0;
   }
 }
 
@@ -369,9 +371,9 @@ export function bakeTextures({ geo, normals, J, skin, S, out }) {
     const l = Math.hypot(du, dv, 1);
     normal.set([-du / l, -dv / l, 1 / l], 3 * k);
   }
-  dilate(albedo, 3, mask, 8);
-  dilate(mat, 3, mask, 8);
-  dilate(normal, 3, mask, 8);
+  dilate(albedo, 3, mask);
+  dilate(mat, 3, mask);
+  dilate(normal, 3, mask);
   for (let k = 0; k < N * N; k++) if (!normal[3 * k] && !normal[3 * k + 1] && !normal[3 * k + 2]) normal[3 * k + 2] = 1;
 
   const to8 = (src, f) => Uint8Array.from({ length: src.length }, (_, i) => Math.max(0, Math.min(255, Math.round(f(src[i], i)))));

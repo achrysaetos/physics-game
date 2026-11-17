@@ -50,12 +50,13 @@ try {
       area[k] = Math.abs(det) / 2;
     });
     const sigma = new Float64Array(2 * tris.length);
-    // sigma1, sigma2 of every shoulder triangle for zombie 0 as it is skinned now.
-    window.__stretch = () => {
+    // sigma1, sigma2 of every shoulder triangle for zombie 0 as it is skinned now, with or without
+    // the shoulder correctives.
+    window.__stretch = (corrected = true) => {
       tris.forEach((t, k) => {
-        B.vertex(0, S.idx[3 * t], a);
-        B.vertex(0, S.idx[3 * t + 1], b).sub(a);
-        B.vertex(0, S.idx[3 * t + 2], c).sub(a);
+        B.vertex(0, S.idx[3 * t], a, corrected);
+        B.vertex(0, S.idx[3 * t + 1], b, corrected).sub(a);
+        B.vertex(0, S.idx[3 * t + 2], c, corrected).sub(a);
         const [i00, i01, i10, i11] = inv.subarray(4 * k, 4 * k + 4);
         // F = [b c] * inv, 3x2; its singular values from F^T F.
         const f0 = e1.copy(b).multiplyScalar(i00).addScaledVector(c, i10), f1 = e2.copy(b).multiplyScalar(i01).addScaledVector(c, i11);
@@ -86,6 +87,7 @@ try {
         g.setAttribute('heat', new THREE.BufferAttribute(new Float32Array(2 * S.nv), 2));
         const m = new MeshBasicNodeMaterial(), h = attribute('heat', 'vec2');
         m.colorNode = mix(mix(vec3(1), vec3(0.1, 0.3, 1), clamp(h.y, 0, 1)), vec3(1, 0.1, 0.05), clamp(h.x, 0, 1));
+        B.correct(m, 0);
         window.__heatMesh = new THREE.SkinnedMesh(g, m);
         window.__heatMesh.bind(z.mesh.skeleton, new THREE.Matrix4());
         window.__heatMesh.frustumCulled = false;
@@ -110,13 +112,14 @@ try {
   });
   const film = (ms) => page.evaluate((m) => window.__dw.film(m), ms);
   await page.evaluate(() => window.__dw.respawn(3, 0.2, Math.PI));
-  const frames = [], all = [];
+  const frames = [], all = [], plain = [];
   let worst = null;
   const watch = async (ms, label) => {
     for (let t = 0; t < ms; t += 50) {
       await film(50);
       const s = await page.evaluate(() => window.__stretch());
       all.push(s);
+      plain.push(await page.evaluate(() => window.__stretch(false)));
       if (dump) frames.push(await page.evaluate(() => window.__bones()));
       if (!worst || s.bad > worst.bad) worst = { ...s, label, frame: all.length - 1 };
     }
@@ -135,7 +138,7 @@ try {
     }
     await page.evaluate(() => { window.__heat(false); window.__dw.view = null; });
   };
-  // Scene a is the one the shoulder weights were fitted on; scene b is held out to check them.
+  // Scenes a, c to f fit the shoulder weights and correctives; scene b is held out to check them.
   const scene = process.env.SCENE ?? 'a';
   await watch(2500, 'walking');
   await snap('walking');
@@ -159,6 +162,22 @@ try {
     await watch(2000, 'after a head hit');
     await page.evaluate(() => window.__dw.shootBody('torso', 'shotgun'));
     await watch(12000, 'on the floor');
+  } else if (scene === 'e') {
+    await page.evaluate(() => window.__dw.shootBody('upper_arm_right', 'pistol'));
+    await watch(1500, 'after a right arm hit');
+    await page.evaluate(() => window.__dw.shootBody('lower_arm_left', 'pistol'));
+    await watch(1500, 'after a left forearm hit');
+    await page.evaluate(() => window.__dw.shootBody('torso', 'shotgun'));
+    await watch(1000, 'falling');
+    await page.evaluate(() => window.__dw.shootBody('head', 'pistol'));
+    await watch(8000, 'on the floor');
+  } else if (scene === 'f') {
+    await page.evaluate(() => window.__dw.shootBody('shin_left', 'shotgun'));
+    await watch(2500, 'after a shin blast');
+    await page.evaluate(() => window.__dw.shootBody('torso', 'pistol', 0, [0, 0, 0.1]));
+    await watch(2000, 'after a chest hit');
+    await page.evaluate(() => window.__dw.shootBody('thigh_right', 'shotgun'));
+    await watch(9000, 'on the floor');
   } else {
     await page.evaluate(() => window.__dw.shootBody('upper_arm_left', 'pistol'));
     await watch(1500, 'after an arm hit');
@@ -175,7 +194,8 @@ try {
   const mean = (f) => all.reduce((acc, s) => acc + f(s), 0) / all.length;
   console.log(`shoulder skin, ${n} triangles over ${all.length} frames: ${(100 * mean((s) => s.bad)).toFixed(1)}% of its area stretched past 1.3 or squeezed below 0.7 on average, ` +
     `${(100 * worst.bad).toFixed(1)}% at worst (${worst.label}); worst frame's 99th percentile stretch ${worst.s1p99.toFixed(2)}, 1st percentile squeeze ${worst.s2p01.toFixed(2)}; ` +
-    `over all frames stretch p99 up to ${Math.max(...all.map((s) => s.s1p99)).toFixed(2)}, squeeze p1 down to ${Math.min(...all.map((s) => s.s2p01)).toFixed(2)}`);
+    `over all frames stretch p99 up to ${Math.max(...all.map((s) => s.s1p99)).toFixed(2)}, squeeze p1 down to ${Math.min(...all.map((s) => s.s2p01)).toFixed(2)}; ` +
+    `without the shoulder correctives on the same frames ${(100 * plain.reduce((acc, s) => acc + s.bad, 0) / plain.length).toFixed(1)}% on average`);
   if (heat) {
     const grid = await browser.newPage({ viewport: { width: 1280, height: 100 } });
     await grid.setContent(`<style>body{margin:0;background:#111;color:#ddd;font:12px monospace}main{display:grid;grid-template-columns:repeat(2,640px)}figure{margin:0}img{display:block}</style><main>${stills.map((s) => `<figure><img src="data:image/jpeg;base64,${s.png}"><figcaption>${s.label}</figcaption></figure>`).join('')}</main>`);

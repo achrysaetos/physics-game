@@ -98,6 +98,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   const blood = createBloodLayers({ renderer, S, nz, patch: (tri, center, radius) => patch(tri, center, radius, null) });
   const materials = bodies.zombies.map((zb, z) => {
     const m = woundMaterial(skin, blood.textures[z]);
+    bodies.correct(m, z);
     for (const mesh of zb.meshes) mesh.material = m;
     zb.hair.material = hairMaterial(blood.textures[z]);
     return m;
@@ -112,11 +113,11 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   }
 
   // Decal patches: one skinned mesh per zombie over its own skeleton.
-  const decalMat = new MeshStandardNodeMaterial({
+  const decalMaterial = () => new MeshStandardNodeMaterial({
     map: atlas.map, normalMap: atlas.normalMap, transparent: true, depthWrite: false, roughness: 0.3,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
   });
-  const decals = bodies.zombies.map((zb) => {
+  const decals = bodies.zombies.map((zb, z) => {
     const cap = WOUNDS_PER_ZOMBIE * DECAL_TRIS * 3;
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * cap), 3));
@@ -124,9 +125,16 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(2 * cap), 2));
     g.setAttribute('skinIndex', new THREE.BufferAttribute(new Uint16Array(4 * cap), 4));
     g.setAttribute('skinWeight', new THREE.BufferAttribute(new Float32Array(4 * cap), 4));
+    // The decal moves with the shoulder skin under it, so it carries the same correctives, and
+    // each zombie's decals get a material of their own for its pose.
+    const mat = decalMaterial();
+    if (bodies.correctiveAttributes) {
+      for (const [name, a] of bodies.correctiveAttributes(new Array(cap).fill(-1))) g.setAttribute(name, new THREE.BufferAttribute(a, 4));
+      bodies.correct(mat, z);
+    }
     for (const a of Object.values(g.attributes)) a.setUsage(THREE.DynamicDrawUsage);
     g.setDrawRange(0, 0);
-    const mesh = new THREE.SkinnedMesh(g, decalMat);
+    const mesh = new THREE.SkinnedMesh(g, mat);
     mesh.bind(zb.mesh.skeleton, new THREE.Matrix4());
     mesh.frustumCulled = false;
     mesh.renderOrder = 1;
@@ -170,7 +178,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   function vertexWorld(v, out) {
     if (stamp[v] !== epoch) {
       _w.set(0, 0, 0);
-      _v.fromArray(S.pos, 3 * v);
+      bodies.bindPosition(matsFor, v, _v);
       for (let k = 0; k < 4; k++) {
         const wt = S.skinWeight[4 * v + k];
         if (wt) _w.addScaledVector(_t.copy(_v).applyMatrix4(skinMats[S.skinIndex[4 * v + k]]), wt / 255);
@@ -328,6 +336,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
         A.uv.setXY(o, (col + 0.5 + Math.max(-0.5, Math.min(0.5, x))) / 4, 1 - (row + 0.5 + Math.max(-0.5, Math.min(0.5, y))) / 4);
         A.skinIndex.setXYZW(o, S.skinIndex[4 * v], S.skinIndex[4 * v + 1], S.skinIndex[4 * v + 2], S.skinIndex[4 * v + 3]);
         A.skinWeight.setXYZW(o, S.skinWeight[4 * v] / 255, S.skinWeight[4 * v + 1] / 255, S.skinWeight[4 * v + 2] / 255, S.skinWeight[4 * v + 3] / 255);
+        if (A.corr0) bodies.correctiveAttributes([v]).forEach(([name, a]) => A[name].setXYZW(o, a[0], a[1], a[2], a[3]));
       }
     }
     for (const a of Object.values(A)) {

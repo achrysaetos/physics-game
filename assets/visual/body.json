@@ -5,8 +5,10 @@
  "triangles": 27036,
  "lodTriangles": [
   12318,
-  5628
+  5628,
+  1870
  ],
+ "shadowLod": true,
  "layout": [
   "position f32x3",
   "normal f32x3",

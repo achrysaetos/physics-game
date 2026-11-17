@@ -7,6 +7,8 @@
 //   log                       print the live wounds
 //   layer                     zombie 0's blood layer over the UV atlas, on white
 //   hide:<hair|body>, show:.. hide or show zombie 0's hair or body, to see what each draws
+//   correct:<on|off>          skin the shoulders with or without their correctives
+//   lod:<d0,d1,d2>            the distances at which each detail level takes over (0,99,99 keeps full detail)
 // usage: NODE_PATH=$(npm root -g) node test/stills.mjs <out.png> <script> [zombie distance m] [columns]
 // e.g. node test/stills.mjs head.png 'film:1500;snap:face,top,side'
 // SCREEN=1920x1080 renders at that size and keeps the middle 640x480 at one pixel per pixel, to
@@ -101,6 +103,10 @@ try {
         : window.__dw.shootBody(n, w)), { n: a, w: b ?? 'pistol' });
       shotAt = t;
       mark = await page.evaluate(() => [window.__dw.zombies[0].x, window.__dw.zombies[0].y, 0]);
+    } else if (op === 'lod') {
+      await page.evaluate((l) => { window.__dw.bodies().levels = l; }, a.split(',').map(Number));
+    } else if (op === 'correct') {
+      await page.evaluate((on) => { window.__dw.bodies().correcting = on; }, a !== 'off');
     } else if (op === 'hide' || op === 'show') {
       await page.evaluate(({ n, on }) => { const z = window.__dw.bodies().zombies[0]; (n === 'hair' ? [z.hair] : z.meshes).forEach((m) => { m.material.visible = on; }); }, { n: a, on: op === 'show' });
     } else if (op === 'log') {

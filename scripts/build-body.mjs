@@ -333,6 +333,10 @@ const normals = vertexNormals(geo.pos, geo.tris, geo.src);
 // Lower detail index buffers over the same vertices, for zombies further away: [share of skin kept].
 const LODS = [0.45, 0.2];
 const lods = LODS.map((keep) => lodIndex(geo.pos, geo.uv, geo.tris, (t) => geo.group[geo.tris[3 * t]] === 'body', keep));
+// The sun's shadow of a body is a silhouette a few dozen shadow-map texels long, so it is cast by
+// a much coarser skin without the eyes, stored after the drawn levels.
+const SHADOW_KEEP = 0.07;
+lods.push(lodIndex(geo.pos, geo.uv, geo.tris, (t) => geo.group[geo.tris[3 * t]] === 'body', SHADOW_KEEP, false));
 
 const n = geo.src.length;
 const hairAt = makeHair(J);
@@ -350,6 +354,8 @@ fs.writeFileSync(path.join(OUT, 'body.json'), JSON.stringify({
   vertices: n,
   triangles: geo.tris.length / 3,
   lodTriangles: lods.map((l) => l.length / 3),
+  // The last lodTriangles entry only casts the shadow.
+  shadowLod: true,
   layout: ['position f32x3', 'normal f32x3', 'uv f32x2', 'skinIndex u8x4', 'skinWeight u8x4', 'cloth u8', 'hair cover u8', 'pad to 4 bytes', 'index u32x3', 'lodIndex u32x3 per lodTriangles entry'],
   segments: S.map(({ name, from, to, roll }) => ({ name, from, to, roll })),
   joints: J,

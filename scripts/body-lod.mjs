@@ -8,7 +8,8 @@ import { SimplifyModifier } from 'three/examples/jsm/modifiers/SimplifyModifier.
 
 const keyOf = (p, i) => `${Math.round(p[3 * i] * 1e5)},${Math.round(p[3 * i + 1] * 1e5)},${Math.round(p[3 * i + 2] * 1e5)}`;
 
-export function lodIndex(pos, uv, tris, keepTri, keep) {
+// Triangles keepTri rejects (the eyes) are kept as they are, unless withRest is false.
+export function lodIndex(pos, uv, tris, keepTri, keep, withRest = true) {
   const weld = new Map(), copies = [];
   const welded = [];
   const id = (v) => {
@@ -46,5 +47,5 @@ export function lodIndex(pos, uv, tris, keepTri, keep) {
     }
     out.push(...best);
   }
-  return Uint32Array.from([...out, ...fixed]);
+  return Uint32Array.from(withRest ? [...out, ...fixed] : out);
 }
