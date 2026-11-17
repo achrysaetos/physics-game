@@ -234,10 +234,18 @@ export function makeShader(J, S) {
     return { col, rough: 0.95, cloth: 1, hgt: 0.45 * fbm([p[0], p[1], p[2] * 3], 22, 3) + 0.08 * noise(p[0] * 900, p[1] * 900, p[2] * 300) };
   }
 
+  // How far along the upper arm the torn sleeve ends.
+  const sleeveEnd = (p) => (Math.sign(p[1]) < 0 ? 0.16 : 0.42) + 0.07 * fbm(p, 25, 2);
+
   function shirt(p, name, t) {
-    const h = p[2], side = Math.sign(p[1]) || 1;
+    const h = p[2];
+    let hem = 1, folds = 0;
     if (name.startsWith('upper_arm')) {
-      if (t > (side < 0 ? 0.16 : 0.42) + 0.07 * fbm(p, 25, 2)) return null;
+      const left = sleeveEnd(p) - t;
+      if (left < 0) return null;
+      // A rolled, grimy hem, and creases ringing the sleeve that bunch toward the armpit.
+      hem = smooth(0, 0.05, left);
+      folds = Math.max(0, Math.sin(2 * Math.PI * (t * 9 + 1.5 * fbm(p, 12, 2)))) ** 3 * (0.4 + 0.6 * smooth(0.2, -0.05, t));
     } else if (!(name === 'torso' || name === 'waist_lower' || name === 'pelvis')) {
       return null;
     }
@@ -254,7 +262,12 @@ export function makeShader(J, S) {
     col = mix3(col, [170, 150, 96], 0.5 * smooth(0.12, 0.04, pit));
     const fray = Math.min(rip - 1, rip2 - 1);
     col = mix3(col, [96, 88, 76], 0.6 * smooth(0.12, 0, fray));
-    return { col, rough: 0.9, cloth: 1, hgt: 0.25 * fbm([p[0] * 1.5, p[1] * 2, p[2]], 14, 3) + 0.06 * noise(p[0] * 1000, p[1] * 1000, p[2] * 1000) };
+    col = mix3(col, [112, 102, 86], 0.55 * (1 - hem));
+    col = col.map((c) => c * (1 - 0.18 * folds));
+    return {
+      col, rough: 0.9, cloth: 1,
+      hgt: 0.25 * fbm([p[0] * 1.5, p[1] * 2, p[2]], 14, 3) + 0.06 * noise(p[0] * 1000, p[1] * 1000, p[2] * 1000) + 0.5 * (1 - hem) * hem * 4 - 0.6 * folds,
+    };
   }
 
   return function shade(p, sk, group) {
@@ -275,6 +288,8 @@ export function makeShader(J, S) {
     col = mix3(col, [112, 84, 96], 0.6 * smooth(0.25, 0.5, fbm([p[0] + 3, p[1], p[2]], 4, 3)));
     const rel = relief(p);
     let rough = 0.5 + 0.1 * mottle, hgt = 0.15 * veins + 110 * rel;
+    // Skin in the shadow of the sleeve's lip, and grime rubbed onto it.
+    if (name.startsWith('upper_arm')) col = mix3(col, [84, 80, 66], 0.5 * smooth(0.06, 0, t - sleeveEnd(p)));
     // Bony points and bellies catch light and dirt sits in the creases.
     col = col.map((c) => c * (1 + Math.max(-0.35, Math.min(0.15, 22 * rel))));
 
