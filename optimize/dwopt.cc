@@ -54,7 +54,7 @@ int parity() {
 
 // A zombie's own state, moved so its hips sit over the origin and it faces +x along the floor.
 // Strengths and tone travel with it: a get-up is only as good as the muscles that perform it.
-constexpr int kNq = 7 + kActCount, kNv = kZombieNv;
+constexpr int kNq = 7 + kActCount, kNv = kZombieNv, kNx = 2 * kNv;
 struct Start {
   double qpos[kNq], qvel[kNv], strength[kActCount], tone;
   std::string tag;
@@ -300,8 +300,9 @@ int headBody = -1;
 
 void setMuscles(const Start& st) {
   const Zombie& z = zombies[0];
+  const bool full = env("DW_FULL", 0) != 0;
   for (int a = 0; a < kActCount; a++) {
-    const double scale = st.tone * st.strength[a];
+    const double scale = full ? 1 : st.tone * st.strength[a];
     const Muscle mu{0, kActuators[a].kp * scale, kActuators[a].kd * scale, 0};
     drive(z.act[a], mu, scale * kActuators[a].maxTorque);
   }
@@ -432,6 +433,293 @@ struct Planner {
   }
 };
 
+
+// ---- iLQR over blocks of kBlock steps with the targets held ----
+//
+// Gauss-Newton on a residual vector: the phase's feature gaps, root and joint velocities, and the
+// muscle effort (kp (target - q) / cap, the torque the PD target asks for). Block dynamics come
+// from one mjd_transitionFD per block, composed over its kBlock steps.
+
+constexpr int kBlock = 5;
+constexpr int kNr = kFeatureCount + 1 + 3 + kActCount + kActCount;
+
+struct Residual {
+  double r[kNr];
+};
+
+// Residuals of the state in dd for controls u (kActuators order).
+void residual(const mjData* dd, const Task& task, const double u[kActCount], double r[kNr]) {
+  const Zombie& z = zombies[0];
+  const Phase& ph = kPhases[task.phase];
+  double f[kFeatureCount];
+  features(dd, f);
+  int n = 0;
+  for (int i = 0; i < kFeatureCount; i++) {
+    if (i == fBalance) continue;
+    r[n++] = std::sqrt(ph.weight[i]) * (kOneSided[i] ? std::fmax(0, f[i] - ph.target[i]) : f[i] - ph.target[i]);
+  }
+  const double* com = dd->subtree_com + 3 * z.torso;
+  for (int i = 0; i < 2; i++) {
+    const double feet = 0.5 * (dd->xpos[3 * z.foot[0] + i] + dd->xpos[3 * z.foot[1] + i]);
+    r[n++] = std::sqrt(ph.weight[fBalance]) * (com[i] - feet);
+  }
+  for (int i = 0; i < 3; i++) r[n++] = std::sqrt(task.wVel) * dd->qvel[z.dof + i];
+  for (int a = 0; a < kActCount; a++) r[n++] = std::sqrt(task.wJointVel) * dd->qvel[z.jd[a]];
+  for (int a = 0; a < kActCount; a++) {
+    const int act = z.act[a];
+    const double kp = -m->actuator_biasprm[mjNBIAS * act + 1] * m->actuator_gear[6 * act];
+    const double cap = std::fmax(m->actuator_forcerange[2 * act + 1], 1e-6);
+    r[n++] = std::sqrt(task.wEffort / kActCount) * kp * (u[a] - dd->qpos[z.jq[a]]) / cap;
+  }
+}
+
+struct Ilqr {
+  int H = (int)env("DW_H", 40), threads = (int)env("DW_THREADS", 4);
+  double mu = 1e-3;
+  std::vector<double> U;              // H x kActCount nominal targets
+  std::vector<double> Xq, Xv;         // (H+1) block-boundary states along the nominal
+  std::vector<double> A, B, Kfb, kff; // per block
+  std::vector<mjData*> scratch;
+  double cost = 0;
+
+  Ilqr() {
+    for (int i = 0; i < std::max(threads, 6); i++) scratch.push_back(mj_makeData(m));
+  }
+  ~Ilqr() {
+    for (mjData* s : scratch) mj_deleteData(s);
+  }
+  void hold(const mjData* now) {
+    const Zombie& z = zombies[0];
+    U.assign((size_t)H * kActCount, 0);
+    for (int k = 0; k < H; k++)
+      for (int a = 0; a < kActCount; a++) U[(size_t)k * kActCount + a] = now->qpos[z.jq[a]];
+  }
+  void control(int step, double u[kActCount]) const {
+    const int k = std::min(H - 1, step / kBlock);
+    for (int a = 0; a < kActCount; a++) u[a] = U[(size_t)k * kActCount + a];
+  }
+  void shift(int blocks) {
+    for (int k = 0; k < H; k++) {
+      const int from = std::min(H - 1, k + blocks);
+      for (int a = 0; a < kActCount; a++) U[(size_t)k * kActCount + a] = U[(size_t)from * kActCount + a];
+    }
+  }
+
+  // Rolls out from `now` with u = U + alpha k + K dx; returns the cost and, if keep, stores the
+  // new nominal.
+  double rollout(mjData* dd, const mjData* now, const Task& task, double alpha, bool feedback, std::vector<double>* Uout,
+                 std::vector<double>* Xqo, std::vector<double>* Xvo) {
+    const Zombie& z = zombies[0];
+    mj_copyData(dd, m, now);
+    double c = 0, r[kNr], u[kActCount], dx[kNx];
+    for (int k = 0; k < H; k++) {
+      if (Xqo) {
+        for (int i = 0; i < kNq; i++) (*Xqo)[(size_t)k * kNq + i] = dd->qpos[z.qpos + i];
+        for (int i = 0; i < kNv; i++) (*Xvo)[(size_t)k * kNv + i] = dd->qvel[z.dof + i];
+      }
+      for (int a = 0; a < kActCount; a++) u[a] = U[(size_t)k * kActCount + a];
+      if (feedback) {
+        mj_differentiatePos(m, dx, 1, &Xq[(size_t)k * kNq], dd->qpos + z.qpos);
+        for (int i = 0; i < kNv; i++) dx[kNv + i] = dd->qvel[z.dof + i] - Xv[(size_t)k * kNv + i];
+        const double* K = &Kfb[(size_t)k * kActCount * kNx];
+        for (int a = 0; a < kActCount; a++) {
+          u[a] += alpha * kff[(size_t)k * kActCount + a];
+          for (int j = 0; j < kNx; j++) u[a] += K[a * kNx + j] * dx[j];
+        }
+      }
+      if (Uout)
+        for (int a = 0; a < kActCount; a++) (*Uout)[(size_t)k * kActCount + a] = u[a];
+      for (int a = 0; a < kActCount; a++) dd->ctrl[z.act[a]] = u[a];
+      for (int s = 0; s < kBlock; s++) mj_step(m, dd);
+      residual(dd, task, u, r);
+      c += mju_dot(r, r, kNr);
+    }
+    if (Xqo) {
+      for (int i = 0; i < kNq; i++) (*Xqo)[(size_t)H * kNq + i] = dd->qpos[z.qpos + i];
+      for (int i = 0; i < kNv; i++) (*Xvo)[(size_t)H * kNv + i] = dd->qvel[z.dof + i];
+    }
+    return c * kBlock * kDt;
+  }
+
+  // Block transition and residual Jacobians at block k of the nominal.
+  void linearize(int k, mjData* dd, const Task& task, double* Ak, double* Bk, double* Jx, double* Ju, double* r0) {
+    const Zombie& z = zombies[0];
+    const double* u = &U[(size_t)k * kActCount];
+    mju_copy(dd->qpos + z.qpos, &Xq[(size_t)k * kNq], kNq);
+    mju_copy(dd->qvel + z.dof, &Xv[(size_t)k * kNv], kNv);
+    for (int a = 0; a < kActCount; a++) dd->ctrl[z.act[a]] = u[a];
+    mj_forward(m, dd);
+    std::vector<double> A1(kNx * kNx), B1(kNx * m->nu), Ba(kNx * kActCount), tmp(kNx * kNx), tmpB(kNx * kActCount);
+    mjd_transitionFD(m, dd, 1e-6, 0, A1.data(), B1.data(), nullptr, nullptr);
+    for (int i = 0; i < kNx; i++)
+      for (int a = 0; a < kActCount; a++) Ba[i * kActCount + a] = B1[i * m->nu + z.act[a]];
+    mju_copy(Ak, A1.data(), kNx * kNx);
+    mju_copy(Bk, Ba.data(), kNx * kActCount);
+    for (int j = 1; j < kBlock; j++) {
+      mju_mulMatMat(tmpB.data(), A1.data(), Bk, kNx, kNx, kActCount);
+      for (int i = 0; i < kNx * kActCount; i++) Bk[i] = tmpB[i] + Ba[i];
+      mju_mulMatMat(tmp.data(), A1.data(), Ak, kNx, kNx, kNx);
+      mju_copy(Ak, tmp.data(), kNx * kNx);
+    }
+    // Residuals are taken at the block's end state, so their Jacobian chains through the block.
+    mju_copy(dd->qpos + z.qpos, &Xq[(size_t)(k + 1) * kNq], kNq);
+    mju_copy(dd->qvel + z.dof, &Xv[(size_t)(k + 1) * kNv], kNv);
+    mj_kinematics(m, dd);
+    mj_comPos(m, dd);
+    residual(dd, task, u, r0);
+    double Jend[kNr * kNx];
+    const double eps = 1e-6;
+    std::vector<double> q0(dd->qpos + z.qpos, dd->qpos + z.qpos + kNq);
+    for (int j = 0; j < kNx; j++) {
+      double r1[kNr], dv[kNv] = {0};
+      if (j < kNv) {
+        dv[j] = 1;
+        mju_copy(dd->qpos + z.qpos, q0.data(), kNq);
+        mj_integratePos(m, dd->qpos, dv, eps);
+        mj_kinematics(m, dd);
+        mj_comPos(m, dd);
+        residual(dd, task, u, r1);
+        mju_copy(dd->qpos + z.qpos, q0.data(), kNq);
+      } else {
+        dd->qvel[z.dof + j - kNv] += eps;
+        residual(dd, task, u, r1);
+        dd->qvel[z.dof + j - kNv] -= eps;
+      }
+      for (int i = 0; i < kNr; i++) Jend[i * kNx + j] = (r1[i] - r0[i]) / eps;
+    }
+    mj_kinematics(m, dd);
+    mj_comPos(m, dd);
+    // Effort residuals depend on u directly; everything depends on u through the block's end state.
+    mju_mulMatMat(Jx, Jend, Ak, kNr, kNx, kNx);
+    mju_mulMatMat(Ju, Jend, Bk, kNr, kNx, kActCount);
+    const int e0 = kNr - kActCount;
+    for (int a = 0; a < kActCount; a++) {
+      const int act = z.act[a];
+      const double kp = -m->actuator_biasprm[mjNBIAS * act + 1] * m->actuator_gear[6 * act];
+      const double cap = std::fmax(m->actuator_forcerange[2 * act + 1], 1e-6);
+      Ju[(e0 + a) * kActCount + a] += std::sqrt(task.wEffort / kActCount) * kp / cap;
+    }
+  }
+
+  void improve(const mjData* now, const Task& task) {
+    const Zombie& z = zombies[0];
+    (void)z;
+    Xq.assign((size_t)(H + 1) * kNq, 0);
+    Xv.assign((size_t)(H + 1) * kNv, 0);
+    cost = rollout(scratch[0], now, task, 0, false, nullptr, &Xq, &Xv);
+    A.assign((size_t)H * kNx * kNx, 0);
+    B.assign((size_t)H * kNx * kActCount, 0);
+    std::vector<double> Jx((size_t)H * kNr * kNx), Ju((size_t)H * kNr * kActCount), R0((size_t)H * kNr);
+    std::vector<std::thread> pool;
+    for (int w = 0; w < threads; w++) {
+      pool.emplace_back([&, w] {
+        for (int k = w; k < H; k += threads)
+          linearize(k, scratch[w], task, &A[(size_t)k * kNx * kNx], &B[(size_t)k * kNx * kActCount], &Jx[(size_t)k * kNr * kNx],
+                    &Ju[(size_t)k * kNr * kActCount], &R0[(size_t)k * kNr]);
+      });
+    }
+    for (auto& th : pool) th.join();
+    for (int k = 0; k < H; k++) {
+      double amax = 0;
+      for (int i = 0; i < kNx * kNx; i++) amax = std::fmax(amax, std::fabs(A[(size_t)k * kNx * kNx + i]));
+      if ((!std::isfinite(amax) || amax > 2e3) && k > 0) {
+        mju_copy(&A[(size_t)k * kNx * kNx], &A[(size_t)(k - 1) * kNx * kNx], kNx * kNx);
+        mju_copy(&B[(size_t)k * kNx * kActCount], &B[(size_t)(k - 1) * kNx * kActCount], kNx * kActCount);
+      }
+    }
+    // Backward pass, Gauss-Newton: l = |r(x_{k+1}(x_k, u_k))|^2.
+    Kfb.assign((size_t)H * kActCount * kNx, 0);
+    kff.assign((size_t)H * kActCount, 0);
+    for (int attempt = 0; attempt < 8; attempt++) {
+      std::vector<double> Vx(kNx, 0), Vxx(kNx * kNx, 0);
+      bool ok = true;
+      for (int k = H - 1; k >= 0 && ok; k--) {
+        const double* a = &A[(size_t)k * kNx * kNx];
+        const double* b = &B[(size_t)k * kNx * kActCount];
+        const double* jx = &Jx[(size_t)k * kNr * kNx];
+        const double* ju = &Ju[(size_t)k * kNr * kActCount];
+        const double* r = &R0[(size_t)k * kNr];
+        std::vector<double> Qx(kNx), Qu(kActCount), Qxx(kNx * kNx), Quu(kActCount * kActCount), Qux(kActCount * kNx),
+            VA(kNx * kNx), VB(kNx * kActCount), t1(kNx * kNx);
+        mju_mulMatTVec(Qx.data(), jx, r, kNr, kNx);
+        mju_mulMatTVec(Qu.data(), ju, r, kNr, kActCount);
+        std::vector<double> tx(kNx), tu(kActCount);
+        mju_mulMatTVec(tx.data(), a, Vx.data(), kNx, kNx);
+        mju_mulMatTVec(tu.data(), b, Vx.data(), kNx, kActCount);
+        for (int i = 0; i < kNx; i++) Qx[i] = 2 * Qx[i] + tx[i];
+        for (int i = 0; i < kActCount; i++) Qu[i] = 2 * Qu[i] + tu[i];
+        mju_mulMatTMat(Qxx.data(), jx, jx, kNr, kNx, kNx);
+        mju_mulMatTMat(Quu.data(), ju, ju, kNr, kActCount, kActCount);
+        mju_mulMatTMat(Qux.data(), ju, jx, kNr, kActCount, kNx);
+        mju_mulMatMat(VA.data(), Vxx.data(), a, kNx, kNx, kNx);
+        mju_mulMatMat(VB.data(), Vxx.data(), b, kNx, kNx, kActCount);
+        mju_mulMatTMat(t1.data(), a, VA.data(), kNx, kNx, kNx);
+        for (int i = 0; i < kNx * kNx; i++) Qxx[i] = 2 * Qxx[i] + t1[i];
+        std::vector<double> t2(kActCount * kActCount), t3(kActCount * kNx);
+        mju_mulMatTMat(t2.data(), b, VB.data(), kNx, kActCount, kActCount);
+        mju_mulMatTMat(t3.data(), b, VA.data(), kNx, kActCount, kNx);
+        for (int i = 0; i < kActCount * kActCount; i++) Quu[i] = 2 * Quu[i] + t2[i];
+        for (int i = 0; i < kActCount * kNx; i++) Qux[i] = 2 * Qux[i] + t3[i];
+        std::vector<double> L(Quu);
+        for (int i = 0; i < kActCount; i++) L[i * kActCount + i] += mu;
+        if (mju_cholFactor(L.data(), kActCount, 0) < kActCount) {
+          ok = false;
+          break;
+        }
+        double* K = &Kfb[(size_t)k * kActCount * kNx];
+        double* kk = &kff[(size_t)k * kActCount];
+        mju_cholSolve(kk, L.data(), Qu.data(), kActCount);
+        mju_scl(kk, kk, -1, kActCount);
+        for (int c = 0; c < kNx; c++) {
+          double col[kActCount], out[kActCount];
+          for (int i = 0; i < kActCount; i++) col[i] = Qux[i * kNx + c];
+          mju_cholSolve(out, L.data(), col, kActCount);
+          for (int i = 0; i < kActCount; i++) K[i * kNx + c] = -out[i];
+        }
+        // V = Q terms with the policy plugged in.
+        std::vector<double> KtQuu(kNx * kActCount), t4(kNx * kNx);
+        for (int i = 0; i < kNx; i++) {
+          double v = Qx[i];
+          for (int j = 0; j < kActCount; j++) {
+            double qk = 0;
+            for (int l = 0; l < kActCount; l++) qk += Quu[j * kActCount + l] * kk[l];
+            v += K[j * kNx + i] * qk + K[j * kNx + i] * Qu[j] + Qux[j * kNx + i] * kk[j];
+          }
+          Vx[i] = v;
+        }
+        mju_mulMatTMat(KtQuu.data(), K, Quu.data(), kActCount, kNx, kActCount);
+        mju_mulMatMat(t4.data(), KtQuu.data(), K, kNx, kActCount, kNx);
+        for (int i = 0; i < kNx; i++)
+          for (int j = 0; j < kNx; j++) {
+            double v = Qxx[i * kNx + j] + t4[i * kNx + j];
+            for (int l = 0; l < kActCount; l++) v += K[l * kNx + i] * Qux[l * kNx + j] + Qux[l * kNx + i] * K[l * kNx + j];
+            Vxx[i * kNx + j] = v;
+          }
+        for (int i = 0; i < kNx; i++)
+          for (int j = 0; j < i; j++) Vxx[i * kNx + j] = Vxx[j * kNx + i] = 0.5 * (Vxx[i * kNx + j] + Vxx[j * kNx + i]);
+      }
+      if (ok) break;
+      mu *= 10;
+    }
+    // Forward pass: line search in parallel.
+    const double alphas[6] = {1, 0.5, 0.25, 0.1, 0.03, 0.01};
+    std::vector<double> c(6);
+    std::vector<std::vector<double>> Us(6, std::vector<double>((size_t)H * kActCount));
+    pool.clear();
+    for (int w = 0; w < 6; w++)
+      pool.emplace_back([&, w] { c[w] = rollout(scratch[w], now, task, alphas[w], true, &Us[w], nullptr, nullptr); });
+    for (auto& th : pool) th.join();
+    int best = (int)(std::min_element(c.begin(), c.end()) - c.begin());
+    if (c[best] < cost) {
+      U = Us[best];
+      cost = c[best];
+      mu = std::fmax(1e-6, mu * 0.3);
+    } else {
+      mu = std::fmin(1e6, mu * 10);
+    }
+  }
+};
+
 // One planned get-up: per step the zombie's qpos, qvel and the muscle targets applied, all in the
 // start's canonical frame.
 struct Traj {
@@ -480,12 +768,22 @@ double plan(const Start& st, Task task, Planner& pl, Traj& tr, double tmax, bool
   if (phased) task.phase = f[fFwd] < -0.6 ? 1 : 0;
   double inTol = 0;
   double stoodFor = 0, stoodAt = -1;
+  const bool useIlqr = env("DW_ILQR", 0) != 0;
+  Ilqr il;
+  if (useIlqr) {
+    il.hold(real);
+    task.phase = std::max(task.phase, 0);
+  }
   for (int k = 0; k * kExec * kDt < tmax; k++) {
     const double t = k * kExec * kDt;
-    for (int it = 0; it < pl.iters; it++) pl.improve(real, nom, task, t);
+    for (int it = 0; it < pl.iters; it++) {
+      if (useIlqr) il.improve(real, task);
+      else pl.improve(real, nom, task, t);
+    }
     double u[kActCount];
     for (int s = 0; s < kExec; s++) {
-      nom.at(s * kDt, u);
+      if (useIlqr) il.control(s, u);
+      else nom.at(s * kDt, u);
       for (int a = 0; a < kActCount; a++) real->ctrl[z.act[a]] = u[a];
       for (int i = 0; i < kNq; i++) tr.qpos.push_back(real->qpos[z.qpos + i]);
       for (int i = 0; i < kNv; i++) tr.qvel.push_back(real->qvel[z.dof + i]);
@@ -495,9 +793,10 @@ double plan(const Start& st, Task task, Planner& pl, Traj& tr, double tmax, bool
     Knots shifted;
     for (int i = 0; i < kKnots; i++) nom.at(kExec * kDt + i * kKnotDt, shifted.u[i]);
     nom = shifted;
+    if (useIlqr) il.shift(kExec / kBlock);
     const double chest = real->xpos[3 * z.torso + 2];
     const double up = real->xmat[9 * z.torso + 8];
-    if (verbose && k % 10 == 0) std::printf("  t %.2f chest %.2f up %.2f phase %d\n", t, chest, up, task.phase);
+    if (verbose && k % 10 == 0) std::printf("  t %.2f chest %.2f up %.2f phase %d cost %.3g mu %.1e\n", t, chest, up, task.phase, il.cost, il.mu);
     if (phased) {
       features(real, f);
       inTol = phaseDone(kPhases[task.phase], f) ? inTol + kExec * kDt : 0;
@@ -526,7 +825,7 @@ int planCmd(const std::string& startsPath, const std::string& outDir, int first,
     if (std::ifstream(path)) continue;
     Traj tr;
     auto t0 = std::chrono::steady_clock::now();
-    const double stood = plan(starts[i], Task{}, pl, tr, 10.0, std::getenv("DW_VERBOSE"));
+    const double stood = plan(starts[i], Task{}, pl, tr, env("DW_TMAX", 10.0), std::getenv("DW_VERBOSE"));
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: %s in %.1f s wall\n", starts[i].tag.c_str(), stood >= 0 ? ("stood at " + std::to_string(stood)).c_str() : "did not stand", wall);
     std::fflush(stdout);
@@ -541,7 +840,7 @@ int planCmd(const std::string& startsPath, const std::string& outDir, int first,
 // root rotation vector, joints) then 36 velocities. Gains come from a discrete Riccati sweep over
 // mjd_transitionFD linearizations along the trajectory, every kGainEvery steps.
 
-constexpr int kNx = 2 * kNv, kGainEvery = 4;
+constexpr int kGainEvery = 4;
 
 struct Gains {
   int every = kGainEvery;

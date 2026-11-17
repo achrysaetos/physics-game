@@ -5,3 +5,5 @@ r3-3	MPPI over PD targets, chest-height ramp cost	MJPC-style getup	plan shotgun-
 r3-4	TVLQR via mjd_transitionFD every 4 steps	runtime feedback	track cmd	Riccati blew up on contact-switch FD spikes; fixed by rejecting |A^4|>2e3 samples
 r3-5	pelvis-height ramp variant	avoid sitting local minimum	plan d	running
 r3-6	phase waypoint costs (roll, all fours, kneel up, stand)	guide sampler through human route	plan e	running
+r3-7	sampling at full strength (phased)	separate search from strength	plan f	still stalls at chest 0.23: the search is the bottleneck, not the muscles
+r3-8	iLQR (Gauss-Newton, block FD dynamics, phase residuals)	gradient search coordinates 30 joints	plan g	reached all fours at 8.5 s, kneeling up at 10 s; 35 s wall per plan
