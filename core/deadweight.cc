@@ -22,16 +22,22 @@ constexpr double kSettleSpeed = 0.3;
 
 enum Limb : int { kHead, kTorso, kLegR, kLegL, kArmR, kArmL, kLimbCount };
 
-// Order matches the humanoid's <actuator> block. Right leg first, the left leg is the same block
-// shifted by kLegStride.
+// The humanoid's <actuator> block, then the neck and shoulder girdle the core adds at load. Right
+// leg first, the left leg is the same block shifted by kLegStride.
 enum Act : int {
   kAbdZ, kAbdY, kAbdX,
   kHipXR, kHipZR, kHipYR, kKneeR, kAnkYR, kAnkXR,
   kHipXL, kHipZL, kHipYL, kKneeL, kAnkYL, kAnkXL,
   kSh1R, kSh2R, kElbR, kSh1L, kSh2L, kElbL,
+  kClavZR, kClavXR, kClavZL, kClavXL, kSh3R, kSh3L,
+  kNeckY, kNeckX, kNeckZ,
   kActCount
 };
 constexpr int kLegStride = kHipXL - kHipXR;
+// Each arm's joints from the sternum out: clavicle protraction and elevation, the shoulder's two
+// hinges and its twist about the upper arm, the elbow.
+constexpr int kArmDof = 6;
+constexpr int kArmActs[2][kArmDof] = {{kClavZR, kClavXR, kSh1R, kSh2R, kSh3R, kElbR}, {kClavZL, kClavXL, kSh1L, kSh2L, kSh3L, kElbL}};
 
 // maxTorque is an adult male's peak joint torque in N*m, rounded from isometric dynamometry
 // (e.g. Anderson et al. 2007, J Biomech 40:3105); the motors can never exceed it.
@@ -55,6 +61,11 @@ constexpr ActuatorSpec kActuators[kActCount] = {
     {"shoulder2_right", kArmR, 60, 4, 70},     {"elbow_right", kArmR, 40, 3, 60},
     {"shoulder1_left", kArmL, 60, 4, 70},      {"shoulder2_left", kArmL, 60, 4, 70},
     {"elbow_left", kArmL, 40, 3, 60},
+    {"clavicle_z_right", kArmR, 80, 5, 40},    {"clavicle_x_right", kArmR, 80, 5, 40},
+    {"clavicle_z_left", kArmL, 80, 5, 40},     {"clavicle_x_left", kArmL, 80, 5, 40},
+    {"shoulder3_right", kArmR, 40, 3, 45},     {"shoulder3_left", kArmL, 40, 3, 45},
+    {"neck_y", kHead, 40, 2, 30},              {"neck_x", kHead, 30, 2, 25},
+    {"neck_z", kHead, 15, 1, 15},
 };
 
 constexpr double kBodyMass = 75.0;
@@ -103,6 +114,7 @@ constexpr double kPainTau = 8.0, kStartleTau = 0.2, kBuckleTau = 0.25;
 // A hand stays on a wound while it hurts more than kHurts, and leaves for it kReachDelay after the
 // hit, once the startle has passed (simple reaction time).
 constexpr double kHurts = 0.25, kReachDelay = 0.12;
+constexpr double kHandRadius = 0.04;
 constexpr double kStumbleTime = 0.7;
 constexpr int kMaxWounds = 6;
 
@@ -234,7 +246,7 @@ struct Zombie {
   double heading;
   double crawlPhase;
   int rollSide;  // side lying lowest when a roll began, held until the chest faces down; -1 none
-  double armQ[2][3];  // arm IK solution, warm start for the next step
+  double armQ[2][kArmDof];  // arm IK solution, warm start for the next step
   int falls, getups;
   int attempts;  // get-up attempts since it last walked
 };
@@ -371,7 +383,7 @@ void standPose(double q[kActCount]) {
   }
   q[kSh1R] = q[kSh1L] = -0.05;
   q[kSh2R] = q[kSh2L] = 0.79;
-  q[kElbR] = q[kElbL] = -1.4;
+  q[kElbR] = q[kElbL] = -1.3;
 }
 
 void posture(const Intent& in, Muscle cmd[kActCount]) {
@@ -447,6 +459,8 @@ void footCenter(const Zombie& z, int side, double c[3]) {
   for (int i = 0; i < 3; i++) c[i] = p[i] + 0.035 * R[3 * i];
 }
 
+// Clip frames hold the humanoid's own joints in actuator order, then root data.
+constexpr int kClipJoints = kClavZR;
 // Hip to knee and knee to ankle pivot, and ankle pivot height above the sole.
 constexpr double kThigh = 0.38, kShin = 0.33, kAnkleHeight = 0.107;
 // One frame of a clip at time t (s), linearly interpolated; looped clips wrap.
@@ -687,49 +701,129 @@ constexpr double kRollPeriod = 1.5;
 constexpr double kAllFoursChest = 0.5, kAllFoursHips = 0.45, kSupportGain = 4, kArmLength = 0.5;
 constexpr double kCrawlPeriod = 1.6, kCrawlDuty = 0.75, kCrawlStride = 0.18, kCrawlLift = 0.08;
 
-// Hand position relative to its shoulder joint, in the torso frame, for arm joint angles q.
-void armReach(const Zombie& z, int side, const double q[3], double hand[3]) {
-  const int a0 = side == 0 ? kSh1R : kSh1L;
-  const int lower = m->jnt_bodyid[z.jnt[a0 + 2]];
-  double rot[4], step[4], tmp[4], elbow[3];
-  mju_copy4(rot, m->body_quat + 4 * z.shoulder[side]);
-  for (int k = 0; k < 2; k++) {
-    mju_axisAngle2Quat(step, m->jnt_axis + 3 * z.jnt[a0 + k], q[k]);
-    mju_mulQuat(tmp, rot, step);
-    mju_copy4(rot, tmp);
-  }
-  mju_rotVecQuat(elbow, m->body_pos + 3 * lower, rot);
-  mju_mulQuat(tmp, rot, m->body_quat + 4 * lower);
-  mju_axisAngle2Quat(step, m->jnt_axis + 3 * z.jnt[a0 + 2], q[2]);
-  mju_mulQuat(rot, tmp, step);
-  mju_rotVecQuat(hand, m->body_pos + 3 * z.hand[side], rot);
-  mju_addTo3(hand, elbow);
+// Torso-frame point `rel` away from the shoulder's rest position.
+void fromShoulder(const Zombie& z, int side, const double rel[3], double local[3]) {
+  mju_add3(local, m->body_pos + 3 * z.shoulder[side], rel);
 }
 
-// Two damped Gauss-Newton steps toward putting the hand at `target` (torso frame, relative to
-// the shoulder), warm-started from last step's answer and kept inside the joint ranges.
+// Hand and elbow positions in the torso frame for arm joint angles q (kArmActs order): each hinge
+// turns everything outboard of it about its own anchor.
+void armReach(const Zombie& z, int side, const double q[kArmDof], double hand[3], double elbow[3]) {
+  double pos[3], rot[4];
+  int body = z.shoulder[side];
+  mju_copy3(pos, m->body_pos + 3 * body);
+  mju_copy4(rot, m->body_quat + 4 * body);
+  for (int k = 0; k < kArmDof; k++) {
+    const int j = z.jnt[kArmActs[side][k]];
+    if (m->jnt_bodyid[j] != body) {
+      double off[3], tmp[4];
+      body = m->jnt_bodyid[j];
+      mju_rotVecQuat(off, m->body_pos + 3 * body, rot);
+      mju_addTo3(pos, off);
+      mju_mulQuat(tmp, rot, m->body_quat + 4 * body);
+      mju_copy4(rot, tmp);
+      mju_copy3(elbow, pos);
+    }
+    double anchor[3], step[4], tmp[4], back[3];
+    mju_rotVecQuat(anchor, m->jnt_pos + 3 * j, rot);
+    mju_addTo3(anchor, pos);
+    mju_axisAngle2Quat(step, m->jnt_axis + 3 * j, q[k]);
+    mju_mulQuat(tmp, rot, step);
+    mju_copy4(rot, tmp);
+    mju_rotVecQuat(back, m->jnt_pos + 3 * j, rot);
+    mju_sub3(pos, anchor, back);
+  }
+  mju_rotVecQuat(hand, m->body_pos + 3 * z.hand[side], rot);
+  mju_addTo3(hand, pos);
+}
+
+// Two steps toward putting the hand at `target` (torso frame), warm-started from last step's
+// answer and kept inside the joint ranges. The arm has two joints more than the hand needs; that
+// freedom keeps the elbow down at the side, where people hold it, so the forearm comes at the
+// body from outside instead of through it, and keeps the shoulder girdle near neutral unless the
+// hand cannot get there without it.
 void armIK(Zombie& z, int side, const double target[3]) {
-  const int a0 = side == 0 ? kSh1R : kSh1L;
+  constexpr int n = kArmDof;
+  constexpr double kDamp = 1e-4, kElbowPull = 2, kGirdlePull = 0.3;
+  const double out = side == 0 ? -1 : 1;
+  double elbowRest[3];
+  const double drop[3] = {0.15, 0.1 * out, -0.24};
+  fromShoulder(z, side, drop, elbowRest);
   double* q = z.armQ[side];
   for (int it = 0; it < 2; it++) {
-    double f[3], J[9], JtJ[9], g[3], dq[3];
-    armReach(z, side, q, f);
+    double f[3], e[3], J[3 * n], Je[3 * n];
+    armReach(z, side, q, f, e);
     mju_subFrom3(f, target);
-    for (int k = 0; k < 3; k++) {
-      double qh[3] = {q[0], q[1], q[2]}, h[3];
+    mju_subFrom3(e, elbowRest);
+    for (int k = 0; k < n; k++) {
+      double qh[n], h[3], eh[3];
+      mju_copy(qh, q, n);
       qh[k] += 1e-4;
-      armReach(z, side, qh, h);
-      for (int i = 0; i < 3; i++) J[3 * i + k] = (h[i] - f[i] - target[i]) / 1e-4;
+      armReach(z, side, qh, h, eh);
+      for (int i = 0; i < 3; i++) {
+        J[n * i + k] = (h[i] - f[i] - target[i]) / 1e-4;
+        Je[n * i + k] = (eh[i] - e[i] - elbowRest[i]) / 1e-4;
+      }
     }
-    mju_mulMatTMat(JtJ, J, J, 3, 3, 3);
-    for (int k = 0; k < 3; k++) JtJ[4 * k] += 1e-3;
-    mju_mulMatTVec(g, J, f, 3, 3);
-    if (!solve3(JtJ, JtJ + 3, JtJ + 6, g, dq)) return;
-    for (int k = 0; k < 3; k++) {
-      const double* range = m->jnt_range + 2 * z.jnt[a0 + k];
-      q[k] = clamp(q[k] - dq[k], range[0], range[1]);
+    // Secondary motion: elbow toward its rest spot, girdle toward neutral.
+    double s[n];
+    mju_mulMatTVec(s, Je, e, 3, n);
+    mju_scl(s, s, -kElbowPull, n);
+    for (int k = 0; k < 2; k++) s[k] -= kGirdlePull * q[k];
+    // A joint at its limit that the step would push further is held there and the others solve
+    // for what is left, so one stopped joint does not stall the whole arm.
+    bool held[n] = {false};
+    double dq[n];
+    for (int pass = 0; pass < n; pass++) {
+      double Jp[3 * n], A[9], y[3], r[3];
+      mju_copy(Jp, J, 3 * n);
+      for (int k = 0; k < n; k++) {
+        if (held[k]) Jp[k] = Jp[n + k] = Jp[2 * n + k] = 0;
+      }
+      // Least-norm hand step plus the secondary motion projected into what the hand leaves free.
+      mju_mulMatMatT(A, Jp, Jp, 3, n, 3);
+      for (int i = 0; i < 3; i++) A[4 * i] += kDamp;
+      double sp[n];
+      for (int k = 0; k < n; k++) sp[k] = held[k] ? 0 : s[k];
+      mju_mulMatVec(r, Jp, sp, 3, n);
+      mju_addTo3(r, f);
+      if (!solve3(A, A + 3, A + 6, r, y)) return;
+      mju_mulMatTVec(dq, Jp, y, 3, n);
+      for (int k = 0; k < n; k++) dq[k] = sp[k] - dq[k];
+      bool changed = false;
+      for (int k = 0; k < n; k++) {
+        const double* range = m->jnt_range + 2 * z.jnt[kArmActs[side][k]];
+        const double next = q[k] + dq[k];
+        if (!held[k] && ((q[k] <= range[0] && next < range[0]) || (q[k] >= range[1] && next > range[1]))) {
+          held[k] = changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    for (int k = 0; k < n; k++) {
+      const double* range = m->jnt_range + 2 * z.jnt[kArmActs[side][k]];
+      q[k] = clamp(q[k] + clamp(dq[k], -0.2, 0.2), range[0], range[1]);
     }
   }
+}
+
+// Torso-frame target for arm IK from a world point.
+void torsoLocal(const Zombie& z, const double world[3], double local[3]) {
+  double rel[3];
+  mju_sub3(rel, world, d->xpos + 3 * z.torso);
+  mju_mulMatTVec3(local, d->xmat + 9 * z.torso, rel);
+}
+
+// Arm muscles track the IK solution at `stiff` times their table stiffness.
+void holdArm(const Zombie& z, int side, double stiff, Muscle cmd[kActCount]) {
+  for (int k = 0; k < kArmDof; k++) {
+    const int a = kArmActs[side][k];
+    cmd[a] = {z.armQ[side][k], stiff * kActuators[a].kp, stiff * kActuators[a].kd, cmd[a].ff};
+  }
+}
+
+void armFromPose(Zombie& z, int side) {
+  for (int k = 0; k < kArmDof; k++) z.armQ[side][k] = jointPos(z, kArmActs[side][k]);
 }
 
 void crawl(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
@@ -756,18 +850,15 @@ void crawl(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     const double across = low == 1 ? 1 : -1;
     const bool pull = std::fmod(z.t, kRollPeriod) > 0.4 * kRollPeriod;
     const double reach[3] = {pull ? 0.15 : 0.45, across * (pull ? 0.1 : 0.35), -0.05};
-    armIK(z, high, reach);
-    const int a0 = high == 0 ? kSh1R : kSh1L;
-    for (int k = 0; k < 3; k++) {
-      cmd[a0 + k].target = z.armQ[high][k];
-      cmd[a0 + k].kp *= tune[kArmStiff];
-      cmd[a0 + k].kd *= tune[kArmStiff];
-    }
+    double local[3];
+    fromShoulder(z, high, reach, local);
+    armIK(z, high, local);
+    holdArm(z, high, tune[kArmStiff], cmd);
     // The arm underneath reaches up past the head, out of the way of the chest rolling over it.
     const double clear[3] = {0.3, -across * 0.1, 0.25};
-    armIK(z, low, clear);
-    const int b0 = low == 0 ? kSh1R : kSh1L;
-    for (int k = 0; k < 3; k++) cmd[b0 + k].target = z.armQ[low][k];
+    fromShoulder(z, low, clear, local);
+    armIK(z, low, local);
+    holdArm(z, low, 1, cmd);
     const int o = high * kLegStride;
     cmd[kHipYR + o].target = pull ? -0.5 : -1.5;
     cmd[kHipXR + o].target = 0.17;
@@ -798,20 +889,18 @@ void crawl(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
     const double n = mju_norm3(F);
     if (n > tune[kCrawlForce]) mju_scl3(F, F, tune[kCrawlForce] / n);
     if (l.arm) {
-      const int a0 = l.side == 0 ? kSh1R : kSh1L;
       const double* shoulder = d->xpos + 3 * z.shoulder[l.side];
       // Aim the arm at its floor point but at straight-arm length, so the elbow extends and the
       // shoulder rises to all-fours height instead of the arm folding to fit a sagging chest.
-      double rel[3], local[3];
-      mju_sub3(rel, target, shoulder);
-      if (down) mju_scl3(rel, rel, kArmLength / mju_norm3(rel));
-      mju_mulMatTVec3(local, T, rel);
+      double aim[3], local[3];
+      mju_sub3(aim, target, shoulder);
+      if (down) mju_scl3(aim, aim, kArmLength / mju_norm3(aim));
+      mju_addTo3(aim, shoulder);
+      torsoLocal(z, aim, local);
       armIK(z, l.side, local);
       const double push[3] = {0, 0, -load};
-      for (int k = 0; k < 3; k++) {
-        const int a = a0 + k;
-        cmd[a] = {z.armQ[l.side][k], tune[kArmStiff] * kActuators[a].kp, tune[kArmStiff] * kActuators[a].kd, pushTorque(z, a, p, push)};
-      }
+      for (int a : kArmActs[l.side]) cmd[a].ff = pushTorque(z, a, p, push);
+      holdArm(z, l.side, tune[kArmStiff], cmd);
     } else {
       for (int a = kHipXR + o; a <= kHipYR + o; a++) cmd[a] = {jointPos(z, a), 0, kActuators[a].kd, pushTorque(z, a, p, F)};
     }
@@ -881,6 +970,12 @@ void doubleOver(Zombie& z, const Sense&, Intent& in) {
   in.speed /= 1 + 0.8 * p;
 }
 
+// Blood loss and shock wear it down: the more it has been hurt, the slower it comes on.
+void flag(Zombie& z, const Sense&, Intent& in) {
+  const double v = vitality(z);
+  in.speed *= v * v;
+}
+
 // A trunk hit drives a step or two back and off line, away from the shot.
 void stumble(Zombie& z, const Sense&, Intent& in) {
   if (z.stumble <= 0) return;
@@ -947,12 +1042,14 @@ void clutch(Zombie& z, const Sense&, Intent& in) {
   for (int side = 0; side < 2; side++) {
     int wi = z.clutch[side];
     const int other = z.clutch[1 - side];
-    if (wi < 0 && other >= 0 && z.wounds[other].pain > kBothHands && reachable(side, other)) wi = other;
+    const bool onTop = wi < 0 && other >= 0 && z.wounds[other].pain > kBothHands && reachable(side, other);
+    if (onTop) wi = other;
     if (wi < 0) continue;
     woundPoint(z.wounds[wi], p, n);
     in.arm[side] = Arm::Clutch;
-    // Aimed at the skin; contact with the body stops the hand on it.
-    mju_addScl3(in.hand[side], p, n, 0.02);
+    // Aimed a centimeter into the skin so contact presses the palm onto it; the second hand
+    // presses on the back of the first.
+    mju_addScl3(in.hand[side], p, n, kHandRadius - 0.01 + (onTop ? 2 * kHandRadius : 0));
   }
 }
 
@@ -969,7 +1066,7 @@ struct Reflex {
   void (*apply)(Zombie&, const Sense&, Intent&);
 };
 constexpr Reflex kReflexes[] = {
-    {kUp, startle},         {kUp, doubleOver}, {kUp, stumble},          {kUp, spareLeg},
+    {kUp, startle},         {kUp, doubleOver}, {kUp, flag},             {kUp, stumble},          {kUp, spareLeg},
     {kUp | kDown, clutch},  {kDown, brace},    {kDown, writhe},         {kUp | kDown, limpArm},
 };
 
@@ -985,29 +1082,19 @@ Intent baseIntent() {
 // Puts each arm where its mode says: IK onto the hand target for Guard, Clutch and Brace, slack for
 // Limp, and the controller's own posture for Reach.
 void arms(Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
-  const double* T = d->xmat + 9 * z.torso;
   for (int side = 0; side < 2; side++) {
-    const int a0 = side == 0 ? kSh1R : kSh1L;
     const Arm mode = in.arm[side];
-    if (mode != z.arm[side]) {
-      for (int k = 0; k < 3; k++) z.armQ[side][k] = jointPos(z, a0 + k);
-    }
+    if (mode != z.arm[side]) armFromPose(z, side);
     z.arm[side] = mode;
     if (mode == Arm::Reach) continue;
     if (mode == Arm::Limp) {
-      for (int k = 0; k < 3; k++) cmd[a0 + k] = {jointPos(z, a0 + k), 0, 0.3 * kActuators[a0 + k].kd, 0};
+      for (int a : kArmActs[side]) cmd[a] = {jointPos(z, a), 0, 0.3 * kActuators[a].kd, 0};
       continue;
     }
-    double rel[3], local[3];
-    mju_sub3(rel, in.hand[side], d->xpos + 3 * z.shoulder[side]);
-    mju_mulMatTVec3(local, T, rel);
+    double local[3];
+    torsoLocal(z, in.hand[side], local);
     armIK(z, side, local);
-    for (int k = 0; k < 3; k++) {
-      Muscle& mu = cmd[a0 + k];
-      mu.target = z.armQ[side][k];
-      mu.kp = tune[kArmStiff] * kActuators[a0 + k].kp;
-      mu.kd = tune[kArmStiff] * kActuators[a0 + k].kd;
-    }
+    holdArm(z, side, tune[kArmStiff], cmd);
   }
 }
 
@@ -1092,10 +1179,8 @@ void control(Zombie& z) {
           break;
         }
         enter(z, Brain::Crawl);
-        for (int k = 0; k < 3; k++) {
-          z.armQ[0][k] = jointPos(z, kSh1R + k);
-          z.armQ[1][k] = jointPos(z, kSh1L + k);
-        }
+        armFromPose(z, 0);
+        armFromPose(z, 1);
       }
       break;
     case Brain::GettingUp:
@@ -1134,7 +1219,7 @@ void control(Zombie& z) {
       z.tone = vitality(z);
       double clip[kClipWidth];
       sampleClip(kClipGetUp, kGetUpFrom + z.t, false, clip);
-      for (int a = 0; a < kActCount; a++) {
+      for (int a = 0; a < kClipJoints; a++) {
         cmd[a].target = clip[a];
         cmd[a].kp *= tune[kGetUpStiff];
         cmd[a].kd *= tune[kGetUpStiff];
@@ -1359,6 +1444,79 @@ bool scaleToHumanMass(mjSpec* body) {
   return true;
 }
 
+mjsJoint* addHinge(mjSpec* spec, mjsBody* body, const char* name, const double pos[3], const double axis[3], double lo, double hi) {
+  mjsJoint* j = mjs_addJoint(body, mjs_findDefault(spec, "body"));
+  mjs_setName(j->element, name);
+  j->type = mjJNT_HINGE;
+  mju_copy3(j->pos, pos);
+  mju_copy3(j->axis, axis);
+  j->limited = mjLIMITED_TRUE;
+  j->range[0] = lo;
+  j->range[1] = hi;
+  return j;
+}
+
+// Re-adds a joint at the end of its body's joint list, so joints added before it sit closer to
+// the parent in the kinematic chain.
+void moveJointLast(mjSpec* spec, mjsBody* body, const char* name) {
+  mjsJoint* old = mjs_asJoint(mjs_findElement(spec, mjOBJ_JOINT, name));
+  const mjsJoint copy = *old;
+  mjs_delete(spec, old->element);
+  mjsJoint* j = mjs_addJoint(body, nullptr);
+  mjsElement* el = j->element;
+  mjDoubleVec* userdata = j->userdata;
+  mjString* info = j->info;
+  *j = copy;
+  j->element = el;
+  j->userdata = userdata;
+  j->info = info;
+  mjs_setName(el, name);
+}
+
+// The humanoid has no neck and no shoulder girdle, and its elbow stops at 120 degrees of flexion
+// but hyperextends 30, so a hand cannot reach the middle of its own chest and the head cannot
+// duck. Its elbow sits at 70.5 degrees of flexion at zero; a human elbow goes from 10 degrees
+// past straight to about 145. The clavicle swings the shoulder forward and up about the sternum,
+// and the neck bends and turns the head. Angles in degrees, as the spec holds them.
+void humanize(mjSpec* spec) {
+  for (const char* elbow : {"elbow_right", "elbow_left"}) {
+    double* range = mjs_asJoint(mjs_findElement(spec, mjOBJ_JOINT, elbow))->range;
+    range[0] = -80;
+    range[1] = 75;
+  }
+  // Its first shoulder hinge stops at 60 degrees one way and 85 the other, short of how far a
+  // human arm crosses the chest.
+  for (const char* shoulder : {"shoulder1_right", "shoulder1_left"}) {
+    mjs_asJoint(mjs_findElement(spec, mjOBJ_JOINT, shoulder))->range[1] = 85;
+  }
+  for (int side = 0; side < 2; side++) {
+    const double s = side == 0 ? 1 : -1;
+    mjsBody* arm = mjs_findBody(spec, side == 0 ? "upper_arm_right" : "upper_arm_left");
+    const double sternum[3] = {0.04, 0.15 * s, 0.01};
+    const double zAxis[3] = {0, 0, s}, xAxis[3] = {-s, 0, 0};
+    addHinge(spec, arm, side == 0 ? "clavicle_z_right" : "clavicle_z_left", sternum, zAxis, -15, 25);
+    addHinge(spec, arm, side == 0 ? "clavicle_x_right" : "clavicle_x_left", sternum, xAxis, -10, 35);
+    moveJointLast(spec, arm, side == 0 ? "shoulder1_right" : "shoulder1_left");
+    moveJointLast(spec, arm, side == 0 ? "shoulder2_right" : "shoulder2_left");
+    const double origin[3] = {0, 0, 0}, along[3] = {1, -s, -1};
+    addHinge(spec, arm, side == 0 ? "shoulder3_right" : "shoulder3_left", origin, along, -70, 70);
+  }
+  mjsBody* head = mjs_findBody(spec, "head");
+  const double neck[3] = {0, 0, -0.11};
+  const double y[3] = {0, 1, 0}, x[3] = {1, 0, 0}, z[3] = {0, 0, 1};
+  addHinge(spec, head, "neck_y", neck, y, -60, 50);
+  addHinge(spec, head, "neck_x", neck, x, -40, 40);
+  addHinge(spec, head, "neck_z", neck, z, -70, 70);
+  for (int a = kClavZR; a < kActCount; a++) {
+    mjsActuator* act = mjs_addActuator(spec, nullptr);
+    mjs_setName(act->element, kActuators[a].name);
+    mjs_setToMotor(act);
+    act->trntype = mjTRN_JOINT;
+    act->gear[0] = 20;
+    mjs_setString(act->target, kActuators[a].name);
+  }
+}
+
 void destroy() {
   if (d) mj_deleteData(d);
   if (m) mj_deleteModel(m);
@@ -1390,6 +1548,7 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
     std::memcpy(skin->rgba, rgba, sizeof(rgba));
   }
   while (mjsElement* key = mjs_firstElement(body, mjOBJ_KEY)) mjs_delete(body, key);
+  humanize(body);
   if (!scaleToHumanMass(body)) {
     mj_deleteSpec(world);
     mj_deleteSpec(body);
@@ -1593,6 +1752,7 @@ EMSCRIPTEN_KEEPALIVE const float* dw_pose() { return pose.data(); }
 EMSCRIPTEN_KEEPALIVE const float* dw_zombie_state() { return zombieState.data(); }
 EMSCRIPTEN_KEEPALIVE const double* dw_xpos() { return d->xpos; }
 EMSCRIPTEN_KEEPALIVE int dw_body_id(const char* name) { return mj_name2id(m, mjOBJ_BODY, name); }
+
 EMSCRIPTEN_KEEPALIVE double dw_time() { return d->time; }
 
 EMSCRIPTEN_KEEPALIVE int dw_warnings() {
