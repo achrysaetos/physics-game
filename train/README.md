@@ -1,5 +1,7 @@
 # Learned zombie controller (parked)
 
+For the GPU get-up trainer that matches the current game, see `getup/README.md`.
+
 This directory trains a muscles-only zombie controller with PPO on CPU. The game does not use it:
 `core/deadweight.cc` is still the base controller. Work stopped after about 50 minutes of training to
 free the CPU, so treat every number below as an early checkpoint.
