@@ -98,6 +98,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   const blood = createBloodLayers({ renderer, S, nz, patch: (tri, center, radius) => patch(tri, center, radius, null) });
   const materials = bodies.zombies.map((zb, z) => {
     const m = woundMaterial(skin, blood.textures[z]);
+    bodies.correct(m, z);
     for (const mesh of zb.meshes) mesh.material = m;
     zb.hair.material = hairMaterial(blood.textures[z]);
     return m;
@@ -112,11 +113,11 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   }
 
   // Decal patches: one skinned mesh per zombie over its own skeleton.
-  const decalMat = new MeshStandardNodeMaterial({
+  const decalMaterial = () => new MeshStandardNodeMaterial({
     map: atlas.map, normalMap: atlas.normalMap, transparent: true, depthWrite: false, roughness: 0.3,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
   });
-  const decals = bodies.zombies.map((zb) => {
+  const decals = bodies.zombies.map((zb, z) => {
     const cap = WOUNDS_PER_ZOMBIE * DECAL_TRIS * 3;
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * cap), 3));
@@ -124,9 +125,16 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(2 * cap), 2));
     g.setAttribute('skinIndex', new THREE.BufferAttribute(new Uint16Array(4 * cap), 4));
     g.setAttribute('skinWeight', new THREE.BufferAttribute(new Float32Array(4 * cap), 4));
+    // The decal moves with the shoulder skin under it, so it carries the same correctives, and
+    // each zombie's decals get a material of their own for its pose.
+    const mat = decalMaterial();
+    if (bodies.correctiveAttributes) {
+      for (const [name, a] of bodies.correctiveAttributes(new Array(cap).fill(-1))) g.setAttribute(name, new THREE.BufferAttribute(a, 4));
+      bodies.correct(mat, z);
+    }
     for (const a of Object.values(g.attributes)) a.setUsage(THREE.DynamicDrawUsage);
     g.setDrawRange(0, 0);
-    const mesh = new THREE.SkinnedMesh(g, decalMat);
+    const mesh = new THREE.SkinnedMesh(g, mat);
     mesh.bind(zb.mesh.skeleton, new THREE.Matrix4());
     mesh.frustumCulled = false;
     mesh.renderOrder = 1;
@@ -170,7 +178,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   function vertexWorld(v, out) {
     if (stamp[v] !== epoch) {
       _w.set(0, 0, 0);
-      _v.fromArray(S.pos, 3 * v);
+      bodies.bindPosition(matsFor, v, _v);
       for (let k = 0; k < 4; k++) {
         const wt = S.skinWeight[4 * v + k];
         if (wt) _w.addScaledVector(_t.copy(_v).applyMatrix4(skinMats[S.skinIndex[4 * v + k]]), wt / 255);
@@ -328,6 +336,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
         A.uv.setXY(o, (col + 0.5 + Math.max(-0.5, Math.min(0.5, x))) / 4, 1 - (row + 0.5 + Math.max(-0.5, Math.min(0.5, y))) / 4);
         A.skinIndex.setXYZW(o, S.skinIndex[4 * v], S.skinIndex[4 * v + 1], S.skinIndex[4 * v + 2], S.skinIndex[4 * v + 3]);
         A.skinWeight.setXYZW(o, S.skinWeight[4 * v] / 255, S.skinWeight[4 * v + 1] / 255, S.skinWeight[4 * v + 2] / 255, S.skinWeight[4 * v + 3] / 255);
+        if (A.corr0) bodies.correctiveAttributes([v]).forEach(([name, a]) => A[name].setXYZW(o, a[0], a[1], a[2], a[3]));
       }
     }
     for (const a of Object.values(A)) {
@@ -537,13 +546,14 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   // then rests, and each check stains at most FLOOR_STAMPS, so a body lying in a pool queues a few
   // stamps a second and not hundreds.
   const contactRest = new Float32Array(nz * contactVerts.length), FLOOR_STAMPS = 14, FLOOR_REST = 3;
-  let floorDepth = () => 0;
+  let floorDepth = () => 0, floorNear = () => false;
   const _cv = new THREE.Vector3();
   function floorContact(z) {
     contactNext[z] = 0.3;
+    // Only a body near the floor and near a pool can touch one.
+    _cv.setFromMatrixPosition(bodies.zombies[z].bones[0].matrixWorld);
+    if (_cv.z > 0.6 || !floorNear(_cv.x, _cv.y, 1.3)) return;
     beginQuery(z);
-    // Only a body near the floor can touch it.
-    if (_cv.setFromMatrixPosition(bodies.zombies[z].bones[0].matrixWorld).z > 0.6) return;
     let hands = 0, stamps = 0;
     // A quarter of the vertices each check, from a random start, so each is tested about once a
     // second.
@@ -592,8 +602,9 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   // Soak and run steps that are due, taken round-robin until the frame's budget is spent, so a
   // slow frame or a burst of wounds delays blood a little instead of stalling the frame.
   let cursor = 0;
-  function paintWork() {
+  function paintWork(deadline) {
     const t0 = performance.now(), nw = wounds.length, nr = runs.length, total = nw + nr + nz;
+    const budget = Math.max(0.05, Math.min(PAINT_BUDGET, deadline - t0));
     let over = false;
     for (let n = 0; n < total && !over; n++) {
       const k = cursor;
@@ -611,7 +622,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
       } else if (contactNext[k - nw - nr] <= 0) {
         floorContact(k - nw - nr);
       }
-      over = performance.now() - t0 > PAINT_BUDGET;
+      over = performance.now() - t0 > budget;
     }
     stats.paintWorkMs += performance.now() - t0;
   }
@@ -675,14 +686,16 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
       decals[z].mesh.geometry.setDrawRange(0, 0);
     },
 
-    // depth(x, y): film thickness in m of blood on the floor there.
-    setFloor(depth) { floorDepth = depth; },
+    // depth(x, y): film thickness in m of blood on the floor there; near(x, y, r): whether any
+    // blood on the floor comes within r of it.
+    setFloor(depth, near) { floorDepth = depth; floorNear = near; },
 
-    update(dt) {
+    // deadline: the performance.now() past which work that can wait waits.
+    update(dt, deadline = Infinity) {
       updateWounds(dt);
-      paintWork();
+      paintWork(deadline);
       stats.runSegments = runs.reduce((m, r) => Math.max(m, r.segs.size), stats.runSegments);
-      blood.flush(dt);
+      blood.flush(dt, deadline);
     },
   };
 }

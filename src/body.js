@@ -3,6 +3,7 @@
 // that body's first geom). Segments, bodies and fit points are matched by body name, so bodies the
 // asset does not know are ignored and missing ones fall back to their parent's bone.
 import * as THREE from 'three';
+import { parseCorrectives } from './correctives.js';
 
 // Where the visible shoulders and head sit relative to the collision skeleton. The humanoid's
 // shoulders are 13 cm below its head center, about 9 cm less than an adult's, so the neck gets
@@ -139,10 +140,11 @@ function boneFrame(from, to, roll, parentFrame) {
 // modelled ones: skinIndex and skinWeight skin the mesh, heaviest bone first, and fitIndex and
 // fitWeight shape the bind pose from MakeHuman's.
 export async function loadBodyAsset(base) {
-  const [meta, bin, shoulders] = await Promise.all([
+  const [meta, bin, shoulders, correctives] = await Promise.all([
     fetch(new URL('body.json', base)).then((r) => r.json()),
     fetch(new URL('body.bin', base)).then((r) => r.arrayBuffer()),
     fetch(new URL('shoulders.json', base)).then((r) => (r.ok ? r.json() : null)),
+    fetch(new URL('correctives.json', base)).then((r) => (r.ok ? r.json() : null)),
   ]);
   const n = meta.vertices, t = meta.triangles;
   let o = 0;
@@ -155,6 +157,8 @@ export async function loadBodyAsset(base) {
     lods: meta.lodTriangles.map((n) => take(Uint32Array, 3 * n)),
     helpers: shoulders?.helpers ?? [],
   };
+  asset.correctives = correctives && parseCorrectives(correctives, n);
+  asset.shadowIndex = meta.shadowLod ? asset.lods.pop() : null;
   asset.skinIndex = Uint8Array.from(asset.fitIndex);
   asset.skinWeight = Uint8Array.from(asset.fitWeight);
   jawToHead(asset);

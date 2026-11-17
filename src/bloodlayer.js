@@ -167,7 +167,7 @@ export function createBloodLayers({ renderer, S, patch, nz }) {
   }
 
   const clearColor = new THREE.Color();
-  let turn = 0, time = 0;
+  let turn = 0, time = 0, late = 0;
   return {
     textures: targets.map((rt) => rt.texture),
     targets,
@@ -197,7 +197,8 @@ export function createBloodLayers({ renderer, S, patch, nz }) {
 
     // Clears what was asked, then builds and draws one zombie's queued stamps, oldest first and
     // within the frame's budget, taking the zombies in turn: one draw a frame at most.
-    flush(dt) {
+    // Past deadline the draw waits a frame, two at most so stamps still land under steady load.
+    flush(dt, deadline = Infinity) {
       const t0 = performance.now();
       time += dt;
       // A zombie's stamps wait to be drawn together until a few have queued or the oldest has
@@ -207,6 +208,10 @@ export function createBloodLayers({ renderer, S, patch, nz }) {
         const q = pending[(turn + k) % nz];
         if (q.length >= BATCH || (q.length && time - q[0].time >= WAIT)) z = (turn + k) % nz;
       }
+      if (z >= 0 && t0 > deadline && late < 2) {
+        late++;
+        z = -1;
+      } else if (z >= 0) late = 0;
       if (z < 0 && !cleared.includes(1)) return;
       const prevTarget = renderer.getRenderTarget(), autoClear = renderer.autoClear;
       renderer.autoClear = false;

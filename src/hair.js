@@ -56,12 +56,17 @@ function strandTexture() {
 }
 let strands = null;
 
+// The shells drawn further away (from hairFarLevel in src/zombies.js), spread over the full
+// length: there the crop is a few dozen pixels tall and four layers look close to seven.
+const FAR_SHELLS = [1, 3, 5, 6];
+
+// The crop's shells near and far, sharing their vertices.
 export function hairGeometry(asset, fitted) {
   const { hair, index, skinIndex, skinWeight, uv: uvs } = asset;
   const P = fitted.position, N = fitted.normal;
   const tris = [];
   for (let t = 0; t < index.length; t += 3) {
-    if (hair[index[t]] > 12 && hair[index[t + 1]] > 12 && hair[index[t + 2]] > 12) tris.push(index[t], index[t + 1], index[t + 2]);
+    if (hair[index[t]] > 12 || hair[index[t + 1]] > 12 || hair[index[t + 2]] > 12) tris.push(index[t], index[t + 1], index[t + 2]);
   }
   const verts = [...new Set(tris)], local = new Map(verts.map((v, k) => [v, k]));
   let crown = verts[0];
@@ -106,8 +111,7 @@ export function hairGeometry(asset, fitted) {
       }
     });
   }
-  const idx = new Uint32Array(tris.length * SHELLS);
-  for (let s = 0; s < SHELLS; s++) for (let t = 0; t < tris.length; t++) idx[s * tris.length + t] = s * nv + local.get(tris[t]);
+  const shells = (list) => Uint32Array.from(list.flatMap((s) => tris.map((v) => s * nv + local.get(v))));
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
@@ -117,9 +121,13 @@ export function hairGeometry(asset, fitted) {
   g.setAttribute('cover', new THREE.BufferAttribute(cover, 1));
   g.setAttribute('skinIndex', new THREE.BufferAttribute(si, 4));
   g.setAttribute('skinWeight', new THREE.BufferAttribute(sw, 4));
-  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.setIndex(new THREE.BufferAttribute(shells([...Array(SHELLS).keys()]), 1));
   g.computeBoundingSphere();
-  return g;
+  const far = new THREE.BufferGeometry();
+  for (const [name, a] of Object.entries(g.attributes)) far.setAttribute(name, a);
+  far.setIndex(new THREE.BufferAttribute(shells(FAR_SHELLS), 1));
+  far.boundingSphere = g.boundingSphere;
+  return [g, far];
 }
 
 // The hair of one zombie, reading that zombie's blood layer.
@@ -137,8 +145,13 @@ export function hairMaterial(bloodLayer) {
   const reach = cover.mul(cover).mul(clump.mul(0.6).add(0.55)).add(map.a.mul(0.25).mul(thick));
   const facing = abs(normalView.dot(positionView.normalize().negate()));
   const edgeOn = mix(float(1), smoothstep(float(0.05), float(0.45), facing), f);
-  const radius = mix(float(0.55), float(0.12), f).mul(smoothstep(f.sub(0.15), f.add(0.15), reach)).mul(mix(float(0.55), float(1), thick)).mul(edgeOn);
-  m.opacityNode = smoothstep(radius, radius.mul(0.7), cell);
+  // Toward the hairline fewer strands grow at all, so the crop thins out in density rather than
+  // ending where the inner shells stop being opaque.
+  const grows = map.a.lessThan(smoothstep(float(0.02), float(0.7), cover)).toFloat();
+  const radius = mix(float(0.55), float(0.12), f).mul(smoothstep(f.sub(0.15), f.add(0.15), reach)).mul(mix(float(0.4), float(1), thick)).mul(edgeOn).mul(grows);
+  // The edges stay apart where a strand has no radius: smoothstep with equal edges is undefined,
+  // and GPUs draw it opaque, which ended the crop in a hard rim.
+  m.opacityNode = smoothstep(radius.add(0.002), radius.mul(0.7), cell);
   m.alphaTest = 0.5;
   // Each strand its own shade of dark brown going gray, lighter toward the tip.
   const tone = texture(strands, su.mul(0.37)).b, shade = map.a;

@@ -1,14 +1,30 @@
 // One skinned body per zombie. Each bone's world matrix is its MuJoCo body's first geom pose,
 // copied straight from the physics pose every frame; three.js skins on the GPU. Further away a
-// zombie draws fewer triangles over the same vertices, skeleton and material (LEVELS), and the
-// lowest level always casts the shadow: in SHADOW_LAYER it is seen only by the sun's camera.
+// zombie draws fewer triangles over the same vertices, skeleton and material (LEVELS), and a
+// much coarser skin always casts its shadow: in SHADOW_LAYER it is seen only by the sun's camera.
 import * as THREE from 'three';
 import { bodyGeometry } from './body.js';
 import { hairGeometry } from './hair.js';
+import { turn } from './correctives.js';
+import { attribute, uniform, positionLocal, vec3, mix } from 'three/tsl';
 
 const ZOMBIE_GROUP = 1;
+// The shoulder correctives packed per vertex into vec4 attributes corr0, corr1, ...: nf
+// displacements of three components, then the side (0 right, 1 left).
+export function correctiveAttributes(C, verts) {
+  const per = 3 * C.nf + 1, count = Math.ceil(per / 4), n = verts.length;
+  const arrays = Array.from({ length: count }, () => new Float32Array(4 * n));
+  verts.forEach((v, i) => {
+    if (!(C.side[v] >= 0)) return;
+    for (let c = 0; c < per; c++) arrays[c >> 2][4 * i + (c & 3)] = c < 3 * C.nf ? C.D[v * 3 * C.nf + c] : C.side[v];
+  });
+  return arrays.map((a, k) => [`corr${k}`, a]);
+}
+
 // Distance in meters at which each detail level takes over: full, then the asset's lods in order.
-const LEVELS = [0, 1.5, 6], HYSTERESIS = 0.3;
+const LEVELS = [0, 1, 3.5], HYSTERESIS = 0.3;
+// Beyond this the crop is a few pixels and the scalp's own texture stands in for it.
+const HAIR_REACH = 6;
 export const SHADOW_LAYER = 2;
 
 const loadTexture = (base, name, srgb) => {
@@ -33,13 +49,22 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
   for (let g = ngeom - 1; g >= 0; g--) firstGeom.set(geomInfo[infoStride * g + 8], g);
   const nb = fit.boneBody.length;
   const geometry = bodyGeometry(asset, fit);
-  const geometries = [geometry, ...asset.lods.map((index) => {
+  const C = asset.correctives;
+  if (C) for (const [name, a] of correctiveAttributes(C, Array.from({ length: asset.meta.vertices }, (_, v) => v))) geometry.setAttribute(name, new THREE.BufferAttribute(a, 4));
+  // Each zombie's shoulder features, right side then left, as uniforms for its materials and as
+  // numbers for skinning on the CPU.
+  const turnBones = C ? C.between.map(([a, b]) => [fit.segments.indexOf(a), fit.segments.indexOf(b)]) : [];
+  const features = new Float32Array(nzombie * 2 * (C?.nf ?? 0));
+  const featureUniforms = Array.from({ length: nzombie }, () => (C ? [0, 1].map(() => Array.from({ length: C.nf }, () => uniform(0))) : null));
+  const over = (index) => {
     const g = new THREE.BufferGeometry();
     for (const [name, a] of Object.entries(geometry.attributes)) g.setAttribute(name, a);
     return g.setIndex(new THREE.BufferAttribute(index, 1));
-  })];
-  const lowest = geometries.length - 1;
-  const hairGeom = hairGeometry(asset, fit);
+  };
+  // The drawn levels, then the shadow's skin.
+  const geometries = [geometry, ...asset.lods.map(over), over(asset.shadowIndex)];
+  const lowest = geometries.length - 2, shadow = lowest + 1;
+  const [hairNear, hairFar] = hairGeometry(asset, fit);
   const bodySegments = [];
 
   const zombies = [];
@@ -61,16 +86,16 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
       const m = new THREE.SkinnedMesh(g, material);
       m.bind(skeleton, new THREE.Matrix4());
       m.frustumCulled = false;
-      m.visible = level === 0 || level === lowest;
-      m.castShadow = level === lowest;
-      m.receiveShadow = true;
+      m.visible = level === 0 || level === shadow;
+      m.castShadow = level === shadow;
+      m.receiveShadow = level !== shadow;
       m.userData.zombie = z;
       scene.add(m);
       return m;
     });
-    meshes[lowest].layers.set(SHADOW_LAYER);
+    meshes[shadow].layers.set(SHADOW_LAYER);
     // Its material comes with the zombie's blood layer (src/wounds.js).
-    const hair = new THREE.SkinnedMesh(hairGeom);
+    const hair = new THREE.SkinnedMesh(hairNear);
     hair.bind(skeleton, new THREE.Matrix4());
     hair.frustumCulled = false;
     hair.receiveShadow = true;
@@ -96,11 +121,27 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     _ja.add(_jb).multiplyScalar(0.5).sub(_jb.copy(h.joint).applyMatrix4(m));
     m.setPosition(_ja);
   }
+  const _turn = [0, 0, 0];
+  function correctiveFeatures(zi, z, on) {
+    const inv = fit.boneInverses;
+    turnBones.forEach(([a, b], side) => {
+      _ka.multiplyMatrices(z.bones[a].matrixWorld, inv[a]);
+      _kb.multiplyMatrices(z.bones[b].matrixWorld, inv[b]);
+      const f = C.features(turn(_ka.elements, _kb.elements, _turn)), o = (2 * zi + side) * C.nf, u = featureUniforms[zi][side];
+      for (let j = 0; j < C.nf; j++) u[j].value = features[o + j] = on ? f[j] : 0;
+    });
+  }
   const stats = { updateMs: 0 };
   const frustum = new THREE.Frustum(), _sphere = new THREE.Sphere(new THREE.Vector3(), 1.2);
   return {
     stats,
     zombies,
+    // False skins the shoulders without their correctives, to compare.
+    correcting: true,
+    levels: [...LEVELS],
+    hairReach: HAIR_REACH,
+    // From this level of detail on the crop draws fewer shells.
+    hairFarLevel: 1,
     // Bumped with every new pose, so callers caching bone matrices know when theirs are stale.
     poseVersion: 0,
     geometry,
@@ -116,7 +157,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
       this.poseVersion++;
       camera.updateMatrixWorld();
       frustum.setFromProjectionMatrix(_m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
-      for (const z of zombies) {
+      zombies.forEach((z, zi) => {
         for (let b = 0; b < nb; b++) {
           const g = z.boneGeom[b];
           if (g < 0) continue;
@@ -126,25 +167,61 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
           z.bones[b].matrixWorld.compose(_p, _q, _s);
         }
         for (const h of fit.helpers) helperMatrix(z, h);
+        if (C) correctiveFeatures(zi, z, this.correcting);
         _sphere.center.setFromMatrixPosition(z.bones[0].matrixWorld);
         const d = _sphere.center.distanceTo(camera.position);
         let level = 0;
-        while (level < lowest && d > LEVELS[level + 1] + (level + 1 > z.level ? HYSTERESIS : -HYSTERESIS)) level++;
+        while (level < lowest && d > this.levels[level + 1] + (level + 1 > z.level ? HYSTERESIS : -HYSTERESIS)) level++;
         z.level = level;
         const seen = frustum.intersectsSphere(_sphere);
-        z.meshes.forEach((m, k) => { if (k < lowest) m.visible = seen && k === level; });
-        z.hair.visible = seen && level < lowest;
-        z.meshes[lowest].layers.set(seen && level === lowest ? 0 : SHADOW_LAYER);
-      }
+        for (let k = 0; k <= lowest; k++) z.meshes[k].visible = seen && k === level;
+        z.hair.visible = seen && d < this.hairReach;
+        z.hair.geometry = level < this.hairFarLevel ? hairNear : hairFar;
+      });
       stats.updateMs = performance.now() - t0;
     },
 
-    // Where vertex i of zombie z is now, skinned on the CPU the way the GPU does it.
-    vertex(z, i, out) {
+    // Makes material, drawn on zombie z's skinned meshes, move the shoulders by their correctives
+    // before skinning; its geometry must carry the corrective attributes.
+    correct(material, z) {
+      if (!C) return;
+      const [right, left] = featureUniforms[z], per = 3 * C.nf + 1;
+      const comps = [];
+      for (let k = 0; k < Math.ceil(per / 4); k++) { const a = attribute(`corr${k}`, 'vec4'); comps.push(a.x, a.y, a.z, a.w); }
+      const side = comps[3 * C.nf];
+      let disp = vec3(0, 0, 0);
+      for (let j = 0; j < C.nf; j++) disp = disp.add(vec3(comps[3 * j], comps[3 * j + 1], comps[3 * j + 2]).mul(mix(right[j], left[j], side)));
+      const setup = material.setupPosition;
+      material.setupPosition = function (builder) {
+        positionLocal.addAssign(disp);
+        return setup.call(this, builder);
+      };
+    },
+    correctiveAttributes: C ? (verts) => correctiveAttributes(C, verts) : null,
+
+    // Bind-space position of vertex i of zombie z with its shoulder corrective for the pose now.
+    bindPosition(z, i, out) {
+      out.fromArray(geometry.attributes.position.array, 3 * i);
+      const s = C ? C.side[i] : -1;
+      if (s < 0) return out;
+      const o = (2 * z + s) * C.nf, q = i * 3 * C.nf;
+      for (let j = 0; j < C.nf; j++) {
+        const f = features[o + j];
+        out.x += f * C.D[q + 3 * j];
+        out.y += f * C.D[q + 3 * j + 1];
+        out.z += f * C.D[q + 3 * j + 2];
+      }
+      return out;
+    },
+
+    // Where vertex i of zombie z is now, skinned on the CPU the way the GPU does it (without the
+    // shoulder correctives when corrected is false).
+    vertex(z, i, out, corrected = true) {
       const { skinIndex, skinWeight } = asset;
       const sk = zombies[z].mesh.skeleton;
+      if (corrected) this.bindPosition(z, i, _p);
+      else _p.fromArray(geometry.attributes.position.array, 3 * i);
       out.set(0, 0, 0);
-      _p.fromArray(geometry.attributes.position.array, 3 * i);
       for (let k = 0; k < 4; k++) {
         const w = skinWeight[4 * i + k];
         if (!w) continue;

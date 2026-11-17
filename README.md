@@ -25,7 +25,9 @@ NODE_PATH=$(npm root -g) node test/filmstrip.mjs torso shotgun out.png 4 1 side
 NODE_PATH=$(npm root -g) node test/stills.mjs out.png 'film:1200;shoot:chest:pistol;film:3000;snap:player,chest'
 NODE_PATH=$(npm root -g) node test/neckclip.mjs out.png  # whether head and chest skin cross as the neck bends
 NODE_PATH=$(npm root -g) node test/stretch.mjs heat.png   # how much shoulder skin stretches or squeezes
+NODE_PATH=$(npm root -g) node test/effectsprof.mjs   # which effects take the main thread's time under fire
 NODE_PATH=$(npm root -g) node test/frameprof.mjs     # where the software renderer's frame time goes
+node test/poolfloor.mjs                              # overlapping pools spread over one floor
 ```
 
 `test/filmstrip.mjs` steps the live page by exact sim time, so frames land where they are asked for
@@ -45,12 +47,14 @@ on a real screen). `docs/visceral/` holds the filmstrips of the wound effects.
 - `src/worker.js` steps physics at a fixed 5 ms to wall clock and fires shots the moment they arrive.
   `src/main.js` renders and handles input.
 - `src/body.js` fits the skinned body asset to the humanoid's rest pose by body name, and
-  `src/zombies.js` drives one bone per MuJoCo body from the physics pose, with three levels of detail.
+  `src/zombies.js` drives one bone per MuJoCo body from the physics pose, with three levels of detail
+  and a coarse skin that only casts the shadow, and moves the shoulders by their pose-space
+  correctives (`src/correctives.js`) before skinning.
 - `src/hair.js` grows the short crop as skinned fur shells over the scalp, stained from the blood layer.
 - `src/gore.js` is the wound ballistics: pooled blood and dust particles, splats on floor and walls
   shaped by the angle they land at, muzzle flash and tracers. `src/pools.js` spreads the blood the core
   says a lying body has lost as a thin viscous film on a rough, slightly tilted floor, around the
-  body that blocks it, and draws it with a glossy meniscus that clots from the thin edge in.
+  body that blocks it (one hashed floor field over the whole arena), and draws it with a glossy meniscus that clots from the thin edge in.
   `src/wounds.js` puts wounds on the skinned body: a decal per wound (a dark cavity with a
   normal-mapped rim, or a torn exit), and stains, runs, cloth soak and blood on the hands that press
   a wound, painted into one blood layer per zombie over the whole UV atlas (`src/bloodlayer.js`).
@@ -61,7 +65,9 @@ on a real screen). `docs/visceral/` holds the filmstrips of the wound effects.
   `scripts/bake-skin.mjs` for the skin, hair line, brows and clothes textures; `scripts/bake-wounds.mjs` draws the wound
   decal atlas. `scripts/fit-shoulders.mjs` fits the shoulders' skin weights over the chest, a
   helper bone halfway between chest and arm, and the arm, to poses dumped by `test/stretch.mjs`,
-  into `assets/visual/shoulders.json`. `node test/gore.mjs` checks the wound effects, the skinning and their cost with 20
+  into `assets/visual/shoulders.json`, and `scripts/fit-correctives.mjs` fits per-vertex shoulder
+  displacements, driven by how each arm is turned against the chest, to the same poses, into
+  `assets/visual/correctives.json`. `node test/gore.mjs` checks the wound effects, the skinning and their cost with 20
   zombies; `node test/filmstrip.mjs` films a shot.
 - `assets/humanoid.xml` is MuJoCo's humanoid (Apache-2.0, see `assets/LICENSE.mujoco`), used as the
   zombie body template.

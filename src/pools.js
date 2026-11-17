@@ -37,6 +37,30 @@ const PASS_UNDER = 0.12;
 // Concrete takes up this much of a cell's film the first time it is wetted, m.
 const SOAK = 0.00012;
 
+// The floor is one field over the whole arena, so every pool laid over a spot sees the same floor.
+// Concrete floors are true to a few millimeters per meter, rough at the scale of a cell, with
+// lumps a fraction of a millimeter high some 25 cm across. Cells are addressed by integer
+// lattice coordinates and every value is a hash of them.
+const TILT_X = 0.0028, TILT_Y = -0.0019;
+const hash = (i, j, salt) => {
+  let h = Math.imul(i, 0x27d4eb2d) ^ Math.imul(j, 0x165667b1) ^ Math.imul(salt, 0x9e3779b1);
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+};
+const LUMP_CELLS = GRID / LUMP;
+function floorHeight(i, j) {
+  const u = (i + 0.5) / LUMP_CELLS, v = (j + 0.5) / LUMP_CELLS, a = Math.floor(u), b = Math.floor(v);
+  const fu = (u - a) * (u - a) * (3 - 2 * (u - a)), fv = (v - b) * (v - b) * (3 - 2 * (v - b));
+  const lump = (x, y) => (hash(x, y, 1) - 0.5) * 0.001;
+  const top = lump(a, b) * (1 - fu) + lump(a + 1, b) * fu, bottom = lump(a, b + 1) * (1 - fu) + lump(a + 1, b + 1) * fu;
+  return (TILT_X * i + TILT_Y * j) * CELL + (hash(i, j, 2) - 0.5) * 0.0004 + top * (1 - fv) + bottom * fv;
+}
+const floorPin = (i, j) => {
+  const r = hash(i, j, 3);
+  return PIN * (0.55 + 0.9 * r * Math.sqrt(r));
+};
+
 export function createPools(scene, cap) {
   const n = GRID * GRID;
   const texData = new Uint8Array(4 * n * cap);
@@ -45,9 +69,9 @@ export function createPools(scene, cap) {
   tex.needsUpdate = true;
 
   const state = Array.from({ length: cap }, () => ({
-    live: false, active: false, x0: 0, y0: 0, born: 0, idle: 0,
+    live: false, active: false, x0: 0, y0: 0, ci: 0, cj: 0, born: 0, idle: 0,
     h: new Float32Array(n), b: new Float32Array(n), pin: new Float32Array(n), block: new Float32Array(n).fill(1),
-    clot: new Float32Array(n), wet: new Uint8Array(n), flux: new Float32Array(n), dirty: false, volume: 0, lastStep: 0, clotIn: 0, uploadIn: 0, i0: GRID, i1: -1, j0: GRID, j1: -1,
+    clot: new Float32Array(n), wet: new Uint8Array(n), known: new Uint8Array(n), flux: new Float32Array(n), dirty: false, volume: 0, lastStep: 0, clotIn: 0, uploadIn: 0, i0: GRID, i1: -1, j0: GRID, j1: -1,
   }));
 
   const slot = varying(instanceIndex.toFloat());
@@ -58,8 +82,8 @@ export function createPools(scene, cap) {
   // Thickness in mm. The edge is the WET level set, broken up below the cell size by noise that
   // matters only where the film thins toward it and never raises film from bare floor.
   const mm = field.r.mul(H_SCALE * 1000);
-  const rough = mx_noise_float(vec3(p.mul(23), slot)).mul(0.32).add(mx_noise_float(vec3(p.mul(71), slot.add(5))).mul(0.14))
-    .add(mx_noise_float(vec3(p.mul(190), slot.add(9))).mul(0.05));
+  const rough = mx_noise_float(vec3(p.mul(23), 0)).mul(0.32).add(mx_noise_float(vec3(p.mul(71), 5)).mul(0.14))
+    .add(mx_noise_float(vec3(p.mul(190), 9)).mul(0.05));
   const level = mm.add(rough.mul(smoothstep(float(1.2), float(0.2), mm)).mul(smoothstep(float(0), float(0.12), mm)));
   const edge = smoothstep(float(0.1), float(0.16), level);
   const clot = clamp(field.g, 0, 1);
@@ -67,7 +91,7 @@ export function createPools(scene, cap) {
   // A thin film over concrete is a translucent red; from about a millimeter it is opaque, near black-red.
   const fresh = mix(vec3(0.13, 0.008, 0.006), vec3(0.032, 0.0025, 0.002), deep);
   // Clotted blood is dark maroon with a satin skin, mottled where it set unevenly, not flat brown.
-  const mottle = mx_noise_float(vec3(p.mul(18), slot.add(11))).mul(0.5).add(0.5);
+  const mottle = mx_noise_float(vec3(p.mul(18), 11)).mul(0.5).add(0.5);
   const dried = mix(vec3(0.028, 0.006, 0.005), vec3(0.05, 0.009, 0.007), mottle);
   const view = cameraPosition.sub(positionWorld).normalize();
   const fresnel = pow(float(1).sub(view.z.clamp(0, 1)), 5).mul(0.96).add(0.04);
@@ -108,7 +132,18 @@ export function createPools(scene, cap) {
     const k = (G / (3 * NU)) * dt / (CELL * CELL);
     // Only the film's bounding box and the ring of dry cells round it can change.
     const i0 = Math.max(0, s.i0 - 1), i1 = Math.min(GRID - 1, s.i1 + 1), j0 = Math.max(0, s.j0 - 1), j1 = Math.min(GRID - 1, s.j1 + 1);
-    for (let j = j0; j <= j1; j++) flux.fill(0, j * GRID + i0, j * GRID + i1 + 1);
+    for (let j = j0; j <= j1; j++) {
+      flux.fill(0, j * GRID + i0, j * GRID + i1 + 1);
+      // The floor under a cell is looked up the first time the film comes near it, so starting a
+      // pool costs nothing.
+      for (let i = i0; i <= i1; i++) {
+        const c = j * GRID + i;
+        if (s.known[c]) continue;
+        s.known[c] = 1;
+        b[c] = floorHeight(s.ci + i, s.cj + j);
+        pin[c] = floorPin(s.ci + i, s.cj + j);
+      }
+    }
     const face = (c, e) => {
       const dh = h[c] + b[c] - (h[e] + b[e]);
       const from = dh > 0 ? c : e, to = dh > 0 ? e : c;
@@ -157,12 +192,15 @@ export function createPools(scene, cap) {
   return {
     mesh,
 
-    // A new pool in slot i centered at (x, y): a fresh floor with its own tilt and roughness.
+    // A new pool in slot i centered at (x, y), on the floor under that spot.
     start(i, x, y, born) {
       const s = state[i];
       s.live = s.active = true;
-      s.x0 = x - EXTENT / 2;
-      s.y0 = y - EXTENT / 2;
+      // Patches snap to the floor's cell lattice, so pools that overlap read the same cells.
+      s.ci = Math.round((x - EXTENT / 2) / CELL);
+      s.cj = Math.round((y - EXTENT / 2) / CELL);
+      s.x0 = s.ci * CELL;
+      s.y0 = s.cj * CELL;
       s.born = born;
       s.idle = 0;
       s.lastStep = time;
@@ -174,23 +212,7 @@ export function createPools(scene, cap) {
       s.clot.fill(0);
       s.wet.fill(0);
       s.block.fill(1);
-      // Concrete floors are true to a few millimeters per meter, and rough at the scale of a cell.
-      const tilt = 0.002 + 0.003 * Math.random(), dir = Math.random() * 2 * Math.PI;
-      const tx = tilt * Math.cos(dir), ty = tilt * Math.sin(dir);
-      // Lumps a fraction of a millimeter high some 25 cm across: random heights on a coarse
-      // lattice, smoothly interpolated.
-      const L = LUMP + 1, lump = Float32Array.from({ length: L * L }, () => (Math.random() - 0.5) * 0.001);
-      for (let j = 0; j < GRID; j++) {
-        for (let k = 0; k < GRID; k++) {
-          const c = j * GRID + k, px = (k + 0.5) * CELL, py = (j + 0.5) * CELL;
-          const u = (k / GRID) * LUMP, v = (j / GRID) * LUMP, a = Math.floor(u), b = Math.floor(v);
-          const fu = (u - a) * (u - a) * (3 - 2 * (u - a)), fv = (v - b) * (v - b) * (3 - 2 * (v - b));
-          const top = lump[b * L + a] * (1 - fu) + lump[b * L + a + 1] * fu, bottom = lump[(b + 1) * L + a] * (1 - fu) + lump[(b + 1) * L + a + 1] * fu;
-          s.b[c] = tx * px + ty * py + (Math.random() - 0.5) * 0.0004 + top * (1 - fv) + bottom * fv;
-          const r = Math.random();
-          s.pin[c] = PIN * (0.55 + 0.9 * r * Math.sqrt(r));
-        }
-      }
+      s.known.fill(0);
       texData.fill(0, 4 * n * i, 4 * n * (i + 1));
       origin.setXY(i, s.x0, s.y0);
       origin.needsUpdate = true;
@@ -282,6 +304,15 @@ export function createPools(scene, cap) {
       state[i].live = state[i].active = false;
       mesh.setMatrixAt(i, hidden);
       mesh.instanceMatrix.needsUpdate = true;
+    },
+
+    // Whether any live pool's film comes within r of (x, y).
+    near(x, y, r) {
+      for (const s of state) {
+        if (!s.live || s.i1 < s.i0) continue;
+        if (x > s.x0 + (s.i0 - 1) * CELL - r && x < s.x0 + (s.i1 + 2) * CELL + r && y > s.y0 + (s.j0 - 1) * CELL - r && y < s.y0 + (s.j1 + 2) * CELL + r) return true;
+      }
+      return false;
     },
 
     // Film thickness in meters at (x, y) over every live pool.

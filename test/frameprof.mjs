@@ -1,7 +1,9 @@
 // Where the software renderer's frame time goes with 20 zombies after a burst of fire: the frame
 // interval with everything drawn, then with one layer hidden at a time.
 // Under FIRE=1, 'paint' stops drawing stains into the blood layers. Switching shadows forces every
-// shader to rebuild, so they are not measured here.
+// shader to rebuild, so they are not measured here. 'detail' compares the bodies' levels of detail
+// with round 10's: levels from 1.5 and 6 m, the shadow cast by the lowest drawn level, and all
+// the hair's shells at every level.
 // usage: NODE_PATH=$(npm root -g) [FIRE=1] [LAYERS=mist,paint] [ROUNDS=3] node test/frameprof.mjs
 import { createRequire } from 'module';
 import { spawn } from 'child_process';
@@ -52,13 +54,21 @@ try {
       mist: [g.mist.mesh], drops: [g.drops.mesh], splats: [g.marks.splats], pools: [g.marks.pools], decals: W.decals.map((d) => d.mesh),
       hair: B.zombies.map((z) => z.hair), bodies: B.zombies.flatMap((z) => z.meshes),
     };
-    return [...Object.keys(window.__layers), ...(firing ? ['paint'] : [])];
+    return [...Object.keys(window.__layers), 'detail', ...(firing ? ['paint'] : [])];
   }, !!process.env.FIRE);
   const set = (name, on) => page.evaluate(({ n, v }) => {
     if (n === 'paint') {
       const b = window.__dw.wounds().blood;
       b.drawing ??= b.flush;
       b.flush = v ? b.drawing : () => {};
+      return;
+    }
+    if (n === 'detail') {
+      const B = window.__dw.bodies(), shadow = B.zombies[0].meshes.length - 1;
+      B.saved ??= { levels: B.levels, hairFarLevel: B.hairFarLevel, shadows: B.zombies.map((z) => z.meshes[shadow].geometry) };
+      B.levels = v ? B.saved.levels : [0, 1.5, 6];
+      B.hairFarLevel = v ? B.saved.hairFarLevel : 9;
+      B.zombies.forEach((z, k) => { z.meshes[shadow].geometry = v ? B.saved.shadows[k] : z.meshes[shadow - 1].geometry; });
       return;
     }
     for (const m of window.__layers[n]) m.material.visible = v;
@@ -79,6 +89,12 @@ try {
       off.push(await interval(3000));
       await set(name, true);
       on.push(await interval(3000));
+    }
+    if (name === 'detail') {
+      const tris = async (v) => { await set(name, v); await interval(1000); return page.evaluate(() => window.__dw.renderer.info.render.triangles); };
+      const [was, now] = [await tris(false), await tris(true)];
+      console.log(`  ${name.padEnd(8)} round 10's ${median(off).toFixed(0)} ms and ${was} triangles a frame, now ${median(on).toFixed(0)} ms and ${now}: costs ${(median(on) - median(off)).toFixed(0)} ms`);
+      continue;
     }
     console.log(`  ${name.padEnd(8)} hidden ${median(off).toFixed(0)} ms, shown ${median(on).toFixed(0)} ms: costs ${(median(on) - median(off)).toFixed(0)} ms`);
   }
