@@ -2781,10 +2781,12 @@ void doubleOver(Zombie& z, const Sense&, Intent& in) {
   in.speed /= 1 + 0.8 * p;
 }
 
-// Blood loss and shock wear it down: the more it has been hurt, the slower it comes on.
+// Blood loss and shock wear it down: the more it has been hurt, the slower it comes on. The walk
+// holds the speed it is asked for since the joint stops, so the slowing has to be asked for here:
+// three gut rounds (vitality 0.84) halve it.
 void flag(Zombie& z, const Sense&, Intent& in) {
   const double v = vitality(z);
-  in.speed *= v * v;
+  in.speed *= v * v * v * v;
 }
 
 // A trunk hit drives a step or two back and off line, away from the shot.
