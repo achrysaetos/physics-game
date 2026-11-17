@@ -1553,10 +1553,10 @@ void stageRise(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActCo
 // but not searched (optimize/dwopt ffcem).
 enum KeyParam : int {
   kpDur, kpHipYR, kpKneeR, kpAnkleR, kpHipXR, kpHipYL, kpKneeL, kpAnkleL, kpHipXL,
-  kpAbdY, kpAbdZ, kpAbdX, kpNeckY, kpHandR, kpHandL = kpHandR + 3, kKP = kpHandL + 3
+  kpAbdY, kpAbdZ, kpAbdX, kpNeckY, kpHipZR, kpHipZL, kpHandR, kpHandL = kpHandR + 3, kKP = kpHandL + 3
 };
 const char* const kKPNames[kKP] = {"dur", "hip_y_r", "knee_r", "ankle_y_r", "hip_x_r", "hip_y_l", "knee_l", "ankle_y_l", "hip_x_l", "abdomen_y",
-                                   "abdomen_z", "abdomen_x", "neck_y", "hf_r", "ho_r", "hu_r", "hf_l", "ho_l", "hu_l"};
+                                   "abdomen_z", "abdomen_x", "neck_y", "hip_z_r", "hip_z_l", "hf_r", "ho_r", "hu_r", "hf_l", "ho_l", "hu_l"};
 enum KeyFeature : int { kfChest, kfPelvis, kfUp, kfFwd, kfBal, kfCount };
 const char* const kKFNames[kfCount] = {"chest", "pelvis", "up", "fwd", "bal"};
 struct KeyGoal {
@@ -1572,6 +1572,7 @@ struct KeySpec {
   double comKp = 0;
   double comZ = 0;
   double pitch = 99;
+  double turn = 0;  // with pitch: the trunk turned about its own length, rad (turn=; supine pi/2 is on the left side)
   double legStiff = 1;
   int comTo = -1;
   double untilBal = 0;
@@ -1632,6 +1633,8 @@ std::vector<KeySpec> parseKeys(const std::string& text, std::string* err = nullp
         k.comTo = (int)x;
       } else if (name == "comz") {
         k.comZ = x;
+      } else if (name == "turn") {
+        k.turn = x;
       } else if (name == "pitch") {
         k.pitch = x;
       } else if (name == "legs") {
@@ -1683,6 +1686,7 @@ void keyPose(const Zombie& z, const double p[kKP], double q[kActCount]) {
     q[kKneeR + o] = p[kpKneeR + b];
     q[kAnkYR + o] = p[kpAnkleR + b];
     q[kHipXR + o] = p[kpHipXR + b];
+    q[kHipZR + o] = p[kpHipZR + side];
   }
   q[kAbdY] = p[kpAbdY];
   q[kAbdZ] = p[kpAbdZ];
@@ -1729,12 +1733,27 @@ double keyMiss(const Zombie& z, const KeyGoal& g) {
   return std::fmax(0, g.above ? g.v - v : v - g.v);
 }
 
+void slerp(const double a[4], const double b[4], double t, double out[4]) {
+  double dot = 0, bb[4];
+  for (int i = 0; i < 4; i++) dot += a[i] * b[i];
+  for (int i = 0; i < 4; i++) bb[i] = dot < 0 ? -b[i] : b[i];
+  dot = std::fabs(dot);
+  if (dot > 0.9995) {
+    for (int i = 0; i < 4; i++) out[i] = a[i] + t * (bb[i] - a[i]);
+  } else {
+    const double th = std::acos(dot), sa = std::sin((1 - t) * th) / std::sin(th), sb = std::sin(t * th) / std::sin(th);
+    for (int i = 0; i < 4; i++) out[i] = sa * a[i] + sb * bb[i];
+  }
+  mju_normalize4(out);
+}
+
 struct KeyPlay {
   const std::vector<KeySpec>* keys;
   int key;   // keys->size() once the last key is being held
   int step;  // control steps into the key
   double prev[kActCount], to[kActCount], prevSup[5];
-  double comZ0, pitch0, yaw;
+  double comZ0, yaw;
+  double trunk0[4];  // pelvis orientation as the key began
   double shin0[2], foot0[2];
 };
 
@@ -1756,7 +1775,7 @@ void keyEnter(const Zombie& z, KeyPlay& kp, int key) {
   kp.step = 0;
   keyPose(z, keys[std::min(key, (int)keys.size() - 1)].p, kp.to);
   kp.comZ0 = z.com[2];
-  kp.pitch0 = pelvisPitch(z, kp.yaw);
+  mju_copy4(kp.trunk0, d->xquat + 4 * z.pelvis);
   for (int side = 0; side < 2; side++) {
     kp.shin0[side] = bodyPitch(z.shin[side], kp.yaw);
     kp.foot0[side] = bodyPitch(z.foot[side], kp.yaw);
@@ -1820,9 +1839,20 @@ bool keyStep(const Zombie& z, KeyPlay& kp, Muscle cmd[kActCount], double tau[kAc
     F[2] = z.mass * (kz * (goal - z.com[2]) - 2 * std::sqrt(kz) * z.vel[2]);
   }
   if (key.pitch < 50) {
+    // The pelvis turns from how it lay as the key began to the key's lean and turn.
     constexpr double kr = 300;
-    double err[3];
-    orientationError(z.pelvis, kp.yaw, kp.pitch0 + w * (key.pitch - kp.pitch0), err);
+    double qYaw[4], qPitch[4], qTurn[4], qGoal[4], q[4], qWant[4], qInv[4], qErr[4], err[3];
+    const double yAxis[3] = {0, 1, 0}, zAxis[3] = {0, 0, 1};
+    yawQuat(qYaw, kp.yaw);
+    mju_axisAngle2Quat(qPitch, yAxis, key.pitch);
+    mju_axisAngle2Quat(qTurn, zAxis, key.turn);
+    mju_mulQuat(q, qYaw, qPitch);
+    mju_mulQuat(qGoal, q, qTurn);
+    slerp(kp.trunk0, qGoal, w, qWant);
+    mju_negQuat(qInv, d->xquat + 4 * z.pelvis);
+    mju_mulQuat(qErr, qWant, qInv);
+    if (qErr[0] < 0) mju_scl(qErr, qErr, -1, 4);
+    mju_quat2Vel(err, qErr, 1);
     const double* spin = d->cvel + 6 * z.pelvis;
     // A torque on the pelvis itself (steerPelvis asks it of the hips, which turn the pelvis the other way).
     for (int i = 0; i < 3; i++) M[i] = kr * err[i] - 0.15 * kr * spin[i];
@@ -3167,13 +3197,6 @@ void humanize(mjSpec* spec) {
     moveJointLast(spec, arm, side == 0 ? "shoulder2_right" : "shoulder2_left");
     const double origin[3] = {0, 0, 0}, along[3] = {1, -s, -1};
     addHinge(spec, arm, side == 0 ? "shoulder3_right" : "shoulder3_left", origin, along, -70, 70);
-  }
-  // Its hamstrings let the hip flex only 34 degrees past the knee, a straight-leg raise far short
-  // of an adult's 70 to 80 (Youdas et al. 2005, J Orthop Sports Phys Ther 35:246): bending over
-  // with the knees half straight, as people do with their hands on the floor to stand up, was out
-  // of reach. 0.65 lets the hip flex 75 degrees past the knee.
-  for (const char* hamstring : {"hamstring_right", "hamstring_left"}) {
-    mjs_asTendon(mjs_findElement(spec, mjOBJ_TENDON, hamstring))->range[0] = -0.65;
   }
   mjsBody* head = mjs_findBody(spec, "head");
   const double neck[3] = {0, 0, -0.11};
