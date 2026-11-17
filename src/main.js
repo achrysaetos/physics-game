@@ -132,7 +132,7 @@ worker.onmessage = ({ data }) => {
         }
         meshes.push(mesh);
       }
-      gore = createGore({ scene, camera, meshes, geomInfo: data.geomInfo, infoStride, nzombie, wounds });
+      gore = createGore({ scene, camera, meshes, geomInfo: data.geomInfo, infoStride, nzombie, wounds, bodies: zombieBodies });
       window.__dw.ready = true;
       break;
     case 'frame':
@@ -238,7 +238,7 @@ function renderHud(frame) {
     lastEvent ? row('last', lastEvent) : '',
   ].join('');
   window.__dw.stats = frame.stats;
-  window.__dw.zombies = zs.map((z) => ({ brain: Brain[z[SF.brain]], x: z[SF.x], y: z[SF.y], height: z[SF.height] }));
+  window.__dw.zombies = zs.map((z) => ({ brain: Brain[z[SF.brain]], x: z[SF.x], y: z[SF.y], height: z[SF.height], blood: z[SF.blood], bleed: z[SF.bleed] }));
   window.__dw.simTime = frame.simTime;
   window.__dw.droppedSteps = frame.droppedSteps;
   window.__dw.fps = fps.value;

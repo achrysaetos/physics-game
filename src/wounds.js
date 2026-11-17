@@ -153,7 +153,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     active: false, z: 0, tri: 0, p: new THREE.Vector3(), left: 0, width: 0, speed: 0, clock: 0, segs: new Set(),
   }));
   const nextRun = new Int32Array(nz);
-  const stats = { wounds: 0, decals: 0, runSteps: 0, paintWorkMs: 0, runSegments: 0, blood: blood.stats };
+  const stats = { wounds: 0, decals: 0, runSteps: 0, paintWorkMs: 0, runSegments: 0, floorHands: 0, blood: blood.stats };
 
   // CPU skinning of the vertices a query touches, cached per zombie until the pose changes.
   const skinned = new Float32Array(3 * S.nv), stamp = new Int32Array(S.nv).fill(-1);
@@ -278,10 +278,9 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
 
   // Triangles reachable over the surface from tri whose vertices come within radius of center.
   function patch(tri, center, radius, facing) {
-    const seen = new Set([tri]), out = [tri], queue = [tri];
-    while (queue.length) {
-      const t = queue.shift();
-      for (const u of S.adj[t]) {
+    const seen = new Set([tri]), out = [tri];
+    for (let k = 0; k < out.length; k++) {
+      for (const u of S.adj[out[k]]) {
         if (seen.has(u)) continue;
         seen.add(u);
         let near = false;
@@ -289,7 +288,6 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
         if (!near) continue;
         if (facing && _v.fromArray(S.triNormal, 3 * u).dot(facing) < 0.1) continue;
         out.push(u);
-        queue.push(u);
       }
     }
     return out;
@@ -488,10 +486,11 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
       if (d.rate < 0.1) d.active = false;
     }
     for (const r of runs) if (r.active) r.clock += dt;
+    for (let z = 0; z < nz; z++) contactNext[z] -= dt;
   }
 
   // Cloth wicks blood outward: a hand-sized patch of shirt within a few seconds of a 9 mm wound,
-  // then slower, heavier at the bottom, to a stain the size of a plate; an exit wound more.
+  // then slower, further downhill than across, to a stain the size of a plate; an exit wound more.
   function soakStep(w) {
     const [fast, slow] = w.kind === 'entry' ? [0.06, 0.06] : [0.09, 0.08];
     const target = Math.min(1, 0.5 + w.bleed) * (fast * (1 - Math.exp(-w.age / 0.8)) + slow * (1 - Math.exp(-w.age / 12)));
@@ -504,10 +503,10 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     // Redrawn over itself as it grows, so the cloth is darkest where the blood came through and
     // oldest; the spreading edge is the brightest red.
     const old = Math.min(1, w.age / 10);
-    // Reach covers the stain's sag downhill and its widest lobe.
-    blood.stamp(w.z, w.tri, w.bind, w.T1, w.T2, target * 2.1, {
-      kind: KIND.blob, sag: 1, down: [dx / dl, dy / dl], radius: target, jag: 0.15, soft: 0.25, seed: w.seed,
-      color: rgba(105 - 50 * old, 9 - 3 * old, 7 - 2 * old, 0.7),
+    // Reach covers the stain's sag downhill and its frayed edge.
+    blood.stamp(w.z, w.tri, w.bind, w.T1, w.T2, target * 2.3, {
+      kind: KIND.wick, sag: 1, down: [dx / dl, dy / dl], radius: target, jag: 0.5, seed: w.seed,
+      color: rgba(100 - 48 * old, 8 - 3 * old, 6 - 2 * old, 0.92),
     });
   }
 
@@ -527,6 +526,45 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [out[i], out[j]] = [out[j], out[i]]; }
     return out;
   });
+  // Skin that touches a pool on the floor takes blood: the hands of a body that lies or crawls in
+  // it, and wherever else it lies in it. About a thousand vertices per zombie are tested, the
+  // hands' and an even sample of the rest, each touching vertex staining the skin round it.
+  const bodySample = [];
+  for (let v = 0; v < S.nv; v += 17) if (vertTri[v] >= 0 && !handSegs.includes(S.skinIndex[4 * v])) bodySample.push(v);
+  const contactVerts = [...handVerts.flat().map((v) => [v, 1]), ...bodySample.map((v) => [v, 0])];
+  const contactNext = new Float32Array(nz);
+  // Seconds until each zombie's contact vertex may stain again; a touching vertex stains once and
+  // then rests, and each check stains at most FLOOR_STAMPS, so a body lying in a pool queues a few
+  // stamps a second and not hundreds.
+  const contactRest = new Float32Array(nz * contactVerts.length), FLOOR_STAMPS = 10, FLOOR_REST = 3;
+  let floorDepth = () => 0;
+  const _cv = new THREE.Vector3();
+  function floorContact(z) {
+    contactNext[z] = 0.3;
+    beginQuery(z);
+    // Only a body near the floor can touch it.
+    if (_cv.setFromMatrixPosition(bodies.zombies[z].bones[0].matrixWorld).z > 0.6) return;
+    let hands = 0, stamps = 0;
+    // A quarter of the vertices each check, from a random start, so each is tested about once a
+    // second.
+    const n = contactVerts.length, base = z * n, from = Math.floor(Math.random() * n);
+    for (let k = 0; k < n / 4 && stamps < FLOOR_STAMPS; k++) {
+      const i = (from + k) % n;
+      if ((contactRest[base + i] -= 1.2) > 0) continue;
+      const [v, hand] = contactVerts[i];
+      vertexWorld(v, _cv);
+      if (_cv.z > 0.03 || floorDepth(_cv.x, _cv.y) < 0.0002) continue;
+      contactRest[base + i] = FLOOR_REST;
+      stamps++;
+      const tri = vertTri[v];
+      _hv.fromArray(S.pos, 3 * v);
+      _n.fromArray(S.triNormal, 3 * tri);
+      paintBlot(z, tri, _hv, _n, hand ? 0.008 + 0.008 * Math.random() : 0.035 + 0.025 * Math.random(), hand ? 0.55 : 0.5);
+      if (hand) hands++;
+    }
+    stats.floorHands += hands;
+  }
+
   const _hw = new THREE.Vector3(), _hv = new THREE.Vector3();
   function handContact(w) {
     w.handNext = 0.25;
@@ -555,7 +593,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   // slow frame or a burst of wounds delays blood a little instead of stalling the frame.
   let cursor = 0;
   function paintWork() {
-    const t0 = performance.now(), nw = wounds.length, total = nw + runs.length;
+    const t0 = performance.now(), nw = wounds.length, nr = runs.length, total = nw + nr + nz;
     let over = false;
     for (let n = 0; n < total && !over; n++) {
       const k = cursor;
@@ -565,11 +603,13 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
         if (!w.active) continue;
         if (w.handNext <= 0) handContact(w);
         if (w.cloth && w.soakNext <= 0) soakStep(w);
-      } else {
+      } else if (k < nw + nr) {
         const r = runs[k - nw];
         if (!r.active || r.clock < RUN_TICK) continue;
         stepRun(r, Math.min(r.clock, 2 * RUN_TICK));
         r.clock = 0;
+      } else if (contactNext[k - nw - nr] <= 0) {
+        floorContact(k - nw - nr);
       }
       over = performance.now() - t0 > PAINT_BUDGET;
     }
@@ -634,6 +674,9 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
       decals[z].used.fill(0);
       decals[z].mesh.geometry.setDrawRange(0, 0);
     },
+
+    // depth(x, y): film thickness in m of blood on the floor there.
+    setFloor(depth) { floorDepth = depth; },
 
     update(dt) {
       updateWounds(dt);

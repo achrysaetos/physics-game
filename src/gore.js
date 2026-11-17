@@ -6,7 +6,7 @@ import { MeshStandardNodeMaterial } from 'three/webgpu';
 import { texture, uv, attribute, vec3 } from 'three/tsl';
 import { SF } from './core.js';
 import { Mist } from './mist.js';
-import { createPools, LOBES } from './pools.js';
+import { createPools } from './pools.js';
 
 const GRAVITY = 9.81;
 const DROP_CAP = 2500;
@@ -14,6 +14,16 @@ const MIST_CAP = 6000;
 const SPLAT_CAP = 1500;
 const HOLE_CAP = 300;
 const POOLS_PER_ZOMBIE = 3;
+// An adult's blood volume, m^3.
+const BLOOD_VOLUME = 0.005;
+// Main-thread milliseconds per frame for spreading pools.
+const POOL_BUDGET = 0.2;
+// Once the heart stops the core stops the bleeding, but open wounds low on a body still drain by
+// gravity for a minute or two: about this much blood in m^3 from an exit wound, less from an entry.
+const DRAIN_EXIT = 0.00015, DRAIN_TAU = 40;
+const DEAD = 4;
+// Blood in m^3 a body must have shed where it lies before it starts a pool there.
+const NEW_POOL = 0.000005;
 const TRACER_CAP = 12;
 const MUZZLE = new THREE.Vector3(0.17, -0.17, -0.5);
 const BLOOD_FLAG = 1;
@@ -353,7 +363,7 @@ const holeMark = (r) => (g) => {
   g.fill();
 };
 
-export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombie, wounds }) {
+export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombie, wounds, bodies }) {
   const byBody = new Map(), radiusOfBody = new Map();
   const boxes = [];
   const white = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
@@ -389,10 +399,16 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     map: holeTexture(), transparent: true, depthWrite: false, roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
   }));
   const pools = createPools(scene, Math.max(1, nzombie * POOLS_PER_ZOMBIE));
+  wounds.setFloor((x, y) => pools.depthAt(x, y));
   let simTime = 0;
 
   const skins = new Map();
-  const poolState = Array.from({ length: nzombie }, () => ({ k: 0, slot: -1, center: new THREE.Vector3(), area: 0, born: 0, lobes: [], redraw: 0 }));
+  const poolState = Array.from({ length: nzombie }, () => ({
+    k: 0, slot: -1, center: new THREE.Vector3(), born: 0, lost: -1, blockIn: 0, drain: -1, drained: 0, held: 0,
+    at: new THREE.Vector3(1e9, 0, 0), wounds: 0, cover: null, outs: [], shares: [],
+  }));
+  // The wounds each zombie bleeds from onto the floor, with their share of the flow.
+  const sources = Array.from({ length: nzombie }, () => new Map());
 
   const viewmodel = new THREE.Group();
   camera.add(viewmodel);
@@ -461,7 +477,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     const entry = wounds.entry(z, s.body, origin, dir, _p.set(...s.point));
     if (!entry) return null;
     const at = wounds.point(z, entry, new THREE.Vector3());
-    wounds.add(z, entry, 'entry', dir);
+    sources[z].set(wounds.add(z, entry, 'entry', dir), 0.6);
     stats.wounds++;
     _n.copy(dir).negate();
     spray(at, _n, pellet
@@ -472,7 +488,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     if (!exit) return at;
     const out = wounds.point(z, exit, _o);
     if (out.distanceTo(at) < 0.01) return at;
-    wounds.add(z, exit, head ? 'head' : 'exit', dir);
+    sources[z].set(wounds.add(z, exit, head ? 'head' : 'exit', dir), 1);
     stats.wounds++;
     spray(out, dir, head
       ? { n: 90, speed: [3, 11], spread: 0.45, size: [0.004, 0.014], mistN: 500, mistSize: 0.06, mistSpeed: 6 }
@@ -585,63 +601,97 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     }
   }
 
-  // A pool's lobes: the first sits over the wound, and each later one buds off an older one,
-  // pointing away from the pool's middle, so the spreading edge pushes out in tongues.
-  function budLobe(ps) {
-    const k = ps.lobes.length;
-    // The first ring of lobes spreads all round the source, under the body and out past it;
-    // later ones bud off that ring.
-    const parent = k === 0 ? -1 : k < 5 ? 0 : 1 + Math.floor(Math.random() * (k - 1));
-    const from = parent < 0 ? null : ps.lobes[parent];
-    const angle = parent <= 0 ? ps.spin + 2.4 * k + rand(-0.4, 0.4) : Math.atan2(from.y, from.x) + rand(-0.9, 0.9);
-    ps.lobes.push({ parent, angle, share: 0.15, x: from?.x ?? 0, y: from?.y ?? 0, r: 0.01 });
+  // The parts of zombie z resting on the floor, as capsules, and whether the floor at (x, y) is
+  // under one of them.
+  const UNDER = 0.015;
+  function coverOf(z) {
+    const capsules = [...new Set(bodies.zombies[z].boneGeom)].filter((g) => g >= 0 && meshes[g]).map((g) => {
+      const m = meshes[g], o = infoStride * g, r = geomInfo[o + 1], half = geomInfo[o] === 3 ? geomInfo[o + 2] : 0;
+      const a = new THREE.Vector3(0, 0, half).applyQuaternion(m.quaternion);
+      return { a: m.position.clone().add(a), b: m.position.clone().sub(a), r };
+    }).filter((c) => Math.min(c.a.z, c.b.z) - c.r < 0.04);
+    const under = (x, y) => capsules.some(({ a, b, r }) => {
+      const bx = b.x - a.x, by = b.y - a.y, px = x - a.x, py = y - a.y;
+      const t = Math.min(1, Math.max(0, (px * bx + py * by) / Math.max(bx * bx + by * by, 1e-9)));
+      return Math.hypot(px - t * bx, py - t * by) < r + UNDER;
+    });
+    return { capsules, under };
   }
 
-  function layoutLobes(ps, dt) {
-    let total = 0;
-    for (const l of ps.lobes) { l.share = Math.min(1, l.share + dt * 0.08); total += l.share; }
-    for (const l of ps.lobes) {
-      l.r = Math.sqrt((ps.area * l.share) / total / Math.PI);
-      if (l.parent < 0) continue;
-      const p = ps.lobes[l.parent], reach = p.r + 0.35 * l.r;
-      l.x = p.x + reach * Math.cos(l.angle);
-      l.y = p.y + reach * Math.sin(l.angle);
+  // Where blood from a wound at p with outward normal n reaches the floor: straight below when
+  // the wound faces sideways or down, else off the body's sides, found by walking out from under it.
+  const _ro = new THREE.Vector3(), _side = new THREE.Vector3();
+  function runoff(cover, p, n, out) {
+    _side.set(n.x, n.y, 0);
+    const dirs = _side.length() > 0.35 ? [_side.normalize().clone()] : [new THREE.Vector3(-n.y, n.x, 0).normalize(), new THREE.Vector3(n.y, -n.x, 0).normalize()];
+    if (dirs[0].lengthSq() < 0.5) dirs.splice(0, dirs.length, new THREE.Vector3(1, 0, 0));
+    for (const d of dirs) {
+      _ro.set(p.x, p.y, 0);
+      for (let k = 0; k < 25 && cover.under(_ro.x, _ro.y); k++) _ro.addScaledVector(d, 0.02);
+      out.push(_ro.clone());
     }
   }
 
-  // Blood leaves the strongest wound of a body lying still about as fast as it bleeds: a pool
-  // the size of a dinner plate in ten seconds from a chest wound, still creeping a minute later.
+  // Blood the core says zombie z has lost since the last frame reaches the floor while it lies
+  // still, and is poured into its pool where it runs off the body; the pool spreads on its own.
+  const _p2 = new THREE.Vector3(), _n2 = new THREE.Vector3();
+  const POUR_PER_FRAME = 1;
+  let pourFrom = 0;
   function updatePools(dt, zombieState, stride) {
-    for (let z = 0; z < nzombie; z++) {
-      const height = zombieState[stride * z + SF.height], speed = zombieState[stride * z + SF.speed];
-      let bleed = 0, src = null, total = 0;
-      for (const w of wounds.wounds) {
-        if (!w.active || w.z !== z) continue;
-        total += w.bleed;
-        if (w.bleed > bleed) { bleed = w.bleed; src = w; }
+    let pours = 0;
+    for (let k = 0; k < nzombie; k++) {
+      const z = (pourFrom + k) % nzombie;
+      const o = stride * z, lost = zombieState[o + SF.blood], ps = poolState[z];
+      let d = ps.lost < 0 || lost < ps.lost ? 0 : (lost - ps.lost) * BLOOD_VOLUME;
+      ps.lost = lost;
+      if (zombieState[o + SF.height] > 0.5 || zombieState[o + SF.speed] > 0.6 || !sources[z].size) continue;
+      if (zombieState[o + SF.brain] === DEAD) {
+        if (ps.drain < 0) ps.drain = Math.min(4 * DRAIN_EXIT, [...sources[z].values()].reduce((a, share) => a + share * DRAIN_EXIT, 0));
+        const out = ps.drain * (1 - Math.exp(-dt / DRAIN_TAU));
+        ps.drain -= out;
+        ps.drained += out;
+        d += out;
       }
-      const ps = poolState[z];
-      if (!src || height > 0.5 || speed > 0.6) continue;
-      wounds.worldPoint(src, _p);
-      _p.z = 0;
-      if (ps.slot < 0 || ps.center.distanceTo(_p) > 0.5) {
+      ps.held += d;
+      if ((ps.blockIn -= dt) > 0) continue;
+      ps.blockIn = 0.5;
+      // Where the blood runs off the body is worked out again only once the body has moved or
+      // been wounded since, for at most POUR_PER_FRAME zombies a frame.
+      _p2.set(zombieState[o + SF.x], zombieState[o + SF.y], 0);
+      const moved = ps.at.distanceTo(_p2) > 0.02 || ps.wounds !== sources[z].size;
+      if (moved || ps.slot < 0) {
+        if (pours >= POUR_PER_FRAME) continue;
+        pours++;
+        pourFrom = (z + 1) % nzombie;
+        ps.at.copy(_p2);
+        ps.wounds = sources[z].size;
+        ps.cover = coverOf(z);
+        ps.outs.length = ps.shares.length = 0;
+        for (const [w, share] of sources[z]) {
+          if (w.z !== z) { sources[z].delete(w); continue; }
+          const before = ps.outs.length;
+          runoff(ps.cover, wounds.worldPoint(w, _p2), wounds.worldNormal(w, _n2), ps.outs);
+          for (let k = before; k < ps.outs.length; k++) ps.shares.push(share / (ps.outs.length - before));
+        }
+      }
+      if (!ps.outs.length) continue;
+      // A body that has moved off its pool starts a new one once it has bled a little there.
+      if (ps.slot < 0 || ps.center.distanceTo(ps.at) > 0.5) {
+        if (ps.held < NEW_POOL) continue;
+        const mid = ps.outs.reduce((acc, q) => acc.add(q), new THREE.Vector3()).divideScalar(ps.outs.length);
         ps.slot = z * POOLS_PER_ZOMBIE + (ps.k++ % POOLS_PER_ZOMBIE);
-        ps.center.copy(_p);
-        ps.area = 0.002;
+        ps.center.copy(ps.at);
         ps.born = simTime;
-        ps.lobes.length = 0;
-        ps.spin = Math.random() * 6.28;
-        budLobe(ps);
-        ps.redraw = 0;
-      }
-      ps.area = Math.min(1.2, ps.area + dt * 0.016 * total / (1 + 2 * ps.area));
-      while (ps.lobes.length < LOBES && ps.area > 0.003 * 2 ** ps.lobes.length) budLobe(ps);
-      layoutLobes(ps, dt);
-      ps.redraw -= dt;
-      if (ps.redraw > 0) continue;
-      ps.redraw = 0.1;
-      pools.put(ps.slot, ps.center, ps.lobes, ps.born);
+        pools.start(ps.slot, mid.x, mid.y, simTime);
+        pools.block(ps.slot, ps.cover.capsules, UNDER);
+      } else if (moved) pools.block(ps.slot, ps.cover.capsules, UNDER);
+      const total = ps.shares.reduce((a, b) => a + b, 0);
+      ps.outs.forEach((q, k) => pools.pour(ps.slot, q.x, q.y, (ps.held * ps.shares[k]) / total));
+      ps.held = 0;
     }
+    const t = performance.now();
+    pools.update(dt, POOL_BUDGET);
+    return t;
   }
 
   return {
@@ -649,6 +699,8 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     viewmodel,
     drops,
     mist,
+    // The ground and wall marks, for test/frameprof.mjs to hide one at a time.
+    marks: { splats: splats.mesh, holes: holes.mesh, pools: pools.mesh },
     wounds: wounds.wounds,
 
     // The gun fires on input, before the worker answers, so the flash never waits on physics.
@@ -692,11 +744,15 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       }
     },
 
-    // The pool under zombie z: where, how big, how many lobes, how old in seconds.
+    // The pool under zombie z: where, its area in m^2, the blood in it in m^3, whether it is
+    // still spreading, how old it is in seconds, and how much of the zombie's blood in m^3 drained
+    // from its wounds after death.
     pool(z) {
       const ps = poolState[z];
-      return ps.slot < 0 ? null : { center: ps.center.toArray(), area: ps.area, lobes: ps.lobes.length, age: simTime - ps.born };
+      return ps.slot < 0 ? null : { center: pools.center(ps.slot), ...pools.stats(ps.slot), age: simTime - ps.born, drained: ps.drained };
     },
+    // Film thickness in m of whatever pool covers the floor at (x, y).
+    poolDepth: (x, y) => pools.depthAt(x, y),
     // How many splats have landed, and the tile rows of those that landed after the first since.
     splatCount: () => stats.splats,
     splatRows(since) {
@@ -707,14 +763,17 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
 
     clearZombie(z) {
       wounds.clear(z);
+      sources[z].clear();
       poolState[z].slot = -1;
+      poolState[z].drain = -1;
+      poolState[z].held = poolState[z].drained = 0;
+      poolState[z].at.set(1e9, 0, 0);
       for (let k = 0; k < POOLS_PER_ZOMBIE; k++) pools.hide(z * POOLS_PER_ZOMBIE + k);
     },
 
     update(dt, zombieState, stride) {
       const t0 = performance.now();
       simTime += dt;
-      pools.setTime(simTime);
       flashLeft -= dt;
       if (flashLeft <= 0 && flash.visible) {
         flash.visible = false;
@@ -734,13 +793,14 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       mist.update(dt);
       const t2 = performance.now();
       updateDrips(dt);
-      if (zombieState) updatePools(dt, zombieState, stride);
+      const tp = performance.now();
+      const ts = zombieState ? updatePools(dt, zombieState, stride) : tp;
       const t3 = performance.now();
       wounds.update(dt);
       const t4 = performance.now();
       stats.updateMs = t4 - t0;
       // Where the frame's time went, for the cost check in test/gore.mjs.
-      Object.assign(stats.parts, { particles: t2 - t1, dripsPools: t3 - t2, wounds: t4 - t3, rest: t1 - t0 });
+      Object.assign(stats.parts, { particles: t2 - t1, drips: tp - t2, pour: ts - tp, spread: t3 - ts, wounds: t4 - t3, rest: t1 - t0 });
     },
   };
 }

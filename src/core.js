@@ -23,7 +23,7 @@ export const Limbs = Object.freeze(['head', 'torso', 'legR', 'legL', 'armR', 'ar
 // Mirrors StateField in core/deadweight.cc.
 export const SF = Object.freeze({
   brain: 0, time: 1, x: 2, y: 3, height: 4, speed: 5, tiltDeg: 6, tone: 7,
-  limbStrength: 8, falls: 14, getUps: 15, getUpStage: 16, facing: 17, stageStep: 18,
+  limbStrength: 8, falls: 14, getUps: 15, getUpStage: 16, facing: 17, stageStep: 18, blood: 19, bleed: 20,
 });
 
 export async function loadCore() {

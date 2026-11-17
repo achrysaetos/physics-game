@@ -402,10 +402,16 @@ try {
       `three shotgun blasts dropped the pelvis to ${fmt(low)} m, turned the head ${fmt(neck, 0)} deg on the neck and moved a shoulder ${fmt(clav, 1)} cm on its clavicle; worst joint ring ${fmt(100 * worst.err, 1)} cm from where its two bodies carry it (${worst.name}) over 2.5 s (need < 2 cm, neck > 5 deg, clavicle > 0.5 cm)`);
   }
   {
-    // Twenty seconds more on the ground: a pool has spread out from under the body in lobes and
-    // shows from above as a red area of about the size the pool says it is.
-    for (let k = 0; k < 20; k++) await film(1000);
+    // Twenty seconds more on the ground: a pool has spread out from under the body as a thin film
+    // fed by the blood the core says it lost, still growing but more slowly, in a shape set by the
+    // body and the floor rather than a disc, and shows from above as a red area of about its size.
+    const grow = [];
+    for (let k = 1; k <= 20; k++) {
+      await film(1000);
+      if (k === 5 || k === 10 || k === 20) grow.push(await page.evaluate(() => window.__dw.gore().pool(0)?.area ?? 0));
+    }
     const pool = await page.evaluate(() => window.__dw.gore().pool(0));
+    const lost = await page.evaluate(() => window.__dw.zombies[0].blood * 5);
     let red = 0;
     if (pool) {
       await page.evaluate((c) => { window.__dw.view = { follow: false, eye: [c[0], c[1] + 0.01, 2.5], look: [c[0], c[1], 0] }; }, pool.center);
@@ -428,8 +434,30 @@ try {
       }, shot.toString('base64'));
       await page.evaluate(() => { window.__dw.view = null; });
     }
-    check('blood pools under the body', pool && pool.lobes >= 4 && pool.area > 0.05 && red > 0.5 * pool.area,
-      pool ? `pool of ${fmt(pool.area, 3)} m2 in ${pool.lobes} lobes after ${fmt(pool.age, 0)} s; ${fmt(red, 3)} m2 of red seen from above, body included (need >= 4 lobes, > 0.05 m2, red > half the pool)` : 'no pool');
+    const filmMm = pool ? (1000 * pool.volume) / Math.max(pool.area, 1e-6) : 0;
+    // The edge's speed, from the radius of a disc of the same area.
+    const radius = grow.map((a) => Math.sqrt(a / Math.PI)), early = (radius[1] - radius[0]) / 5, late = (radius[2] - radius[1]) / 10;
+    check('blood pools under the body', pool && pool.area > 0.05 && filmMm > 0.5 && filmMm < 4 && late > 0 && late < early && pool.fill < 0.7 && red > 0.5 * pool.area,
+      pool ? `pool of ${fmt(pool.area, 3)} m2 holding ${fmt(1000 * pool.volume, 2)} L after ${fmt(pool.age, 0)} s (the core reports ${fmt(lost, 2)} L lost from 5 L, ${fmt(1000 * pool.drained, 2)} L drained from the wounds after death), a ${fmt(filmMm, 1)} mm film; its edge moved ${fmt(1000 * early, 1)} mm/s over 5-10 s and ${fmt(1000 * late, 1)} mm/s over 10-20 s; covers ${fmt(100 * pool.fill, 0)}% of the disc out to its farthest edge; ${fmt(red, 3)} m2 of red seen from above, body included (need > 0.05 m2, film 0.5-4 mm, edge still moving but slower, < 70% of the disc, red > half the pool)` : 'no pool');
+    // Skin and cloth lying in the pool, the hands among them, have taken up its blood.
+    const wet = await page.evaluate(async () => {
+      const W = window.__dw.wounds(), S = W.surface, B = window.__dw.bodies(), g = window.__dw.gore();
+      const hands = B.segments.flatMap((n, k) => (n.startsWith('hand_') ? [k] : []));
+      const v3 = B.zombies[0].mesh.position.clone();
+      const out = { touching: 0, stained: 0, hands: 0, handsStained: 0, floorHands: W.stats.floorHands, dry: [] };
+      for (let v = 0; v < S.nv && out.touching < 120; v += 7) {
+        B.vertex(0, v, v3);
+        if (v3.z > 0.02 || g.poolDepth(v3.x, v3.y) < 0.0003) continue;
+        const a = await window.__alphaAt(0, [S.uv[2 * v], S.uv[2 * v + 1]]), hand = hands.includes(S.skinIndex[4 * v]);
+        out.touching++;
+        if (a > 0.3) out.stained++;
+        else if (out.dry.length < 4) out.dry.push(`${B.segments[S.skinIndex[4 * v]]} at ${(100 * v3.z).toFixed(1)} cm in ${(1000 * g.poolDepth(v3.x, v3.y)).toFixed(1)} mm`);
+        if (hand) { out.hands++; if (a > 0.3) out.handsStained++; }
+      }
+      return out;
+    });
+    check('what lies in the pool takes up its blood', wet.touching >= 5 && wet.stained >= 0.8 * wet.touching && wet.floorHands > 0,
+      `${wet.stained} of ${wet.touching} sampled body points lying in the pool stained at alpha > 0.3 (${wet.handsStained} of ${wet.hands} on the hands); hands were stained by the floor ${wet.floorHands} times${wet.dry.length ? `; unstained: ${wet.dry.join(', ')}` : ''} (need >= 5 points, 80% stained, hands stained by the floor)`);
     // A fresh pistol hit on a zombie standing clear of the pool: what its spray leaves.
     await page.evaluate(() => { window.__dw.respawn(4, -2, Math.PI, 1); });
     await film(800);
