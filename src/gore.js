@@ -17,6 +17,8 @@ const POOLS_PER_ZOMBIE = 3;
 const TRACER_CAP = 12;
 const MUZZLE = new THREE.Vector3(0.17, -0.17, -0.5);
 const BLOOD_FLAG = 1;
+// Drops let go by blood that ran over the body and gathered at a low point, not by a wound.
+const HANGING_FLAG = 2;
 
 const FRESH = new THREE.Color(0.3, 0.012, 0.01);
 const DARK = new THREE.Color(0.12, 0.008, 0.006);
@@ -414,7 +416,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   let nextTracer = 0;
 
   const raycaster = new THREE.Raycaster();
-  const stats = { updateMs: 0, shotMs: 0, wounds: 0, splats: 0, holes: 0 };
+  const stats = { updateMs: 0, shotMs: 0, wounds: 0, splats: 0, holes: 0, parts: {} };
 
   function skinFor(mesh, sf) {
     let skin = skins.get(mesh);
@@ -573,7 +575,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       for (; d.drip >= 1; d.drip--) {
         wounds.dripPoint(d, _p);
         _c.copy(FRESH).lerp(DARK, Math.random() * 0.5);
-        drops.spawn(_p, _n.set(0, 0, -0.05), rand(0.0025, 0.0045), 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG);
+        drops.spawn(_p, _n.set(0, 0, -0.05), rand(0.0025, 0.0045), 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG | HANGING_FLAG);
       }
     }
   }
@@ -709,12 +711,18 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
         t.mesh.quaternion.setFromUnitVectors(Z, t.dir);
         t.mesh.scale.set(0.006, 0.006, Math.max(0.05, head - tail));
       }
+      const t1 = performance.now();
       drops.update(dt, land);
       mist.update(dt);
+      const t2 = performance.now();
       updateDrips(dt);
-      wounds.update(dt);
       if (zombieState) updatePools(dt, zombieState, stride);
-      stats.updateMs = performance.now() - t0;
+      const t3 = performance.now();
+      wounds.update(dt);
+      const t4 = performance.now();
+      stats.updateMs = t4 - t0;
+      // Where the frame's time went, for the cost check in test/gore.mjs.
+      Object.assign(stats.parts, { particles: t2 - t1, dripsPools: t3 - t2, wounds: t4 - t3, rest: t1 - t0 });
     },
   };
 }

@@ -39,7 +39,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     return g.setIndex(new THREE.BufferAttribute(index, 1));
   })];
   const lowest = geometries.length - 1;
-  const hairGeom = hairGeometry(asset, fit), hairMat = hairMaterial(null);
+  const hairGeom = hairGeometry(asset, fit), hairMat = hairMaterial();
   const bodySegments = [];
 
   const zombies = [];

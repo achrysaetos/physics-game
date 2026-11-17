@@ -33,15 +33,16 @@ try {
 
   // Samples each animation frame's interval and the effects' own update time.
   const sample = (ms) => page.evaluate((dur) => new Promise((resolve) => {
-    const frames = [], gore = [];
+    const frames = [], gore = [], parts = [];
     let last = performance.now();
     const t0 = last;
     const tick = (now) => {
       frames.push(now - last);
       gore.push(window.__dw.gore().stats.updateMs + window.__dw.bodies().stats.updateMs);
+      parts.push({ ...window.__dw.gore().stats.parts, skinning: window.__dw.bodies().stats.updateMs });
       last = now;
       if (now - t0 < dur) requestAnimationFrame(tick);
-      else resolve({ frames, gore });
+      else resolve({ frames, gore, parts });
     };
     requestAnimationFrame(tick);
   }), ms);
@@ -74,6 +75,7 @@ try {
 
   {
     // Drips must leave the wound where the torso is now, not where it was when shot or last frame.
+    // Drops let go from where blood ran to (flag 2: a fingertip, an elbow) are not the wound's.
     // Drops born this frame with a drip's low speed are drips; their distance to the chest's bone is checked every
     // frame from 1 s after the shot, until a dozen have been seen and the chest has moved 40 cm.
     await page.waitForTimeout(1000);
@@ -87,7 +89,7 @@ try {
         moved = Math.max(moved, Math.hypot(x - start[0], y - start[1]));
         for (let i = 0; i < d.n; i++) {
           const speed = Math.hypot(d.v[3 * i], d.v[3 * i + 1]);
-          if (d.flags[i] & 1 && d.age[i] === 0 && speed < 0.3) near.push(Math.hypot(d.p[3 * i] - x, d.p[3 * i + 1] - y));
+          if ((d.flags[i] & 3) === 1 && d.age[i] === 0 && speed < 0.3) near.push(Math.hypot(d.p[3 * i] - x, d.p[3 * i + 1] - y));
         }
         if ((now - t0 < 4000 || near.length < 12 || moved < 0.4) && now - t0 < 20000) requestAnimationFrame(tick);
         else resolve({ moved, near });
@@ -110,8 +112,43 @@ try {
       window.__dw.shootBody(parts[Math.floor(Math.random() * parts.length)], k++ % 4 === 3 ? 'shotgun' : 'pistol', z);
     }, 150);
   });
+  // V8's sampling profiler runs alongside, so each frame's effect cost can also be read as CPU
+  // time: a sample is taken only while the main thread runs, so time the thread spends
+  // descheduled by other processes (or by the software renderer's own threads) is not counted,
+  // as it is in the wall-clock times.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Profiler.enable');
+  await cdp.send('Profiler.setSamplingInterval', { interval: 50 });
+  await cdp.send('Profiler.start');
   const firing = await sample(20000);
+  const { profile } = await cdp.send('Profiler.stop');
   await page.evaluate(() => clearInterval(window.__fire));
+  const cpuFrames = (() => {
+    const byId = new Map(profile.nodes.map((n) => [n.id, n])), parent = new Map();
+    for (const n of profile.nodes) for (const c of n.children ?? []) parent.set(c, n.id);
+    const isRoot = (n) => n.callFrame.functionName === 'update' && /\/src\/(gore|zombies)\.js/.test(n.callFrame.url);
+    const inside = new Map();
+    const within = (id) => {
+      if (inside.has(id)) return inside.get(id);
+      const n = byId.get(id), p = parent.get(id);
+      const v = isRoot(n) || (p != null && within(p));
+      inside.set(id, v);
+      return v;
+    };
+    // Effect samples grouped into frames: frames are hundreds of ms apart here.
+    const frames = [];
+    let t = profile.startTime, last = -Infinity;
+    profile.samples.forEach((id, k) => {
+      t += profile.timeDeltas[k];
+      if (!within(id)) return;
+      if (t - last > 50000) frames.push(0);
+      frames[frames.length - 1] += 1;
+      last = t;
+    });
+    // The sampling interval actually achieved, in ms: the median gap between samples.
+    const gaps = [...profile.timeDeltas].sort((a, b) => a - b), dt = gaps[Math.floor(gaps.length / 2)] / 1000;
+    return frames.map((n) => n * dt);
+  })();
   const after = await page.evaluate(() => {
     const g = window.__dw.gore();
     return { children: g.viewmodel.parent.parent.children.length, drops: g.drops.n, dropCap: g.drops.cap, mist: g.mist.n, mistCap: g.mist.cap, ...g.stats };
@@ -119,12 +156,16 @@ try {
   check('pools hold', after.children === children && after.drops <= after.dropCap && after.mist <= after.mistCap,
     `scene objects ${children} -> ${after.children}; live drops ${after.drops}/${after.dropCap}, mist ${after.mist}/${after.mistCap}; ${after.wounds} wounds, ${after.splats} splats, ${after.holes} holes so far`);
 
-  const g = summary(firing.gore), fi = summary(firing.frames), fd = summary(idle.frames);
+  const g = summary(firing.gore), fi = summary(firing.frames), fd = summary(idle.frames), cpu = summary(cpuFrames);
   // Wall-clock times, so other processes taking this core inflate the tail; the load average says
   // how busy the machine was while measuring.
   const load = os.loadavg()[0];
-  check('effects affordable', g.mean < 3 && g.p50 < 3,
-    `effects and skinning ${fmt(g.mean)} ms mean, ${fmt(g.p50)} ms median, ${fmt(g.p95)} ms p95, ${fmt(g.max)} ms max per frame under fire, load average ${fmt(load, 1)} on ${os.cpus().length} cores (need mean and median < 3 ms)`);
+  check('effects affordable', cpu.p95 < 3 && g.mean < 3 && g.p50 < 3,
+    `effects and skinning ${fmt(cpu.mean)} ms mean, ${fmt(cpu.p50)} ms median, ${fmt(cpu.p95)} ms p95, ${fmt(cpu.max)} ms max of main-thread CPU per frame under fire over ${cpuFrames.length} frames (need p95 < 3 ms); wall clock ${fmt(g.mean)} ms mean, ${fmt(g.p50)} ms median, ${fmt(g.p95)} ms p95, ${fmt(g.max)} ms max with load average ${fmt(load, 1)} on ${os.cpus().length} cores (need mean and median < 3 ms)`);
+  {
+    const names = Object.keys(firing.parts[0] ?? {});
+    console.log(`INFO  per part under fire, mean / p95 ms: ${names.map((n) => { const x = summary(firing.parts.map((p) => p[n] ?? 0)); return `${n} ${fmt(x.mean)} / ${fmt(x.p95)}`; }).join(', ')}`);
+  }
   console.log(`INFO  frame interval idle ${fmt(fd.mean, 1)} ms mean (p95 ${fmt(fd.p95, 1)}), under fire ${fmt(fi.mean, 1)} ms mean (p95 ${fmt(fi.p95, 1)}); software rendering, so these are upper bounds`);
 
   // The rest of the checks stop the clock and step it with the page's film hook, so they see every

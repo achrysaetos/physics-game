@@ -10,7 +10,6 @@ import * as THREE from 'three';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
 import { texture, uv, mix, vec4, float, max, sRGBTransferEOTF } from 'three/tsl';
 import { createBloodLayers, KIND } from './bloodlayer.js';
-import { hairMaterial } from './hair.js';
 
 const WOUNDS_PER_ZOMBIE = 16;
 const DECAL_TRIS = 72;
@@ -99,7 +98,6 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   const materials = bodies.zombies.map((zb, z) => {
     const m = woundMaterial(skin, blood.textures[z]);
     for (const mesh of zb.meshes) mesh.material = m;
-    zb.hair.material = hairMaterial(blood.textures[z]);
     return m;
   });
 
