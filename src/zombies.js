@@ -5,13 +5,25 @@ import { bodyGeometry } from './body.js';
 
 const ZOMBIE_GROUP = 1;
 
+export function skinMaterial(base) {
+  const load = (name, srgb) => {
+    const t = new THREE.TextureLoader().load(new URL(name, base).href);
+    if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    return t;
+  };
+  return new THREE.MeshStandardMaterial({
+    map: load('skin.png', true), normalMap: load('skin-normal.png'), roughnessMap: load('skin-mat.png'), roughness: 1,
+  });
+}
+
 export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, geomInfo, infoStride, material }) {
   const ngeom = geomInfo.length / infoStride;
   const firstGeom = new Map();
   for (let g = ngeom - 1; g >= 0; g--) firstGeom.set(geomInfo[infoStride * g + 8], g);
   const nb = fit.boneBody.length;
   const geometry = bodyGeometry(asset, fit);
-  const mat = material ?? new THREE.MeshStandardMaterial({ color: 0xb9a99a, roughness: 0.8 });
+  const mat = material;
 
   const zombies = [];
   for (let z = 0; z < nzombie; z++) {

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { Brain, Limbs, SF, EYE_HEIGHT, DT, Weapons } from './core.js';
 import { createGore } from './gore.js';
 import { restSkeleton, loadBodyAsset, fitBody } from './body.js';
-import { createZombieBodies } from './zombies.js';
+import { createZombieBodies, skinMaterial } from './zombies.js';
 import { createSfx } from './sfx.js';
 
 const params = new URLSearchParams(location.search);
@@ -122,7 +122,7 @@ worker.onmessage = ({ data }) => {
     case 'loaded': worker.postMessage({ type: 'init', nzombies, bodies: bodyFit.boneBody }); break;
     case 'ready':
       nzombie = data.nzombie;
-      zombieBodies = createZombieBodies({ scene, asset: bodyAsset, fit: bodyFit, nzombie, boneBodyIds: data.boneBodyIds, geomInfo: data.geomInfo, infoStride });
+      zombieBodies = createZombieBodies({ scene, asset: bodyAsset, material: skinMaterial(new URL('../assets/visual/', import.meta.url)), fit: bodyFit, nzombie, boneBodyIds: data.boneBodyIds, geomInfo: data.geomInfo, infoStride });
       for (let g = 0; g < data.ngeom; g++) {
         const o = infoStride * g;
         const mesh = data.geomInfo[o + 9] === 3 ? null : geomMesh(data.geomInfo, o);

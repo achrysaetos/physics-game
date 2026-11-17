@@ -4,6 +4,7 @@
 // usage: node scripts/build-body.mjs [base.obj]   (downloads the mesh when no path is given)
 import fs from 'fs';
 import path from 'path';
+import { bakeTextures, makeShader } from './bake-skin.mjs';
 
 const OUT = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'assets', 'visual');
 const SOURCE = 'https://raw.githubusercontent.com/makehumancommunity/makehuman/master/makehuman/data/3dobjs/base.obj';
@@ -141,7 +142,22 @@ function vertexNormals(pos, tris, src) {
 }
 
 // Nearest bone line by normalized distance, then smoothed over the mesh so joints blend.
-function skinWeights(geo, S, lines, smoothIters) {
+// Neighbors of each vertex over shared positions, so UV seams do not split the surface.
+function adjacency(geo) {
+  const n = geo.src.length;
+  const bySrc = new Map();
+  geo.src.forEach((s, i) => { if (!bySrc.has(s)) bySrc.set(s, []); bySrc.get(s).push(i); });
+  const nbr = Array.from({ length: n }, () => new Set());
+  for (let t = 0; t < geo.tris.length; t += 3) {
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) {
+      if (a !== b) nbr[geo.tris[t + a]].add(geo.tris[t + b]);
+    }
+  }
+  for (const ids of bySrc.values()) for (const i of ids) for (const j of ids) if (i !== j) for (const k of nbr[j]) nbr[i].add(k);
+  return nbr.map((s) => [...s]);
+}
+
+function skinWeights(geo, S, lines, nb, smoothIters) {
   const n = geo.src.length, ns = S.length;
   let w = new Float32Array(n * ns);
   for (let i = 0; i < n; i++) {
@@ -159,17 +175,6 @@ function skinWeights(geo, S, lines, smoothIters) {
     });
     w[i * ns + best] = 1;
   }
-  // Adjacency over shared positions, so UV seams do not stop the smoothing.
-  const bySrc = new Map();
-  geo.src.forEach((s, i) => { if (!bySrc.has(s)) bySrc.set(s, []); bySrc.get(s).push(i); });
-  const nbr = Array.from({ length: n }, () => new Set());
-  for (let t = 0; t < geo.tris.length; t += 3) {
-    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) {
-      if (a !== b) nbr[geo.tris[t + a]].add(geo.tris[t + b]);
-    }
-  }
-  for (const ids of bySrc.values()) for (const i of ids) for (const j of ids) if (i !== j) for (const k of nbr[j]) nbr[i].add(k);
-  const nb = nbr.map((s) => [...s]);
   for (let it = 0; it < smoothIters; it++) {
     const next = new Float32Array(w.length);
     for (let i = 0; i < n; i++) {
@@ -198,13 +203,60 @@ function skinWeights(geo, S, lines, smoothIters) {
   return { index, weight };
 }
 
+const gauss = (d, sigma) => Math.exp(-((d / sigma) ** 2));
+
+// Wastes the average adult toward a starved one (flat chest, sunken belly and cheeks), then pushes
+// clothed skin out along its normal so the clothes have thickness: loose trousers, a thin shirt.
+function sculpt(geo, normals, J, skin, nb, shade) {
+  const n = geo.src.length, P = geo.pos;
+  const at = (i) => [P[3 * i], P[3 * i + 1], P[3 * i + 2]];
+  const front = (lo, hi, lat) => {
+    let best = null;
+    for (let i = 0; i < n; i++) {
+      const p = at(i);
+      if (geo.group[i] === 'body' && p[2] > lo && p[2] < hi && lat(p[1]) && (!best || p[0] > best[0])) best = p;
+    }
+    return best;
+  };
+  const chest = [front(1.15, 1.35, (y) => y > 0.05 && y < 0.14), front(1.15, 1.35, (y) => y < -0.05 && y > -0.14)];
+  const belly = front(J['spine-3'][2], J['spine-3'][2] + 0.1, (y) => Math.abs(y) < 0.03);
+  const cheeks = [J['r-eye'], J['l-eye']].map((e) => [e[0] - 0.005, e[1] * 1.25, e[2] - 0.045]);
+  const offset = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    if (geo.group[i] !== 'body') continue;
+    const p = at(i), nx = normals[3 * i];
+    let back = 0;
+    if (nx > 0) {
+      for (const c of chest) back += 0.024 * gauss(Math.hypot(p[0] - c[0], p[1] - c[1], 1.3 * (p[2] - c[2])), 0.055);
+      back += 0.016 * gauss(Math.hypot(p[1] - belly[1], p[2] - belly[2] - 0.02), 0.075);
+    }
+    P[3 * i] -= back * nx;
+    let sink = 0;
+    for (const c of cheeks) sink += 0.0045 * gauss(Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]), 0.018);
+    const s = shade(p, skin.index[4 * i], geo.group[i]);
+    offset[i] = s.cloth ? (p[2] < J['spine-3'][2] ? 0.016 : 0.006) : -sink;
+  }
+  for (let it = 0; it < 2; it++) {
+    const next = Float32Array.from(offset);
+    for (let i = 0; i < n; i++) {
+      if (geo.group[i] !== 'body' || !nb[i].length) continue;
+      next[i] = (offset[i] + nb[i].reduce((a, j) => a + offset[j], 0)) / (1 + nb[i].length);
+    }
+    offset.set(next);
+  }
+  for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) P[3 * i + c] += offset[i] * normals[3 * i + c];
+}
+
 const obj = parseObj(await loadObj(process.argv[2]));
 const J = jointsOf(obj);
 J['head-top'] = obj.groups.body.flat().reduce((top, [vi]) => { const p = toGame(obj.v[vi]); return p[2] > top[2] ? p : top; }, [0, 0, -1]);
 const S = segmentsOf(J);
 const geo = buildGeometry(obj, ['body', 'helper-l-eye', 'helper-r-eye']);
+const nb = adjacency(geo);
+const skin = skinWeights(geo, S, assignLines(S, J), nb, 12);
+const restPos = Float32Array.from(geo.pos);
+sculpt(geo, vertexNormals(geo.pos, geo.tris, geo.src), J, skin, nb, makeShader(J, S));
 const normals = vertexNormals(geo.pos, geo.tris, geo.src);
-const skin = skinWeights(geo, S, assignLines(S, J), 12);
 
 const n = geo.src.length;
 const parts = [geo.pos, normals, geo.uv, skin.index, skin.weight, geo.tris];
@@ -223,4 +275,4 @@ fs.writeFileSync(path.join(OUT, 'body.json'), JSON.stringify({
   eyes,
 }, (k, v) => (typeof v === 'number' ? +v.toFixed(5) : v), 1));
 console.log(`body: ${n} vertices, ${geo.tris.length / 3} triangles, ${S.length} segments, ${(bin.length / 1e6).toFixed(2)} MB`);
-if (!process.env.NO_BAKE) (await import('./bake-skin.mjs')).bakeTextures({ geo, normals, J, skin, S, out: OUT });
+if (!process.env.NO_BAKE) bakeTextures({ geo: { ...geo, pos: restPos }, normals, J, skin, S, out: OUT });
