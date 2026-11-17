@@ -4024,7 +4024,35 @@ EMSCRIPTEN_KEEPALIVE int dw_shove(double impulse, double range) {
   return best;
 }
 
+// Whether zombie zi's body overlaps anything but the floor: a wall, a crate, another body.
+bool overlaps(int zi) {
+  const int floor = mj_name2id(m, mjOBJ_GEOM, "floor");
+  for (int i = 0; i < d->ncon; i++) {
+    const mjContact& c = d->contact[i];
+    if (c.dist >= 0 || c.geom[0] == floor || c.geom[1] == floor) continue;
+    const int z0 = bodyZombie[m->geom_bodyid[c.geom[0]]], z1 = bodyZombie[m->geom_bodyid[c.geom[1]]];
+    if ((z0 == zi) != (z1 == zi)) return true;
+  }
+  return false;
+}
+
+// A body put down inside a wall is pushed out by its contacts in one step, fast enough to blow the
+// simulation up, so the zombie goes to the nearest clear spot round the one asked for.
 EMSCRIPTEN_KEEPALIVE void dw_respawn(int zi, double x, double y, double yaw) {
+  for (int ring = 0; ring <= 12; ring++) {
+    const int around = ring == 0 ? 1 : 8 * ring;
+    for (int k = 0; k < around; k++) {
+      const double a = 2 * mjPI * k / around, r = 0.25 * ring;
+      placeZombie(zombies[zi], x + r * std::cos(a), y + r * std::sin(a), yaw);
+      mj_forward(m, d);
+      settle(zombies[zi]);
+      mj_forward(m, d);
+      if (!overlaps(zi)) {
+        writeOutputs();
+        return;
+      }
+    }
+  }
   placeZombie(zombies[zi], x, y, yaw);
   mj_forward(m, d);
   settle(zombies[zi]);

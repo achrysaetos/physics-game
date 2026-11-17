@@ -3301,6 +3301,59 @@ int harvestLightCmd(int first, int n, const std::string& out) {
   return 0;
 }
 
+// Replays one harvestlight seed and, when MuJoCo flags the step unstable, prints the zombie's state
+// in the steps leading up to it: which joint the DOF is, its angle against its range, velocity,
+// actuator torque, and the brain's state, so an instability can be traced to what drove it.
+struct UnstableRow {
+  double t;
+  int brain, stage, down, ncon, nefc;
+  double q, v, act, frc, qacc;
+};
+std::vector<UnstableRow> unstableRows;
+int unstableDof = -1;
+void unstableWarning(const char* msg) {
+  std::fprintf(stderr, "%s\n", msg);
+  const char* at = std::strstr(msg, "DOF ");
+  if (at) unstableDof = std::atoi(at + 4);
+  if (unstableDof < 0) return;
+  const int j = m->dof_jntid[unstableDof];
+  std::printf("DOF %d is joint %s, range %.1f..%.1f deg, armature %g, damping %g, stiffness %g\n", unstableDof,
+              mj_id2name(m, mjOBJ_JOINT, j), m->jnt_range[2 * j] * 180 / mjPI, m->jnt_range[2 * j + 1] * 180 / mjPI,
+              m->dof_armature[unstableDof], m->dof_damping[unstableDof], m->jnt_stiffness[j]);
+}
+
+int unstableCmd(int seed, int track) {
+  initWorld(1);
+  mju_user_warning = unstableWarning;
+  const Zombie& z = zombies[0];
+  uint32_t a = seed;
+  auto rnd = [&] { return mulberry(a) / 4294967296.0; };
+  const double ang = rnd() * 2 * mjPI, r = 3 + rnd() * 3, walk = 1 + rnd();
+  rnd();
+  dw_set_player(0, 0, 0);
+  dw_respawn(0, r * std::cos(ang), r * std::sin(ang), ang + mjPI);
+  dw_step((int)std::lround(walk / 0.005));
+  lightKnock(lightPlan(rnd));
+  for (int i = 0; i < (int)(12 / 0.005) && unstableDof < 0; i++) {
+    const double t = z.t;
+    const int brain = (int)z.brain, stage = (int)z.stage, down = (int)z.down;
+    dw_step(1);
+    if (unstableDof >= 0) break;
+    const int dof = track;
+    int act = -1;
+    for (int k = 0; k < kActCount; k++) if (z.jd[k] == dof) act = k;
+    unstableRows.push_back({t, brain, stage, down, d->ncon, d->nefc, d->qpos[m->jnt_qposadr[m->dof_jntid[dof]]] * 180 / mjPI, d->qvel[dof],
+                            act >= 0 ? d->actuator_force[z.act[act]] * m->actuator_gear[6 * z.act[act]] : 0, d->qfrc_constraint[dof], d->qacc[dof]});
+  }
+  const size_t from = unstableRows.size() > 60 ? unstableRows.size() - 60 : 0;
+  std::printf("t brain stage down ncon nefc q(deg) v(rad/s) actuator(Nm) constraint(Nm) qacc\n");
+  for (size_t k = from; k < unstableRows.size(); k++) {
+    const UnstableRow& r = unstableRows[k];
+    std::printf("%.3f %d %d %d %d %d %.2f %.3f %.2f %.2f %.1f\n", r.t, r.brain, r.stage, r.down, r.ncon, r.nefc, r.q, r.v, r.act, r.frc, r.qacc);
+  }
+  return 0;
+}
+
 // Reference poses for the trainer's motion prior, one line each: source, mirrored, time, then qpos
 // of the zombie placed on the floor. The baked clips (core/getup.h) at their own rate and the CMU
 // subject 140 get-ups (optimize/data) at half theirs, each also mirrored.
@@ -3431,6 +3484,7 @@ int bench() {
 int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "parity") return parity();
+  if (cmd == "unstable" && argc > 3) return unstableCmd(std::atoi(argv[2]), std::atoi(argv[3]));
   if (cmd == "exportmodel" && argc > 2) return exportModelCmd(argv[2]);
   if (cmd == "harvestlight" && argc > 4) return harvestLightCmd(std::atoi(argv[2]), std::atoi(argv[3]), argv[4]);
   if (cmd == "refdump" && argc > 2) return refDumpCmd(argv[2]);
