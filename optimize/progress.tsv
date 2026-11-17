@@ -10,3 +10,6 @@ r3-8	iLQR (Gauss-Newton, block FD dynamics, phase residuals)	gradient search coo
 r3-9	PD hold probe of all fours	is the all-fours goal reachable?	dwopt pose	straight arms hold only with elbows driven past straight (-1.6 rad target); chest settles at 0.39-0.46, so the 0.55 goal was infeasible. Lowered to 0.42
 r3-10	keyframe CEM (hand sketch + 30 CEM iterations)	global search over whole get-up	keys k1	converged to chest 0.24: sketch too far off, CEM stuck
 r3-11	iLQR from a settled all-fours pose	isolate the rise	plan a0/af	full strength stands in 2.4 s; shotgun strength (tone 0.73, abdomen 0.35) collapses
+r3-12	sweep: 13 iLQR settings, rise from all fours at shotgun strength (tone 0.73, abdomen 0.35)	find any weak-strength rise	optimize/sweep.sh	0/13 stood; even tone 1 with only abdomen damage, or tone 0.85 full strengths, failed
+r3-13	continuation from the full-strength rise	local optimizer needs a nearby solution	optimize/continue.sh	the full-strength success did not reproduce with 4 threads (solver warmstart differs per thread): success was chaotic luck
+r3-14	decide: pose-to-pose subproblems toward settled static poses (quasi-static) with guide residuals	concrete reachable targets instead of abstract features; slow hurt-person pace is quasi-static anyway	-	-

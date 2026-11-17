@@ -228,6 +228,13 @@ struct Knots {
   }
 };
 
+// One planned get-up: per step the zombie's qpos, qvel and the muscle targets applied, all in the
+// start's canonical frame.
+struct Traj {
+  std::vector<double> qpos, qvel, ctrl;
+  int steps() const { return (int)ctrl.size() / kActCount; }
+};
+
 struct Task {
   double rate = env("DW_RATE", 0.25);  // m/s the chest is asked to rise at, a hurt person's pace
   double top = 1.2;                    // chest height it rises to
@@ -238,6 +245,8 @@ struct Task {
   double wPelvis = env("DW_W_PELVIS", 0), pelvisTop = 0.95, p0 = 0;
   int phase = -1;  // index into kPhases, or -1 for the plain height ramp
   bool balanceAlways = env("DW_BAL_ALWAYS", 0) != 0;
+  const Traj* guide = nullptr;  // an earlier solution to stay near (continuation), or none
+  double wGuide = env("DW_W_GUIDE", 3);
 };
 
 // Waypoints a hurt person passes through getting up: onto the front, up on hands and knees, up onto
@@ -326,7 +335,10 @@ void setMuscles(const Start& st) {
   const Zombie& z = zombies[0];
   const bool full = env("DW_FULL", 0) != 0;
   for (int a = 0; a < kActCount; a++) {
-    const double scale = full ? 1 : st.tone * st.strength[a];
+    const double tone = env("DW_TONE", st.tone), strength = std::fmax(st.strength[a], env("DW_STRENGTH_FLOOR", 0));
+    // DW_LAMBDA blends from full strength (0) to the start's own (1), for continuation.
+    const double lambda = env("DW_LAMBDA", 1);
+    const double scale = full ? 1 : 1 + lambda * (tone * strength - 1);
     const Muscle mu{0, kActuators[a].kp * scale, kActuators[a].kd * scale, 0};
     drive(z.act[a], mu, scale * kActuators[a].maxTorque);
   }
@@ -465,14 +477,16 @@ struct Planner {
 // from one mjd_transitionFD per block, composed over its kBlock steps.
 
 constexpr int kBlock = 5;
-constexpr int kNr = kFeatureCount - 3 + 2 + 8 + 3 + kActCount + kActCount;
+constexpr int kGuideR = 4 + kActCount;
+constexpr int kNr = kFeatureCount - 3 + 2 + 8 + 3 + kActCount + kActCount + kGuideR;
 
 struct Residual {
   double r[kNr];
 };
 
 // Residuals of the state in dd for controls u (kActuators order).
-void residual(const mjData* dd, const Task& task, const double u[kActCount], double r[kNr]) {
+// t: time since the get-up began, for the guide.
+void residual(const mjData* dd, const Task& task, double t, const double u[kActCount], double r[kNr]) {
   const Zombie& z = zombies[0];
   const Phase& ph = kPhases[task.phase];
   double f[kFeatureCount];
@@ -500,10 +514,24 @@ void residual(const mjData* dd, const Task& task, const double u[kActCount], dou
     const double cap = std::fmax(m->actuator_forcerange[2 * act + 1], 1e-6);
     r[n++] = std::sqrt(task.wEffort / kActCount) * kp * (u[a] - dd->qpos[z.jq[a]]) / cap;
   }
+  if (task.guide) {
+    const int s = std::min(task.guide->steps() - 1, (int)std::lround(t / kDt));
+    const double* g = &task.guide->qpos[(size_t)s * kNq];
+    const double* q = dd->qpos + z.qpos;
+    const double w = std::sqrt(task.wGuide);
+    double rot[3];
+    mju_subQuat(rot, q + 3, g + 3);
+    r[n++] = w * 3 * (q[2] - g[2]);
+    for (int i = 0; i < 3; i++) r[n++] = w * rot[i];
+    for (int a = 0; a < kActCount; a++) r[n++] = w * 0.5 * (dd->qpos[z.jq[a]] - g[z.jq[a] - z.qpos]);
+  } else {
+    for (int i = 0; i < kGuideR; i++) r[n++] = 0;
+  }
 }
 
 struct Ilqr {
   int H = (int)env("DW_H", 40), threads = (int)env("DW_THREADS", 4);
+  double t0 = 0;  // plan time at the start of the horizon
   double mu = 1e-3, kScale = env("DW_KSCALE", 1);
   std::vector<double> U;              // H x kActCount nominal targets
   std::vector<double> Xq, Xv;         // (H+1) block-boundary states along the nominal
@@ -527,10 +555,22 @@ struct Ilqr {
     const int k = std::min(H - 1, step / kBlock);
     for (int a = 0; a < kActCount; a++) u[a] = U[(size_t)k * kActCount + a];
   }
+  const Traj* guide = nullptr;
+  // Guide controls for the block that starts at plan time t, if there is a guide.
+  bool guideAt(double t, double* u) const {
+    if (!guide) return false;
+    const int s = std::min(guide->steps() - 1, (int)std::lround(t / kDt));
+    for (int a = 0; a < kActCount; a++) u[a] = guide->ctrl[(size_t)s * kActCount + a];
+    return true;
+  }
   void shift(int blocks) {
     for (int k = 0; k < H; k++) {
-      const int from = std::min(H - 1, k + blocks);
-      for (int a = 0; a < kActCount; a++) U[(size_t)k * kActCount + a] = U[(size_t)from * kActCount + a];
+      const int from = k + blocks;
+      if (from < H) {
+        for (int a = 0; a < kActCount; a++) U[(size_t)k * kActCount + a] = U[(size_t)from * kActCount + a];
+      } else if (!guideAt(t0 + from * kBlock * kDt, &U[(size_t)k * kActCount])) {
+        for (int a = 0; a < kActCount; a++) U[(size_t)k * kActCount + a] = U[(size_t)(H - 1) * kActCount + a];
+      }
     }
   }
 
@@ -560,7 +600,7 @@ struct Ilqr {
         for (int a = 0; a < kActCount; a++) (*Uout)[(size_t)k * kActCount + a] = u[a];
       for (int a = 0; a < kActCount; a++) dd->ctrl[z.act[a]] = u[a];
       for (int s = 0; s < kBlock; s++) mj_step(m, dd);
-      residual(dd, task, u, r);
+      residual(dd, task, t0 + (k + 1) * kBlock * kDt, u, r);
       c += mju_dot(r, r, kNr);
     }
     if (Xqo) {
@@ -595,7 +635,8 @@ struct Ilqr {
     mju_copy(dd->qvel + z.dof, &Xv[(size_t)(k + 1) * kNv], kNv);
     mj_kinematics(m, dd);
     mj_comPos(m, dd);
-    residual(dd, task, u, r0);
+    const double tEnd = t0 + (k + 1) * kBlock * kDt;
+    residual(dd, task, tEnd, u, r0);
     double Jend[kNr * kNx];
     const double eps = 1e-6;
     std::vector<double> q0(dd->qpos + z.qpos, dd->qpos + z.qpos + kNq);
@@ -607,11 +648,11 @@ struct Ilqr {
         mj_integratePos(m, dd->qpos, dv, eps);
         mj_kinematics(m, dd);
         mj_comPos(m, dd);
-        residual(dd, task, u, r1);
+        residual(dd, task, tEnd, u, r1);
         mju_copy(dd->qpos + z.qpos, q0.data(), kNq);
       } else {
         dd->qvel[z.dof + j - kNv] += eps;
-        residual(dd, task, u, r1);
+        residual(dd, task, tEnd, u, r1);
         dd->qvel[z.dof + j - kNv] -= eps;
       }
       for (int i = 0; i < kNr; i++) Jend[i * kNx + j] = (r1[i] - r0[i]) / eps;
@@ -763,12 +804,6 @@ struct Ilqr {
   }
 };
 
-// One planned get-up: per step the zombie's qpos, qvel and the muscle targets applied, all in the
-// start's canonical frame.
-struct Traj {
-  std::vector<double> qpos, qvel, ctrl;
-  int steps() const { return (int)ctrl.size() / kActCount; }
-};
 
 void writeTraj(const std::string& path, const Traj& tr) {
   std::ofstream f(path + ".tmp", std::ios::binary);
@@ -809,18 +844,21 @@ double plan(const Start& st, Task task, Planner& pl, Traj& tr, double tmax, bool
   double f[kFeatureCount];
   features(real, f);
   if (phased) task.phase = f[fFwd] < -0.6 ? 1 : 0;
-  if (phased && f[fChest] > 0.3 && f[fPelvis] > 0.3) task.phase = 2;
+  if (phased && f[fChest] > 0.3 && f[fPelvis] > 0.3) task.phase = env("DW_SKIP_KNEEL", 0) ? 3 : 2;
   double inTol = 0;
   double stoodFor = 0, stoodAt = -1;
   const bool useIlqr = env("DW_ILQR", 0) != 0;
   Ilqr il;
   if (useIlqr) {
     il.hold(real);
+    il.guide = task.guide;
+    for (int k = 0; k < il.H; k++) il.guideAt(k * kBlock * kDt, &il.U[(size_t)k * kActCount]);
     task.phase = std::max(task.phase, 0);
   }
   for (int k = 0; k * kExec * kDt < tmax; k++) {
     const double t = k * kExec * kDt;
     for (int it = 0; it < pl.iters; it++) {
+      il.t0 = t;
       if (useIlqr) il.improve(real, task);
       else pl.improve(real, nom, task, t);
     }
@@ -864,12 +902,18 @@ int planCmd(const std::string& startsPath, const std::string& outDir, int first,
   initWorld(1, "/optimize/floor.xml");
   const std::vector<Start> starts = readStarts(startsPath);
   Planner pl;
+  Task task;
+  Traj guide;
+  if (const char* g = std::getenv("DW_GUIDE")) {
+    guide = readTraj(g);
+    task.guide = &guide;
+  }
   for (int i = first; i < std::min((int)starts.size(), first + count); i++) {
     const std::string path = outDir + "/" + starts[i].tag + ".traj";
     if (std::ifstream(path)) continue;
     Traj tr;
     auto t0 = std::chrono::steady_clock::now();
-    const double stood = plan(starts[i], Task{}, pl, tr, env("DW_TMAX", 10.0), std::getenv("DW_VERBOSE"));
+    const double stood = plan(starts[i], task, pl, tr, env("DW_TMAX", 10.0), std::getenv("DW_VERBOSE"));
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: %s in %.1f s wall\n", starts[i].tag.c_str(), stood >= 0 ? ("stood at " + std::to_string(stood)).c_str() : "did not stand", wall);
     std::fflush(stdout);
