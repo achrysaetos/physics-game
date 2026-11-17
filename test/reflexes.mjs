@@ -2,6 +2,8 @@
 // is the reaction alone. Prints one line per check; exits nonzero if any fails.
 import { makeWorld } from './world.mjs';
 import { DT, EYE_HEIGHT, PISTOL_IMPULSE, SHOTGUN_IMPULSE } from '../src/core.js';
+import { knockdown } from './getup.mjs';
+import { tuneOverrides } from './tune.mjs';
 
 const fmt = (x, d = 0) => Number(x).toFixed(d);
 const steps = (s) => Math.round(s / DT);
@@ -13,8 +15,14 @@ const check = (name, ok, detail) => {
 const sub = (a, b) => a.map((v, k) => v - b[k]);
 const dist = (a, b) => Math.hypot(...sub(a, b));
 
+async function world(n) {
+  const core = await makeWorld(n);
+  for (const { i, v } of tuneOverrides()) core.tune(i, v);
+  return core;
+}
+
 async function scene(x = 5) {
-  const core = await makeWorld(1);
+  const core = await world(1);
   core.respawn(0, x, 0.3, Math.PI);
   core.step(steps(1.5));
   return core;
@@ -61,6 +69,26 @@ const handGap = (core, w) => {
   const p = toWorld(frame(core, w.g), w.local);
   return Math.min(dist(part(core, 'hand_right'), p), dist(part(core, 'hand_left'), p));
 };
+// The chest's axes from its joints: across the shoulders, up the spine, and forward.
+const norm = (v) => v.map((x) => x / Math.hypot(...v));
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+function chest(core) {
+  const left = norm(sub(part(core, 'upper_arm_left'), part(core, 'upper_arm_right')));
+  const up = norm(sub(part(core, 'torso'), part(core, 'waist_lower')));
+  return { left, up, fwd: norm(cross(left, up)) };
+}
+// Head pitched down on the neck, deg: the head's forward axis (its sphere's frame is the body's)
+// against the chest's, whatever the trunk does.
+const neckFlexDeg = (core) => {
+  const R = frame(core, body(core, 'head').g).R, c = chest(core);
+  const hx = [R[0][0], R[1][0], R[2][0]];
+  return (Math.atan2(-dot(hx, c.up), dot(hx, c.fwd)) * 180) / Math.PI;
+};
+const chestYawDeg = (core) => {
+  const f = chest(core).fwd;
+  return (Math.atan2(f[1], f[0]) * 180) / Math.PI;
+};
 const range = (core) => Math.hypot(core.zombie(0).x, core.zombie(0).y);
 
 // Twin worlds, one shot; calls probe(shot, base, t) every step for `seconds`.
@@ -74,27 +102,31 @@ async function twin(name, child, impulse, seconds, probe, x) {
   }
   return w;
 }
+const HAND_RADIUS = 0.04;
 const at = (t, s) => Math.abs(t - s) < DT / 2;
 
 console.log('reflex                                    measured');
 
 {
-  let duck = 0, gap0 = 0, guard = 1;
+  let duck = 0, gap0 = 0, guard = 1, nod = 0;
   await twin('torso', 'waist_lower', PISTOL_IMPULSE, 0.12, (s, b, t) => {
     if (at(t, 0.1)) {
+      nod = neckFlexDeg(s) - neckFlexDeg(b);
       duck = 100 * (part(b, 'head')[2] - part(s, 'head')[2]);
       guard = Math.min(dist(part(s, 'hand_right'), part(s, 'head')), dist(part(s, 'hand_left'), part(s, 'head')));
       gap0 = Math.min(dist(part(b, 'hand_right'), part(b, 'head')), dist(part(b, 'hand_left'), part(b, 'head')));
     }
   });
   check('startle within 100 ms', duck >= 3 && guard < gap0 - 0.05, `head ${fmt(duck, 1)} cm lower than the unshot twin at 0.1 s; nearest hand ${fmt(100 * guard)} cm from the head (unshot ${fmt(100 * gap0)} cm)`);
+  check('startle: the neck ducks the head', nod >= 10, `head pitched ${fmt(nod)} deg further down on the neck than the unshot twin at 0.1 s`);
 }
 
 for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'torso', 'waist_lower']]) {
-  let gap4 = 0, gap15 = 0, flex = 0, back = 0, baseGap = 0;
+  let gap4 = 0, gap5 = 0, gap15 = 0, flex = 0, back = 0, baseGap = 0;
   const lifts = { s: 0, b: 0 };
   const w = await twin(name, child, PISTOL_IMPULSE, 1.5, (s, b, t, w) => {
     if (at(t, 0.4)) { gap4 = handGap(s, w); baseGap = handGap(b, w); }
+    if (at(t, 0.5)) gap5 = handGap(s, w);
     if (at(t, 1.5)) gap15 = handGap(s, w);
     if (t > 0.3) flex = Math.max(flex, trunkFlexDeg(s) - trunkFlexDeg(b));
     if (at(t, 1.0)) back = 100 * (range(s) - range(b));
@@ -102,6 +134,7 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
   // A hand center sits 4 cm off the skin, and the humanoid's shoulders stop the hands about 8 cm
   // either side of the midline, so 11 cm from a midline entry point is a hand on the wound.
   check(`pistol ${label}: hand on the wound`, w.hitBody && gap4 < 0.13 && gap15 < 0.13, `nearest hand ${fmt(100 * gap4)} cm from the wound at 0.4 s, ${fmt(100 * gap15)} cm at 1.5 s (unshot twin ${fmt(100 * baseGap)} cm)`);
+  check(`pistol ${label}: palm grips the wound`, w.hitBody && gap5 - HAND_RADIUS <= 0.04, `palm ${fmt(100 * (gap5 - HAND_RADIUS), 1)} cm from the entry point at 0.5 s (need <= 4)`);
   check(`pistol ${label}: doubles over`, flex >= 10, `trunk up to ${fmt(flex)} deg further from vertical than the unshot twin`);
   check(`pistol ${label}: stumbles back`, back >= 10, `${fmt(back)} cm further from the shooter than the unshot twin at 1.0 s`);
 }
@@ -144,7 +177,7 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
   let gap = 0;
   await twin('upper_arm_right', 'lower_arm_right', PISTOL_IMPULSE, 1.0, (s, b, t, w) => { if (at(t, 1.0)) gap = dist(part(s, 'hand_left'), toWorld(frame(s, w.g), w.local)); });
   check('pistol arm: arm hangs', w.hitBody && hang >= 25, `right hand ${fmt(hang)} cm lower than the unshot twin at 1 s`);
-  console.log(`INFO  pistol arm: other hand  left hand ${fmt(100 * gap)} cm from the wound at 1 s (the shoulders cannot cross the midline that far)`);
+  check('pistol arm: the other hand covers it', gap <= 0.06, `left hand ${fmt(100 * gap)} cm from the wound at 1 s (need <= 6)`);
 }
 
 {
@@ -207,6 +240,127 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
   const z = [one.zombie(0), nine.zombie(0)];
   check('nine pellets hurt like one blast', Math.abs(s0[0] - s0[1]) < 1e-3 && z[0].brain === z[1].brain && Math.abs(z[0].tone - z[1].tone) < 0.01,
     `torso strength ${fmt(s0[0], 3)} vs ${fmt(s0[1], 3)}, after 4 s ${z[0].brain} vs ${z[1].brain}, tone ${fmt(z[0].tone, 2)} vs ${fmt(z[1].tone, 2)}`);
+}
+
+{
+  // A round off the midline turns the chest, struck side back. Whatever turn any chest hit brings
+  // (a hand crossing to the wound) is the same for both sides, so the left and right hits are
+  // compared with each other: half their difference is the turn that follows the side struck.
+  const yaws = [];
+  for (const side of [1, -1]) {
+    const [base, shot] = [await scene(5), await scene(5)];
+    const { left, up } = chest(shot);
+    const c = part(shot, 'torso');
+    const target = [0, 1, 2].map((i) => c[i] + 0.08 * side * left[i] - 0.08 * up[i]);
+    const o = [0, 0, EYE_HEIGHT];
+    shot.shoot(o, sub(target, o), PISTOL_IMPULSE);
+    const yaw = [];
+    for (let i = 1; i <= steps(0.6); i++) {
+      base.step(1);
+      shot.step(1);
+      yaw.push(((chestYawDeg(shot) - chestYawDeg(base) + 540) % 360) - 180);
+    }
+    yaws.push(yaw);
+  }
+  const turn = yaws[0].map((l, i) => (l - yaws[1][i]) / 2);
+  const most = Math.max(...turn), when = (turn.indexOf(most) + 1) * DT;
+  check('stumble twists toward the hit side', most >= 8, `chest turned up to ${fmt(most)} deg further, struck side back, than for a hit on the other side, at ${fmt(when, 2)} s (need >= 8)`);
+}
+
+{
+  // Lying hurt, the legs thrash without a beat. The foot-to-hip distance's autocorrelation is
+  // averaged over both legs of eight knockdowns: a rhythm adds up at its period, chance peaks cancel.
+  const lags = [steps(0.3), steps(1.2)];
+  const sum = new Array(lags[1] + 1).fill(0);
+  let count = 0, lying = 0;
+  for (const x0 of [3, 3.2, 3.4, 3.6, 3.8, 4, 4.2, 4.4]) {
+    const core = await scene(x0);
+    shoot(core, 'torso', 'waist_lower', SHOTGUN_IMPULSE);
+    const legs = [[], []];
+    for (let i = 1; i <= steps(3.2); i++) {
+      core.step(1);
+      if (i * DT < 0.5 || core.zombie(0).brain !== 'Fallen') continue;
+      const p = part(core, 'pelvis');
+      legs.forEach((sig, k) => sig.push(dist(part(core, ['foot_left', 'foot_right'][k]), p)));
+    }
+    lying += legs[0].length * DT;
+    for (const sig of legs) {
+      if (sig.length < lags[1] + steps(0.6)) continue;
+      // Rates over 50 ms, so the slow settling as the pain fades is not mistaken for a rhythm.
+      const rate = sig.slice(steps(0.05)).map((v, i) => v - sig[i]);
+      const mean = rate.reduce((a, b) => a + b, 0) / rate.length;
+      const x = rate.map((v) => v - mean);
+      for (let lag = 0; lag <= lags[1]; lag++) {
+        let num = 0, a = 0, b = 0;
+        for (let i = 0; i + lag < x.length; i++) { num += x[i] * x[i + lag]; a += x[i] * x[i]; b += x[i + lag] * x[i + lag]; }
+        sum[lag] += num / Math.sqrt(a * b);
+      }
+      count++;
+    }
+  }
+  // A beat shows as a peak after the correlation has first died away; before that it is only the
+  // limbs' own sluggishness.
+  let start = 1;
+  while (start < lags[1] && sum[start] > 0) start++;
+  let peak = -1, at = 0;
+  for (let lag = Math.max(start, lags[0]); lag < lags[1]; lag++) {
+    const r = sum[lag] / count;
+    if (r > peak && sum[lag] >= sum[lag - 1] && sum[lag] >= sum[lag + 1]) { peak = r; at = lag * DT; }
+  }
+  check('writhing has no steady beat', count >= 6 && peak < 0.2, `strongest peak of the mean autocorrelation of foot-to-hip speed ${fmt(peak, 2)} at ${fmt(at, 2)} s lag (0.3 to 1.2 s), ${count} legs, ${fmt(lying / 8, 1)} s lying each (need < 0.2)`);
+}
+
+{
+  // Two rounds or more to one leg: it goes down onto that knee and stays there a while, or hops.
+  const cases = [];
+  for (const [leg, child, n, impulse] of [['thigh_left', 'shin_left', 2, 1], ['thigh_right', 'shin_right', 2, 1], ['shin_left', null, 2, 1.5],
+    ['shin_right', null, 2, 1.5], ['thigh_left', 'shin_left', 1, 2], ['thigh_right', 'shin_right', 1, 2], ['thigh_left', 'shin_left', 3, 1], ['shin_left', null, 1, 2]]) {
+    const core = await scene(6);
+    for (let k = 0; k < n; k++) {
+      shoot(core, leg, child, impulse * PISTOL_IMPULSE);
+      core.step(steps(0.3));
+    }
+    let kneel = 0, best = 0;
+    for (let i = 1; i <= steps(5); i++) {
+      core.step(1);
+      const knees = ['shin_left', 'shin_right'].map((b) => part(core, b)[2]);
+      const pelvis = part(core, 'pelvis')[2];
+      const down = Math.min(...knees) < 0.15 && Math.max(...knees) > 0.3 && pelvis > 0.45;
+      kneel = down ? kneel + DT : 0;
+      best = Math.max(best, kneel);
+    }
+    cases.push(best);
+  }
+  const held = cases.filter((t) => t >= 1).length;
+  check('a leg shot drops it to one knee', held > 0, `on one knee for >= 1 s in ${held} of ${cases.length} leg-shot cases (longest ${cases.map((t) => fmt(t, 1)).join(' / ')} s)`);
+}
+
+{
+  let stood = 0, n = 0;
+  const core = await world(1);
+  for (let seed = 1; seed <= 12; seed++) {
+    const r = knockdown(core, seed);
+    if (r.fellAt < 0) continue;
+    n++;
+    if (r.stood <= 12) stood++;
+  }
+  check('back on its feet after a shotgun knockdown', stood >= 0.5 * n, `stood within 12 s on muscle alone in ${stood} of ${n} knockdowns (need half)`);
+}
+
+{
+  // Every zombie hurt at once, so all the pain reflexes run.
+  const many = await world(20);
+  many.step(steps(1));
+  for (let i = 0; i < 20; i++) {
+    const c = many.bodyPos(many.bodyId(`z${i}_waist_lower`));
+    const o = [c[0] + 3, c[1], EYE_HEIGHT];
+    many.shoot(o, sub(c, o), PISTOL_IMPULSE);
+  }
+  many.step(steps(0.5));
+  const t0 = performance.now();
+  many.step(steps(2));
+  const us = ((performance.now() - t0) * 1000) / steps(2);
+  check('20 hurt zombies affordable', us < 1500, `${fmt(us, 0)} us per 5 ms step with every zombie shot (need < 1500)`);
 }
 
 const failed = results.filter((ok) => !ok).length;

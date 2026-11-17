@@ -16,6 +16,7 @@ import { loadCore, DT, EYE_HEIGHT } from '../src/core.js';
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 const GEOM = { plane: 0, sphere: 2, capsule: 3, ellipsoid: 4, cylinder: 5, box: 6 };
 const text = async (name) => (await fetch(`../assets/${name}`)).text();
+const STAGES = ['Roll', 'AllFours', 'Lunge', 'HalfKneel', 'Rise'];
 
 function geomMesh(info, o) {
   const [type, s0, s1, s2] = [info[o], info[o + 1], info[o + 2], info[o + 3]];
@@ -59,11 +60,17 @@ window.film = async (script) => {
 
   const zpos = (n) => core.bodyPos(core.bodyId(`z0_${n}`));
   const act = {
+    tune: (e) => core.tune(e.i, e.v),
     player: (e) => core.setPlayer(e.x, e.y, e.yaw ?? 0),
     respawn: (e) => core.respawn(0, e.x, e.y, e.yaw),
     shoot: (e) => {
       const a = zpos(e.body), b = e.child ? zpos(e.child) : a;
       const t = a.map((v, k) => (v + b[k]) / 2);
+      if (e.across) {
+        const l = zpos('upper_arm_left').map((v, k) => v - zpos('upper_arm_right')[k]);
+        const n = Math.hypot(...l);
+        for (let k = 0; k < 3; k++) t[k] += (e.across * l[k]) / n;
+      }
       const o = e.origin ?? [0, 0, EYE_HEIGHT];
       core.shoot(o, t.map((v, k) => v - o[k]), e.impulse);
     },
@@ -98,7 +105,8 @@ window.film = async (script) => {
       camera.position.set(...eye);
       camera.lookAt(...look);
       renderer.render(scene, camera);
-      frames.push({ t, url: renderer.domElement.toDataURL('image/jpeg', 0.85), brain: z.brain });
+      const stage = core.zombieState()[16];
+      frames.push({ t, url: renderer.domElement.toDataURL('image/jpeg', 0.85), brain: z.brain === 'GettingUp' ? STAGES[stage] : z.brain });
     }
     core.step(1);
     t += DT;
