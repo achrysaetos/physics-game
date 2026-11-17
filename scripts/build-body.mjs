@@ -1,0 +1,226 @@
+// Builds the zombie's visible body from the MakeHuman base mesh (hm08, CC0): triangulated skin and
+// eyeballs, skin weights over the MuJoCo humanoid's segments, the segments' anchor joints, and the
+// baked skin and clothes textures. src/body.js fits it to whatever MuJoCo model is loaded.
+// usage: node scripts/build-body.mjs [base.obj]   (downloads the mesh when no path is given)
+import fs from 'fs';
+import path from 'path';
+
+const OUT = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'assets', 'visual');
+const SOURCE = 'https://raw.githubusercontent.com/makehumancommunity/makehuman/master/makehuman/data/3dobjs/base.obj';
+
+async function loadObj(file) {
+  if (file) return fs.readFileSync(file, 'utf8');
+  const res = await fetch(SOURCE);
+  if (!res.ok) throw new Error(`${SOURCE}: HTTP ${res.status}`);
+  return res.text();
+}
+
+function parseObj(text) {
+  const v = [], vt = [], groups = {};
+  let g = null;
+  for (const line of text.split('\n')) {
+    const p = line.trim().split(/\s+/);
+    if (p[0] === 'v') v.push(p.slice(1, 4).map(Number));
+    else if (p[0] === 'vt') vt.push(p.slice(1, 3).map(Number));
+    else if (p[0] === 'g') groups[(g = p[1])] ??= [];
+    else if (p[0] === 'f') groups[g].push(p.slice(1).map((s) => s.split('/').map((x) => Number(x) - 1)));
+  }
+  return { v, vt, groups };
+}
+
+// MakeHuman is y-up, facing +z, in decimeters with the ground at y = -8.183. The game is z-up,
+// facing +x, in meters, ground at z = 0.
+const GROUND = 8.183;
+const toGame = ([x, y, z]) => [0.1 * z, 0.1 * x, 0.1 * (y + GROUND)];
+
+const sub = (a, b) => a.map((x, k) => x - b[k]);
+const add = (a, b) => a.map((x, k) => x + b[k]);
+const scale = (a, s) => a.map((x) => x * s);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const mid = (a, b) => scale(add(a, b), 0.5);
+
+function distToSegment(p, a, b) {
+  const ab = sub(b, a), t = Math.max(0, Math.min(1, dot(sub(p, a), ab) / dot(ab, ab)));
+  const d = sub(p, add(a, scale(ab, t)));
+  return Math.sqrt(dot(d, d));
+}
+
+// Named MakeHuman joints (centers of the joint helper cubes) in game coordinates.
+function jointsOf(obj) {
+  const out = {};
+  for (const [name, faces] of Object.entries(obj.groups)) {
+    if (!name.startsWith('joint-')) continue;
+    const ids = new Set(faces.flatMap((f) => f.map((c) => c[0])));
+    let c = [0, 0, 0];
+    for (const i of ids) c = add(c, obj.v[i]);
+    out[name.slice(6)] = toGame(scale(c, 1 / ids.size));
+  }
+  return out;
+}
+
+// Each segment is a MuJoCo body name with the MakeHuman joints its bone runs between, the radius
+// that normalizes distance when assigning skin to it, and how its roll is fixed when it is aligned
+// to the MuJoCo bone (see src/body.js).
+function segmentsOf(J) {
+  // The MuJoCo waist is longer than MakeHuman's lumbar segment, so the waist/chest split sits a
+  // little above MakeHuman's spine-2 joint to keep both segments' stretch near equal.
+  const waistTop = add(J['spine-2'], scale(sub(J['spine-1'], J['spine-2']), 0.19));
+  const S = [
+    { name: 'pelvis', from: mid(J['r-upper-leg'], J['l-upper-leg']), to: J['spine-3'], radius: 0.13, roll: 'forward' },
+    { name: 'waist_lower', from: J['spine-3'], to: waistTop, radius: 0.13, roll: 'forward' },
+    { name: 'torso', from: waistTop, to: mid(J['r-shoulder'], J['l-shoulder']), radius: 0.14, roll: 'forward' },
+    { name: 'head', from: J.neck, to: J['head-2'], radius: 0.1, roll: 'forward' },
+  ];
+  for (const [s, side] of [['r', 'right'], ['l', 'left']]) {
+    const toes = mid(J[`${s}-toe-1-1`], J[`${s}-toe-3-1`]);
+    S.push(
+      { name: `thigh_${side}`, from: J[`${s}-upper-leg`], to: J[`${s}-knee`], radius: 0.075, roll: 'forward' },
+      { name: `shin_${side}`, from: J[`${s}-knee`], to: J[`${s}-ankle`], radius: 0.055, roll: 'forward' },
+      { name: `foot_${side}`, from: J[`${s}-ankle`], to: toes, radius: 0.045, roll: 'up' },
+      { name: `upper_arm_${side}`, from: J[`${s}-shoulder`], to: J[`${s}-elbow`], radius: 0.045, roll: 'forward' },
+      { name: `lower_arm_${side}`, from: J[`${s}-elbow`], to: J[`${s}-hand`], radius: 0.038, roll: 'parent' },
+      { name: `hand_${side}`, from: J[`${s}-hand`], to: J[`${s}-finger-3-1`], radius: 0.03, roll: 'parent' },
+    );
+  }
+  return S;
+}
+
+// The bone lines used for skin assignment run a little past the anatomical joints so a limb's
+// skin reaches its whole bone, and the torso's line runs from the hips to the neck.
+function assignLines(S, J) {
+  return S.map((s) => {
+    switch (s.name) {
+      case 'head': return [J.neck, add(J['head-2'], [0, 0, -0.02])];
+      case 'torso': return [s.from, J.neck];
+      default:
+        if (s.name.startsWith('hand_')) {
+          const tip = J[`${s.name.endsWith('right') ? 'r' : 'l'}-finger-3-4`];
+          return [s.from, add(tip, scale(sub(tip, s.to), 0.6))];
+        }
+        if (s.name.startsWith('foot_')) return [s.from, add(s.to, scale(sub(s.to, s.from), 0.6))];
+        return [s.from, s.to];
+    }
+  });
+}
+
+function buildGeometry(obj, groupNames) {
+  const key = new Map(), pos = [], uv = [], src = [], tris = [], group = [];
+  for (const gname of groupNames) {
+    for (const face of obj.groups[gname]) {
+      const ids = face.map(([vi, ti]) => {
+        const k = `${vi}/${ti}`;
+        if (!key.has(k)) {
+          key.set(k, pos.length / 3);
+          pos.push(...toGame(obj.v[vi]));
+          uv.push(...obj.vt[ti]);
+          src.push(vi);
+          group.push(gname);
+        }
+        return key.get(k);
+      });
+      for (let k = 1; k + 1 < ids.length; k++) tris.push(ids[0], ids[k], ids[k + 1]);
+    }
+  }
+  return { pos: Float32Array.from(pos), uv: Float32Array.from(uv), src, tris: Uint32Array.from(tris), group };
+}
+
+function vertexNormals(pos, tris, src) {
+  const acc = new Map();
+  for (let t = 0; t < tris.length; t += 3) {
+    const [a, b, c] = [tris[t], tris[t + 1], tris[t + 2]].map((i) => [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]]);
+    const e1 = sub(b, a), e2 = sub(c, a);
+    const n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    for (const i of [tris[t], tris[t + 1], tris[t + 2]]) acc.set(src[i], add(acc.get(src[i]) ?? [0, 0, 0], n));
+  }
+  const out = new Float32Array(pos.length);
+  for (let i = 0; i < src.length; i++) {
+    const n = acc.get(src[i]), l = Math.hypot(...n) || 1;
+    out.set(scale(n, 1 / l), 3 * i);
+  }
+  return out;
+}
+
+// Nearest bone line by normalized distance, then smoothed over the mesh so joints blend.
+function skinWeights(geo, S, lines, smoothIters) {
+  const n = geo.src.length, ns = S.length;
+  let w = new Float32Array(n * ns);
+  for (let i = 0; i < n; i++) {
+    const p = [geo.pos[3 * i], geo.pos[3 * i + 1], geo.pos[3 * i + 2]];
+    if (geo.group[i] !== 'body') {
+      w[i * ns + S.findIndex((s) => s.name === 'head')] = 1;
+      continue;
+    }
+    let best = 0, bestD = Infinity;
+    S.forEach((s, k) => {
+      // A limb never takes skin from the other side of the body's midline.
+      if ((s.name.endsWith('_left') && p[1] < 0) || (s.name.endsWith('_right') && p[1] > 0)) return;
+      const d = distToSegment(p, ...lines[k]) / s.radius;
+      if (d < bestD) { bestD = d; best = k; }
+    });
+    w[i * ns + best] = 1;
+  }
+  // Adjacency over shared positions, so UV seams do not stop the smoothing.
+  const bySrc = new Map();
+  geo.src.forEach((s, i) => { if (!bySrc.has(s)) bySrc.set(s, []); bySrc.get(s).push(i); });
+  const nbr = Array.from({ length: n }, () => new Set());
+  for (let t = 0; t < geo.tris.length; t += 3) {
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) {
+      if (a !== b) nbr[geo.tris[t + a]].add(geo.tris[t + b]);
+    }
+  }
+  for (const ids of bySrc.values()) for (const i of ids) for (const j of ids) if (i !== j) for (const k of nbr[j]) nbr[i].add(k);
+  const nb = nbr.map((s) => [...s]);
+  for (let it = 0; it < smoothIters; it++) {
+    const next = new Float32Array(w.length);
+    for (let i = 0; i < n; i++) {
+      const fixed = geo.group[i] !== 'body';
+      const list = fixed ? [] : nb[i];
+      for (let k = 0; k < ns; k++) {
+        let s = w[i * ns + k];
+        for (const j of list) s += w[j * ns + k];
+        next[i * ns + k] = s / (1 + list.length);
+      }
+    }
+    w = next;
+  }
+  const index = new Uint8Array(4 * n), weight = new Uint8Array(4 * n);
+  for (let i = 0; i < n; i++) {
+    const top = [...w.subarray(i * ns, i * ns + ns)].map((x, k) => [x, k]).sort((a, b) => b[0] - a[0]).slice(0, 4);
+    const total = top.reduce((a, [x]) => a + x, 0);
+    let left = 255;
+    top.forEach(([x, k], j) => {
+      const q = j === 3 ? left : Math.round((255 * x) / total);
+      index[4 * i + j] = k;
+      weight[4 * i + j] = Math.min(left, q);
+      left -= weight[4 * i + j];
+    });
+  }
+  return { index, weight };
+}
+
+const obj = parseObj(await loadObj(process.argv[2]));
+const J = jointsOf(obj);
+J['head-top'] = obj.groups.body.flat().reduce((top, [vi]) => { const p = toGame(obj.v[vi]); return p[2] > top[2] ? p : top; }, [0, 0, -1]);
+const S = segmentsOf(J);
+const geo = buildGeometry(obj, ['body', 'helper-l-eye', 'helper-r-eye']);
+const normals = vertexNormals(geo.pos, geo.tris, geo.src);
+const skin = skinWeights(geo, S, assignLines(S, J), 12);
+
+const n = geo.src.length;
+const parts = [geo.pos, normals, geo.uv, skin.index, skin.weight, geo.tris];
+const bin = Buffer.concat(parts.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength)));
+const eyes = { right: J['r-eye'], left: J['l-eye'] };
+fs.mkdirSync(OUT, { recursive: true });
+fs.writeFileSync(path.join(OUT, 'body.bin'), bin);
+fs.writeFileSync(path.join(OUT, 'body.json'), JSON.stringify({
+  source: SOURCE,
+  license: 'CC0-1.0 (MakeHuman base mesh hm08, released as CC0 in September 2020)',
+  vertices: n,
+  triangles: geo.tris.length / 3,
+  layout: ['position f32x3', 'normal f32x3', 'uv f32x2', 'skinIndex u8x4', 'skinWeight u8x4', 'index u32x3'],
+  segments: S.map(({ name, from, to, roll }) => ({ name, from, to, roll })),
+  joints: J,
+  eyes,
+}, (k, v) => (typeof v === 'number' ? +v.toFixed(5) : v), 1));
+console.log(`body: ${n} vertices, ${geo.tris.length / 3} triangles, ${S.length} segments, ${(bin.length / 1e6).toFixed(2)} MB`);
+if (!process.env.NO_BAKE) (await import('./bake-skin.mjs')).bakeTextures({ geo, normals, J, skin, S, out: OUT });

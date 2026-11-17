@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { Brain, Limbs, SF, EYE_HEIGHT, DT, Weapons } from './core.js';
 import { createGore } from './gore.js';
+import { restSkeleton, loadBodyAsset, fitBody } from './body.js';
+import { createZombieBodies } from './zombies.js';
 import { createSfx } from './sfx.js';
 
 const params = new URLSearchParams(location.search);
@@ -64,6 +66,14 @@ function geomMesh(info, o) {
   return mesh;
 }
 
+const showCapsules = params.has('capsules');
+const [rest, bodyAsset] = await Promise.all([
+  fetch(new URL('../assets/humanoid.xml', import.meta.url)).then((r) => r.text()).then(restSkeleton),
+  loadBodyAsset(new URL('../assets/visual/', import.meta.url)),
+]);
+const bodyFit = fitBody(bodyAsset, rest);
+let zombieBodies = null;
+
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
 const meshes = [];
 let poseStride = 7, infoStride = 10, latest = null, nzombie = 0;
@@ -105,17 +115,21 @@ window.__dw = { ready: false, backend, bench, player, stats: null, zombies: [], 
   }),
   shove: () => worker.postMessage({ type: 'shove' }),
   respawn: (x, y, yaw, zombie = 0) => respawn(zombie, x, y, yaw),
-  gore: () => gore };
+  gore: () => gore, bodies: () => zombieBodies };
 
 worker.onmessage = ({ data }) => {
   switch (data.type) {
-    case 'loaded': worker.postMessage({ type: 'init', nzombies }); break;
+    case 'loaded': worker.postMessage({ type: 'init', nzombies, bodies: bodyFit.boneBody }); break;
     case 'ready':
       nzombie = data.nzombie;
+      zombieBodies = createZombieBodies({ scene, asset: bodyAsset, fit: bodyFit, nzombie, boneBodyIds: data.boneBodyIds, geomInfo: data.geomInfo, infoStride });
       for (let g = 0; g < data.ngeom; g++) {
         const o = infoStride * g;
         const mesh = data.geomInfo[o + 9] === 3 ? null : geomMesh(data.geomInfo, o);
-        if (mesh) scene.add(mesh);
+        if (mesh) {
+          scene.add(mesh);
+          if (zombieBodies.isZombieGeom(g)) mesh.visible = showCapsules;
+        }
         meshes.push(mesh);
       }
       gore = createGore({ scene, camera, meshes, geomInfo: data.geomInfo, infoStride, nzombie });
@@ -192,6 +206,7 @@ function movePlayer(dt) {
 }
 
 function applyPose(pose) {
+  zombieBodies?.update(pose);
   for (let g = 0; g < meshes.length; g++) {
     const mesh = meshes[g];
     if (!mesh) continue;

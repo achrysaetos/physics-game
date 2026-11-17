@@ -92,7 +92,9 @@ onmessage = async ({ data }) => {
   if (data.type === 'init') {
     const [arena, humanoid] = await Promise.all([fetchText('arena.xml'), fetchText('humanoid.xml')]);
     const ngeom = core.init(arena, humanoid, data.nzombies);
-    postMessage({ type: 'ready', ngeom, nzombie: core.nzombie, geomInfo: core.geomInfo().slice() });
+    const boneBodyIds = Int32Array.from({ length: core.nzombie * data.bodies.length },
+      (_, k) => core.bodyId(`z${Math.floor(k / data.bodies.length)}_${data.bodies[k % data.bodies.length]}`));
+    postMessage({ type: 'ready', ngeom, nzombie: core.nzombie, geomInfo: core.geomInfo().slice(), boneBodyIds });
     simStart = performance.now();
     setInterval(tick, 1000 / 60);
   } else if (data.type === 'shoot') {
