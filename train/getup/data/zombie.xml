@@ -102,39 +102,39 @@
           <camera name="z0_egocentric" quat="0.524286 0.474472 -0.474472 -0.524286" pos="0.09 0 0" fovy="80"/>
         </body>
         <body name="z0_waist_lower" pos="-0.01 0 -0.26">
-          <joint name="z0_abdomen_z" class="z0_joint_big_stiff" range="-0.785398 0.785398" pos="0 0 0.065"/>
-          <joint name="z0_abdomen_y" class="z0_joint_big" range="-1.309 0.523599" pos="0 0 0.065" axis="0 1 0"/>
+          <joint name="z0_abdomen_z" class="z0_joint_big_stiff" solimplimit="0 0.99 0.20944" range="-0.785398 0.785398" margin="0.20944" pos="0 0 0.065"/>
+          <joint name="z0_abdomen_y" class="z0_joint_big" solimplimit="0 0.99 0.20944" range="-1.309 0.523599" margin="0.20944" pos="0 0 0.065" axis="0 1 0"/>
           <geom name="z0_waist_lower" size="0.06 0.06" quat="0.707107 0.707107 0 0" friction="0.45" density="5414.58" material="z0_body"/>
           <body name="z0_pelvis" pos="0 0 -0.165">
-            <joint name="z0_abdomen_x" class="z0_joint_big" range="-0.610865 0.610865" pos="0 0 0.1" axis="1 0 0"/>
+            <joint name="z0_abdomen_x" class="z0_joint_big" solimplimit="0 0.99 0.20944" range="-0.610865 0.610865" margin="0.20944" pos="0 0 0.1" axis="1 0 0"/>
             <geom name="z0_butt" size="0.09 0.07" pos="-0.02 0 0" quat="0.707107 0.707107 0 0" friction="0.45" density="1266.21" material="z0_body"/>
             <body name="z0_thigh_right" pos="0 -0.1 -0.04">
-              <joint name="z0_hip_x_right" class="z0_hip_x" range="-0.523599 0.174533" axis="1 0 0"/>
-              <joint name="z0_hip_z_right" class="z0_hip_z" range="-1.0472 0.610865"/>
-              <joint name="z0_hip_y_right" class="z0_hip_y" range="-2.61799 0.349066"/>
+              <joint name="z0_hip_x_right" class="z0_hip_x" solimplimit="0 0.99 0.20944" range="-0.698132 0.436332" margin="0.20944" axis="1 0 0"/>
+              <joint name="z0_hip_z_right" class="z0_hip_z" solimplimit="0 0.99 0.20944" range="-0.872665 0.610865" margin="0.20944"/>
+              <joint name="z0_hip_y_right" class="z0_hip_y" solimplimit="0 0.99 0.20944" range="-2.26893 0.349066" margin="0.20944"/>
               <geom name="z0_thigh_right" class="z0_thigh" size="0.06 0.170074" pos="0 0.005 -0.17" quat="0.999892 0.0147011 0 0" friction="0.45" density="2234.97" material="z0_body"/>
               <body name="z0_shin_right" pos="0 0.01 -0.4">
-                <joint name="z0_knee_right" class="z0_knee" range="-2.79253 0.0349066"/>
+                <joint name="z0_knee_right" class="z0_knee" solimplimit="0 0.99 0.139626" range="-2.70526 0.0349066" margin="0.139626"/>
                 <geom name="z0_shin_right" class="z0_shin" size="0.049 0.15" pos="0 0 -0.15" density="1178.47" material="z0_body"/>
                 <body name="z0_foot_right" pos="0 0 -0.39">
-                  <joint name="z0_ankle_y_right" class="z0_ankle_y" range="-0.872665 0.872665"/>
-                  <joint name="z0_ankle_x_right" class="z0_ankle_x" range="-0.872665 0.872665" axis="0.894427 0 0.447214"/>
+                  <joint name="z0_ankle_y_right" class="z0_ankle_y" solimplimit="0 0.99 0.20944" range="-0.523599 0.872665" margin="0.20944"/>
+                  <joint name="z0_ankle_x_right" class="z0_ankle_x" solimplimit="0 0.99 0.20944" range="-0.349066 0.610865" margin="0.20944" axis="0.894427 0 0.447214"/>
                   <geom name="z0_foot1_right" class="z0_foot1" size="0.027 0.105475" pos="0.035 -0.02 0" quat="0.707107 -0.0670402 -0.703922 0" friction="1" density="908.375" material="z0_body"/>
                   <geom name="z0_foot2_right" class="z0_foot2" size="0.027 0.105475" pos="0.035 0.02 0" quat="0.707107 0.0670402 -0.703922 0" friction="1" density="908.375" material="z0_body"/>
                 </body>
               </body>
             </body>
             <body name="z0_thigh_left" pos="0 0.1 -0.04">
-              <joint name="z0_hip_x_left" class="z0_hip_x" range="-0.523599 0.174533" axis="-1 0 0"/>
-              <joint name="z0_hip_z_left" class="z0_hip_z" range="-1.0472 0.610865" axis="0 0 -1"/>
-              <joint name="z0_hip_y_left" class="z0_hip_y" range="-2.61799 0.349066"/>
+              <joint name="z0_hip_x_left" class="z0_hip_x" solimplimit="0 0.99 0.20944" range="-0.698132 0.436332" margin="0.20944" axis="-1 0 0"/>
+              <joint name="z0_hip_z_left" class="z0_hip_z" solimplimit="0 0.99 0.20944" range="-0.872665 0.610865" margin="0.20944" axis="0 0 -1"/>
+              <joint name="z0_hip_y_left" class="z0_hip_y" solimplimit="0 0.99 0.20944" range="-2.26893 0.349066" margin="0.20944"/>
               <geom name="z0_thigh_left" class="z0_thigh" size="0.06 0.170074" pos="0 -0.005 -0.17" quat="0.999892 -0.0147011 0 0" friction="0.45" density="2234.97" material="z0_body"/>
               <body name="z0_shin_left" pos="0 -0.01 -0.4">
-                <joint name="z0_knee_left" class="z0_knee" range="-2.79253 0.0349066"/>
+                <joint name="z0_knee_left" class="z0_knee" solimplimit="0 0.99 0.139626" range="-2.70526 0.0349066" margin="0.139626"/>
                 <geom name="z0_shin_left" class="z0_shin" size="0.049 0.15" pos="0 0 -0.15" density="1178.47" material="z0_body"/>
                 <body name="z0_foot_left" pos="0 0 -0.39">
-                  <joint name="z0_ankle_y_left" class="z0_ankle_y" range="-0.872665 0.872665"/>
-                  <joint name="z0_ankle_x_left" class="z0_ankle_x" range="-0.872665 0.872665" axis="-0.894427 0 -0.447214"/>
+                  <joint name="z0_ankle_y_left" class="z0_ankle_y" solimplimit="0 0.99 0.20944" range="-0.523599 0.872665" margin="0.20944"/>
+                  <joint name="z0_ankle_x_left" class="z0_ankle_x" solimplimit="0 0.99 0.20944" range="-0.349066 0.610865" margin="0.20944" axis="-0.894427 0 -0.447214"/>
                   <geom name="z0_foot1_left" class="z0_foot1" size="0.027 0.105475" pos="0.035 -0.02 0" quat="0.707107 -0.0670402 -0.703922 0" friction="1" density="908.375" material="z0_body"/>
                   <geom name="z0_foot2_left" class="z0_foot2" size="0.027 0.105475" pos="0.035 0.02 0" quat="0.707107 0.0670402 -0.703922 0" friction="1" density="908.375" material="z0_body"/>
                 </body>
@@ -143,14 +143,14 @@
           </body>
         </body>
         <body name="z0_upper_arm_right" pos="0 -0.17 0.06">
-          <joint name="z0_clavicle_z_right" range="-0.261799 0.436332" pos="0.04 0.15 0.01"/>
-          <joint name="z0_clavicle_x_right" range="-0.174533 0.610865" pos="0.04 0.15 0.01" axis="-1 0 0"/>
-          <joint name="z0_shoulder1_right" range="-1.48353 1.48353" axis="0.816497 0.408248 0.408248"/>
-          <joint name="z0_shoulder2_right" range="-1.48353 1.0472" axis="0 -0.707107 0.707107"/>
-          <joint name="z0_shoulder3_right" range="-1.22173 1.22173" axis="0.57735 -0.57735 -0.57735"/>
+          <joint name="z0_clavicle_z_right" solimplimit="0 0.99 0.139626" range="-0.261799 0.436332" margin="0.139626" pos="0.04 0.15 0.01"/>
+          <joint name="z0_clavicle_x_right" solimplimit="0 0.99 0.139626" range="-0.174533 0.610865" margin="0.139626" pos="0.04 0.15 0.01" axis="-1 0 0"/>
+          <joint name="z0_shoulder1_right" solimplimit="0 0.99 0.20944" range="-1.48353 1.48353" margin="0.20944" axis="0.816497 0.408248 0.408248"/>
+          <joint name="z0_shoulder2_right" solimplimit="0 0.99 0.20944" range="-1.48353 1.0472" margin="0.20944" axis="0 -0.707107 0.707107"/>
+          <joint name="z0_shoulder3_right" solimplimit="0 0.99 0.20944" range="-1.22173 1.22173" margin="0.20944" axis="0.57735 -0.57735 -0.57735"/>
           <geom name="z0_upper_arm_right" class="z0_arm_upper" size="0.04 0.138564" pos="0.08 -0.08 -0.08" quat="0.888074 -0.325058 -0.325058 0" friction="0.45" density="1223.6" material="z0_body"/>
           <body name="z0_lower_arm_right" pos="0.18 -0.18 -0.18">
-            <joint name="z0_elbow_right" class="z0_elbow" range="-1.39626 1.309" axis="0 -0.707107 0.707107"/>
+            <joint name="z0_elbow_right" class="z0_elbow" solimplimit="0 0.99 0.20944" range="-1.39626 1.309" margin="0.20944" axis="0 -0.707107 0.707107"/>
             <geom name="z0_lower_arm_right" class="z0_arm_lower" size="0.031 0.138564" pos="0.09 0.09 0.09" quat="0.459701 0.627963 -0.627963 0" friction="0.8" density="1263.71" material="z0_body"/>
             <body name="z0_hand_right" pos="0.18 0.18 0.18">
               <geom name="z0_hand_right" class="z0_hand" quat="0.888074 -0.325058 0.325058 0" friction="1" density="1706.56" material="z0_body"/>
@@ -158,14 +158,14 @@
           </body>
         </body>
         <body name="z0_upper_arm_left" pos="0 0.17 0.06">
-          <joint name="z0_clavicle_z_left" range="-0.261799 0.436332" pos="0.04 -0.15 0.01" axis="0 0 -1"/>
-          <joint name="z0_clavicle_x_left" range="-0.174533 0.610865" pos="0.04 -0.15 0.01" axis="1 0 0"/>
-          <joint name="z0_shoulder1_left" range="-1.48353 1.48353" axis="-0.816497 0.408248 -0.408248"/>
-          <joint name="z0_shoulder2_left" range="-1.48353 1.0472" axis="0 -0.707107 -0.707107"/>
-          <joint name="z0_shoulder3_left" range="-1.22173 1.22173" axis="0.57735 0.57735 -0.57735"/>
+          <joint name="z0_clavicle_z_left" solimplimit="0 0.99 0.139626" range="-0.261799 0.436332" margin="0.139626" pos="0.04 -0.15 0.01" axis="0 0 -1"/>
+          <joint name="z0_clavicle_x_left" solimplimit="0 0.99 0.139626" range="-0.174533 0.610865" margin="0.139626" pos="0.04 -0.15 0.01" axis="1 0 0"/>
+          <joint name="z0_shoulder1_left" solimplimit="0 0.99 0.20944" range="-1.48353 1.48353" margin="0.20944" axis="-0.816497 0.408248 -0.408248"/>
+          <joint name="z0_shoulder2_left" solimplimit="0 0.99 0.20944" range="-1.48353 1.0472" margin="0.20944" axis="0 -0.707107 -0.707107"/>
+          <joint name="z0_shoulder3_left" solimplimit="0 0.99 0.20944" range="-1.22173 1.22173" margin="0.20944" axis="0.57735 0.57735 -0.57735"/>
           <geom name="z0_upper_arm_left" class="z0_arm_upper" size="0.04 0.138564" pos="0.08 0.08 -0.08" quat="0.888074 0.325058 -0.325058 0" friction="0.45" density="1223.6" material="z0_body"/>
           <body name="z0_lower_arm_left" pos="0.18 0.18 -0.18">
-            <joint name="z0_elbow_left" class="z0_elbow" range="-1.39626 1.309" axis="0 -0.707107 -0.707107"/>
+            <joint name="z0_elbow_left" class="z0_elbow" solimplimit="0 0.99 0.20944" range="-1.39626 1.309" margin="0.20944" axis="0 -0.707107 -0.707107"/>
             <geom name="z0_lower_arm_left" class="z0_arm_lower" size="0.031 0.138564" pos="0.09 -0.09 0.09" quat="0.459701 -0.627963 -0.627963 0" friction="0.8" density="1263.71" material="z0_body"/>
             <body name="z0_hand_left" pos="0.18 -0.18 0.18">
               <geom name="z0_hand_left" class="z0_hand" quat="0.888074 0.325058 0.325058 0" friction="1" density="1706.56" material="z0_body"/>
