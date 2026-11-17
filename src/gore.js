@@ -523,7 +523,8 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     const speed = v.length(), into = Math.max(1e-3, -v.dot(n)) / Math.max(speed, 1e-3);
     const elong = Math.min(6, 1 / into);
     const fine = size < 0.0016;
-    const row = fine ? (speed < 3 ? SPLAT_ROWS.round : SPLAT_ROWS.specks) : elong < 1.35 ? SPLAT_ROWS.round : elong < 2.6 ? SPLAT_ROWS.oval : SPLAT_ROWS.streak;
+    // Stains from drops landing steeper than 60 degrees read round; below 30 degrees they tail.
+    const row = fine ? (speed < 3 ? SPLAT_ROWS.round : SPLAT_ROWS.specks) : elong < 1.15 ? SPLAT_ROWS.round : elong < 2 ? SPLAT_ROWS.oval : SPLAT_ROWS.streak;
     // Stains spread to a few times the drop and more for faster ones.
     const w = size * (4 + 0.6 * Math.min(speed, 6)) * (row === SPLAT_ROWS.round ? 1.6 : 1.4);
     splats.add(p, n, v, w * (row === SPLAT_ROWS.round ? 1 : Math.min(3.2, 0.9 * elong)), w, color, row);
@@ -685,6 +686,19 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
         const c = flesh.reduce((acc, s) => acc.add(_v.set(...s.point)), new THREE.Vector3()).divideScalar(flesh.length);
         spray(c, _d.set(...flesh[0].dir).negate(), { n: 20, speed: [1.5, 5], spread: 0.6, size: [0.002, 0.006], mistN: 30, mistSize: 0.05, mistSpeed: 2 });
       }
+    },
+
+    // The pool under zombie z: where, how big, how many lobes, how old in seconds.
+    pool(z) {
+      const ps = poolState[z];
+      return ps.slot < 0 ? null : { center: ps.center.toArray(), area: ps.area, lobes: ps.lobes.length, age: simTime - ps.born };
+    },
+    // How many splats have landed, and the tile rows of those that landed after the first since.
+    splatCount: () => stats.splats,
+    splatRows(since) {
+      const rows = [0, 0, 0, 0], n = Math.min(stats.splats - since, splats.cap);
+      for (let k = 1; k <= n; k++) rows[splats.tile.getY((splats.next - k + splats.cap) % splats.cap)]++;
+      return rows;
     },
 
     clearZombie(z) {

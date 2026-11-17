@@ -545,7 +545,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
         }
         if (touched >= 6) break;
       }
-      if (touched) w.touched = (w.touched ?? 0) + 1;
+      if (touched) w.touched++;
     });
   }
 
@@ -616,11 +616,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     worldPoint: (w, out) => worldPoint(w.z, w.tri, w.b[1], w.b[2], out),
     // Where bind-space point p on triangle tri of zombie z is in the world and in the layer.
     locate(z, tri, p, out) {
-      const i0 = S.idx[3 * tri], i1 = S.idx[3 * tri + 1], i2 = S.idx[3 * tri + 2];
-      const A = _a.fromArray(S.pos, 3 * i0), E1 = _e1.fromArray(S.pos, 3 * i1).sub(A), E2 = _e2.fromArray(S.pos, 3 * i2).sub(A);
-      const D = _s.subVectors(p, A);
-      const g11 = E1.dot(E1), g12 = E1.dot(E2), g22 = E2.dot(E2), r1 = D.dot(E1), r2 = D.dot(E2), det = g11 * g22 - g12 * g12;
-      const b1 = (g22 * r1 - g12 * r2) / det, b2 = (g11 * r2 - g12 * r1) / det, b0 = 1 - b1 - b2;
+      const [b0, b1, b2] = locateBary(tri, p), i0 = S.idx[3 * tri], i1 = S.idx[3 * tri + 1], i2 = S.idx[3 * tri + 2];
       const uv = [0, 1].map((k) => b0 * S.uv[2 * i0 + k] + b1 * S.uv[2 * i1 + k] + b2 * S.uv[2 * i2 + k]);
       return { world: worldPoint(z, tri, b1, b2, out), uv };
     },
