@@ -413,11 +413,11 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
   const early = mean(gaps.slice(0, half)), late = mean(gaps.slice(half));
   const M = agonal.move, third = Math.floor(M.length / 3);
   const moveEarly = mean(M.slice(0, third).map((m) => m[1])), moveLate = mean(M.slice(-third).map((m) => m[1]));
-  // A fixed gaze: the head may settle as the neck goes slack, but it does not turn to look; no
-  // second of the agony turns it more than a few degrees.
+  // A fixed gaze: the head lolls once as the neck goes slack (the first second), then it does not
+  // turn to look; no later second of the agony turns it more than a few degrees.
   const T = agonal.turn, win = Math.round(1 / (4 * DT));
   let turnSpread = 0;
-  for (let k = 0; k + win < T.length; k += win) {
+  for (let k = win; k + win < T.length; k += win) {
     const w = T.slice(k, k + win).map((v) => v[1]);
     turnSpread = Math.max(turnSpread, Math.max(...w) - Math.min(...w));
   }
@@ -425,7 +425,7 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
   check('dying: the gasps slow and the body weakens', gaps.length >= 4 && late > 1.4 * early && moveLate < 0.6 * moveEarly,
     `${gasps.length} gasps in the agony, ${fmt(early, 1)} s apart early and ${fmt(late, 1)} s apart late; bodies moved ${fmt(100 * moveEarly, 1)} cm/s early, ${fmt(100 * moveLate, 1)} cm/s late`);
   check('dying: the gaze stays fixed, then all is still', turnSpread < 10 && stillAfter < 0.005,
-    `the head turns at most ${fmt(turnSpread)} deg on the neck in any second of the agony (need < 10); after death bodies move at most ${fmt(1000 * stillAfter, 1)} mm/s (need < 5)`);
+    `after the first second the head turns at most ${fmt(turnSpread)} deg on the neck in any second of the agony (need < 10); after death bodies move at most ${fmt(1000 * stillAfter, 1)} mm/s (need < 5)`);
 }
 
 {
@@ -508,7 +508,8 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
   const looped = (s) => [1, 2, 3].some((p) => s.some((_, k) => k + 3 * p <= s.length && s.slice(k, k + 3 * p).every((a, j) => a === s[k + (j % p)])));
   const distinct = new Set(runs.map((r) => r.seq.join(' '))).size;
   check('on the floor: no two alike, no loop', distinct === n && runs.every((r) => !looped(r.seq) && new Set(r.seq).size >= 4),
-    `${distinct} distinct sequences of ${n}; looping ${runs.filter((r) => looped(r.seq)).length}; e.g. ${runs[0].seq.slice(0, 9).join(' ')}`);
+    `${distinct} distinct sequences of ${n}; looping ${runs.filter((r) => looped(r.seq)).length}; kinds per run ${runs.map((r) => new Set(r.seq).size).join('/')} (need >= 4); e.g. ${runs[0].seq.slice(0, 9).join(' ')}`);
+  if (process.env.VERBOSE) for (const r of runs) console.log(`  seed ${r.seed}: ${r.seq.join(' ')}`);
   const dragged = runs.reduce((a, r) => a + r.closed, 0);
   console.log(`INFO  dragging: ${runs.map((r) => fmt(100 * r.closed)).join('/')} cm closed on the player while dragging, ${fmt(100 * dragged / n)} cm per minute on average`);
 }

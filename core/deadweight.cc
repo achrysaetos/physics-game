@@ -427,10 +427,12 @@ struct Zombie {
   double crawlPhase;
   int rollSide;  // side lying lowest when a roll began, held until the chest faces down; -1 none
   double armQ[2][kArmDof];  // arm IK solution, warm start for the next step
-  Down down, lastDown;
+  Down down;
   double downT, downFor;     // s at it, and s it means to keep at it
   double mood[kDownCount];   // this zombie's own leaning toward each activity
+  double doneAt[kDownCount]; // z.t when it last stopped each activity
   int strains;               // failed attempts to rise since it went down
+  double grabAfter;          // z.t before which a tired grip will not close again
   double effort, build;      // how far, and over how many s, this attempt pushes
   double tremorPhase;
   double breath;             // phase of the breathing cycle
@@ -1893,7 +1895,7 @@ constexpr DownSpec kDownSpecs[kDownCount] = {
     {2.6, 4.2, {true, true}},    // Strain
     {2.5, 4.0, {true, true}},    // Side
     {1.5, 3.5, {true, true}},    // Reach
-    {0.5, 0.5, {true, true}},    // Grab: held while the player is in reach
+    {2.5, 6.0, {true, true}},    // Grab: until the grip tires, or 0.5 s after the player leaves reach
     {4.0, 9.0, {true, true}},    // Drag
     {1e9, 1e9, {false, false}},  // Agonal: until it dies
 };
@@ -1947,7 +1949,7 @@ double facing(const Zombie& z) { return d->xmat[9 * z.torso + 6]; }
 
 void enterDown(Zombie& z, Down a) {
   const DownSpec& spec = kDownSpecs[(int)a];
-  z.lastDown = z.down;
+  z.doneAt[(int)z.down] = z.t;
   z.down = a;
   z.downT = 0;
   z.downFor = spec.minTime + (spec.maxTime - spec.minTime) * uniform(z);
@@ -1968,6 +1970,8 @@ void enterDown(Zombie& z, Down a) {
 }
 
 // What it does next, down and awake.
+constexpr double kFreshAfter = 15;
+
 void chooseDown(Zombie& z, const Sense& s) {
   const double c = consciousness(z), face = facing(z);
   const bool armsWork = std::fmax(armStrength(z, 0), armStrength(z, 1)) >= 0.75;
@@ -1975,11 +1979,13 @@ void chooseDown(Zombie& z, const Sense& s) {
   w[(int)Down::Curl] = 0.4 + 1.5 * anguish(z);
   w[(int)Down::Rest] = 0.3 + 1.5 * (1 - c) + 0.5 * (1 - perfusion(z));
   w[(int)Down::Strain] = c * (armsWork ? 1.2 : 0.4) / (1 + 0.25 * z.strains);
-  w[(int)Down::Side] = face > 0.4 ? 0.8 : 0;
+  w[(int)Down::Side] = std::fabs(face) > 0.4 ? 0.8 : 0;
   w[(int)Down::Reach] = armsWork ? (s.dist < 6 ? 1.0 : 0.2) * c : 0;
-  w[(int)Down::Drag] = armsWork && face < -0.3 && s.dist > 1.2 ? 1.6 * c : 0;
-  w[(int)z.down] *= 0.2;
-  w[(int)z.lastDown] *= 0.5;
+  w[(int)Down::Drag] = armsWork && face < -0.3 && s.dist > 1.6 ? 1.6 * c : 0;
+  // What it has just done it is least likely to do again: the pull back to an activity recovers
+  // over kFreshAfter seconds, so no short cycle repeats.
+  for (int k = 0; k < kDownCount; k++) w[k] *= clamp((z.t - z.doneAt[k]) / kFreshAfter, 0.08, 1);
+  w[(int)z.down] *= 0.5;
   double total = 0;
   for (int k = 0; k < kDownCount; k++) total += w[k] *= z.mood[k];
   double pick = total * uniform(z);
@@ -2265,15 +2271,15 @@ void downAgonal(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
     cmd[kHipYR + o].target += twitch * clamp(z.thrash[1 + side], -1, 1);
     cmd[kElbR + 3 * side].target += twitch * clamp(z.thrash[2 - side], -1, 1);
   }
-  breathe(z, 1 / (1.5 + 10 * u), 1.6 * (1 - 0.7 * u), true, cmd);
+  breathe(z, 1 / (1.5 + 10 * u), 1.6 * (1 - 0.4 * u), true, cmd);
 }
 
 // Muscle drive for actuator a: the body's tone, except that a dying body's gasps come from the
-// brainstem and drive the breathing muscles harder than the limbs have left, fading as it dies.
+// brainstem and drive the breathing muscles, and the neck the gasps jerk, harder than the limbs
+// have left. Agonal gasps stay abrupt to the last; it is their spacing that grows.
 double toneFor(const Zombie& z, int a) {
-  if (z.brain != Brain::Fallen || z.down != Down::Agonal || (a != kAbdY && a != kNeckY && a != kClavXR && a != kClavXL)) return z.tone;
-  const double u = clamp((bloodLost(z) - kAgonalAt) / (kDiesAt - kAgonalAt), 0, 1);
-  return std::fmax(z.tone, 0.7 * (1 - u));
+  if (z.brain != Brain::Fallen || z.down != Down::Agonal || (a != kAbdY && a != kNeckY && a != kNeckX && a != kNeckZ && a != kClavXR && a != kClavXL)) return z.tone;
+  return std::fmax(z.tone, 0.8);
 }
 
 using DownFn = void (*)(Zombie&, const Sense&, Muscle*, double*);
@@ -2322,12 +2328,14 @@ void control(Zombie& z) {
         enterDown(z, Down::Agonal);
         break;
       }
-      const bool inReach = grabbingArm(z) >= 0 && z.down != Down::Writhe;
+      const bool inReach = grabbingArm(z) >= 0 && z.down != Down::Writhe && z.t >= z.grabAfter;
       if (inReach && z.down != Down::Grab) {
         enterDown(z, Down::Grab);
-      } else if (inReach) {
-        z.downT = 0;
-      } else if (z.downT > z.downFor) {
+      } else if (z.down == Down::Grab && !inReach) {
+        z.downFor = std::fmin(z.downFor, z.downT + 0.5);
+      }
+      if (z.downT > z.downFor) {
+        if (z.down == Down::Grab) z.grabAfter = z.t + 1.5 + 3 * uniform(z);
         // Fit enough, it gets up once it has stopped tumbling; with legs that will not hold it, it
         // crawls on hands and knees. Otherwise it stays down.
         if (fitToRise(z) && z.attempts < 3) {
@@ -2618,9 +2626,11 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   z.stageT = 0;
   z.stageTries = 0;
   z.riseT = 1e9;
-  z.down = z.lastDown = Down::Writhe;
+  z.down = Down::Writhe;
+  for (double& t : z.doneAt) t = -1e9;
   z.downT = z.downFor = 0;
   z.strains = 0;
+  z.grabAfter = 0;
   z.breath = 0;
   z.bledOut = false;
   for (double& w : z.mood) w = std::exp(0.5 * gauss(z));
