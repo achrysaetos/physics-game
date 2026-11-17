@@ -522,10 +522,20 @@ try {
     // Zombie 0, shot through the head where it lies, drains by gravity alone: the core reports the
     // blood still leaving it, and its pool takes in that blood and nothing besides.
     const read = () => page.evaluate(() => ({ pool: window.__dw.gore().pool(0), z: window.__dw.zombies[0] }));
-    // A raised arm can take the round meant for the head, so it is shot again until it dies.
+    // From where the player stands the torso or a raised arm lies across the head, so the shooter
+    // steps to the far side of the head, and shoots again until it dies.
+    const struck = [];
     for (let k = 0; k < 4 && (await read()).z.brain !== 'Dead'; k++) {
-      await page.evaluate(() => window.__dw.shootBody('head', 'pistol', 0));
-      await film(250);
+      struck.push(...await page.evaluate(async () => {
+        const dw = window.__dw, B = dw.bodies(), pose = dw.pose(), at = (name) => 7 * B.zombies[0].boneGeom[B.segments.indexOf(name)];
+        const h = at('head'), c = at('torso'), dx = pose[h] - pose[c], dy = pose[h + 1] - pose[c + 1], d = Math.hypot(dx, dy) || 1;
+        dw.player.x = pose[h] + 0.8 * dx / d; dw.player.y = pose[h + 1] + 0.8 * dy / d;
+        const W = dw.wounds(), before = new Set(W.wounds.filter((w) => w.active));
+        dw.shootBody('head', 'pistol', 0);
+        await dw.film(250);
+        const S = W.surface;
+        return W.wounds.filter((w) => w.active && w.z === 0 && !before.has(w)).map((w) => B.segments[S.skinIndex[4 * S.idx[3 * w.tri]]]);
+      }));
     }
     await film(1000);
     const d0 = await read();
@@ -533,7 +543,7 @@ try {
     const d1 = await read();
     const coreDrain = (d1.z.blood - d0.z.blood) * 0.005, poolDrain = d1.pool.volume + d1.pool.held - d0.pool.volume - d0.pool.held;
     check('a corpse drains into its pool', d0.z.brain === 'Dead' && d1.z.bleed > 0 && coreDrain > 0 && Math.abs(poolDrain - coreDrain) <= 0.05 * coreDrain && Math.abs(d1.pool.volume + d1.pool.held - d1.pool.shed) <= 0.03 * d1.pool.shed,
-      `${d0.z.brain} after pistol rounds to the head, draining ${fmt(d1.z.bleed)} ml/s: over 10 s the core lost ${fmt(1e6 * coreDrain, 2)} ml and the pool took in ${fmt(1e6 * poolDrain, 2)} ml; it holds ${fmt(1e6 * (d1.pool.volume + d1.pool.held), 1)} of the ${fmt(1e6 * d1.pool.shed, 1)} ml the core says the body lost lying there (need dead, still draining, within 5%, within 3%)`);
+      `${d0.z.brain} after pistol rounds to the head (wounds in ${struck.join(', ') || 'nothing'}), draining ${fmt(d1.z.bleed)} ml/s: over 10 s the core lost ${fmt(1e6 * coreDrain, 2)} ml and the pool took in ${fmt(1e6 * poolDrain, 2)} ml; it holds ${fmt(1e6 * (d1.pool.volume + d1.pool.held), 1)} of the ${fmt(1e6 * d1.pool.shed, 1)} ml the core says the body lost lying there (need dead, still draining, within 5%, within 3%)`);
   }
 } finally {
   await browser.close();
