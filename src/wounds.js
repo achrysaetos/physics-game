@@ -540,12 +540,12 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
         const tri = vertTri[v];
         _hv.fromArray(S.pos, 3 * v);
         _n.fromArray(S.triNormal, 3 * tri);
-        paintBlot(w.z, tri, _hv, _n, 0.008 + 0.01 * Math.random(), 0.6);
+        paintBlot(w.z, tri, _hv, _n, 0.006 + 0.008 * Math.random(), 0.45);
         if (++touched === 1 && w.handRun <= 0) {
           startRunAt(w.z, tri, _hv, 0.2 + 0.25 * w.bleed * Math.random(), 0.008 + 0.005 * Math.random(), 0.09 + 0.06 * Math.random());
           w.handRun = 0.5 + 0.8 * Math.random();
         }
-        if (touched >= 14) break;
+        if (touched >= 6) break;
       }
       if (touched) w.touched = (w.touched ?? 0) + 1;
     });

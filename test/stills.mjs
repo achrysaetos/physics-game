@@ -37,6 +37,15 @@ const VIEWS = {
   full: { eye: [-1.8, -0.6, 1.2], look: [0, 0, 0.9] },
   down: { eye: [0.9, -1.5, 1.4], look: [0, 0, 0.25] },
   downclose: { eye: [0.3, -0.9, 0.9], look: [0, 0, 0.15] },
+  // Cameras that follow a segment's bone wherever it lies, for a body on the ground.
+  torsoabove: { bone: 'torso', eye: [0.25, -0.35, 0.75] },
+  torsoclose: { bone: 'torso', eye: [0.15, -0.25, 0.45] },
+  // Cameras fixed over where the zombie stood at the last shot, to see what landed.
+  spatter: { mark: true, eye: [0.6, -1.6, 2.0], look: [1.8, 0, 0] },
+  spatterclose: { mark: true, eye: [1.4, -0.45, 0.6], look: [1.8, 0, 0] },
+  backspatter: { mark: true, eye: [-0.2, -1.0, 1.2], look: [-0.5, 0, 0] },
+  headabove: { bone: 'head', eye: [0.1, -0.25, 0.35] },
+  bodyabove: { bone: 'waist_lower', eye: [0.6, -1.2, 1.6] },
   ground: { eye: [-0.9, -1.2, 1.1], look: [0.4, 0.3, 0] },
 };
 
@@ -67,7 +76,7 @@ try {
   await page.evaluate((d) => { window.__dw.player.pitch = -0.2; window.__dw.respawn(d, 0.3, Math.PI); }, Number(dist));
   const film = (ms) => page.evaluate((m) => window.__dw.film(m), ms);
   const cells = [];
-  let t = 0, shotAt = null;
+  let t = 0, shotAt = null, mark = [0, 0, 0];
   for (const step of script.split(';').map((s) => s.trim()).filter(Boolean)) {
     const [op, a, b] = step.split(':');
     if (op === 'film') {
@@ -80,6 +89,7 @@ try {
         ? window.__dw.shootBody('torso', w, 0, [0, 0, -0.1])
         : window.__dw.shootBody(n, w)), { n: a, w: b ?? 'pistol' });
       shotAt = t;
+      mark = await page.evaluate(() => [window.__dw.zombies[0].x, window.__dw.zombies[0].y, 0]);
     } else if (op === 'log') {
       console.log(t, JSON.stringify(await page.evaluate(() => window.__dw.wounds().wounds.filter((w) => w.active)
         .map((w) => ({ kind: w.kind, cloth: w.cloth, soak: +w.soak.toFixed(3), bleed: +w.bleed.toFixed(2), seg: window.__dw.bodies().segments[w.seg] })))),
@@ -104,7 +114,18 @@ try {
       for (const name of a.split(',')) {
         const v = VIEWS[name];
         if (!v) throw new Error(`unknown view ${name}`);
-        await page.evaluate((view) => { window.__dw.view = view.eye ? { follow: true, ...view } : null; }, v);
+        await page.evaluate((view) => {
+          const dw = window.__dw;
+          if (view.mark) {
+            dw.view = { follow: false, eye: view.eye.map((x, k) => x + view.at[k]), look: view.look.map((x, k) => x + view.at[k]) };
+          } else if (view.bone) {
+            const B = dw.bodies(), m = B.zombies[0].bones[B.segments.indexOf(view.bone)].matrixWorld.elements;
+            const at = [m[12], m[13], m[14]];
+            dw.view = { follow: false, eye: at.map((x, k) => x + view.eye[k]), look: at };
+          } else {
+            dw.view = view.eye ? { follow: true, ...view } : null;
+          }
+        }, { ...v, at: mark });
         await film(0);
         const label = `${name}, ${shotAt == null ? `${t} ms` : `${t - shotAt} ms after the shot`}`;
         cells.push(`<figure><img src="data:image/jpeg;base64,${(await capture(page, { type: 'jpeg', quality: 88, clip })).toString('base64')}"><figcaption>${label}</figcaption></figure>`);
