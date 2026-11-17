@@ -56,8 +56,8 @@ function strandTexture() {
 }
 let strands = null;
 
-// The shells drawn further away (from hairFarLevel in src/zombies.js), spaced out to the full length: there
-// the crop is a few dozen pixels tall and four layers read as seven.
+// The shells drawn further away (from hairFarLevel in src/zombies.js), spread over the full
+// length: there the crop is a few dozen pixels tall and four layers look close to seven.
 const FAR_SHELLS = [1, 3, 5, 6];
 
 // The crop's shells near and far, sharing their vertices.
