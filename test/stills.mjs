@@ -7,7 +7,8 @@
 //   log                       print the live wounds
 //   layer                     zombie 0's blood layer over the UV atlas, on white
 //   hide:<hair|body>, show:.. hide or show zombie 0's hair or body, to see what each draws
-//   correct:<on|off>          skin the shoulders with or without their correctives
+//   correct:<on|off>          skin the shoulders and neck with or without their correctives
+//   normals:<on|off>          turn the corrected skin's normals with it, or leave them as modelled
 //   lod:<d0,d1,d2>            the distances at which each detail level takes over (0,99,99 keeps full detail)
 //   hairfar:<level>           the detail level from which the hair draws fewer shells (9 never)
 // usage: NODE_PATH=$(npm root -g) node test/stills.mjs <out.png> <script> [zombie distance m] [columns]
@@ -108,6 +109,8 @@ try {
       await page.evaluate((l) => { window.__dw.bodies().levels = l; }, a.split(',').map(Number));
     } else if (op === 'hairfar') {
       await page.evaluate((l) => { window.__dw.bodies().hairFarLevel = l; }, Number(a));
+    } else if (op === 'normals') {
+      await page.evaluate((on) => { window.__dw.bodies().normalTurns.value = on ? 1 : 0; }, a !== 'off');
     } else if (op === 'correct') {
       await page.evaluate((on) => { window.__dw.bodies().correcting = on; }, a !== 'off');
     } else if (op === 'hide' || op === 'show') {

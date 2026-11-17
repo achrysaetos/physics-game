@@ -48,12 +48,13 @@ on a real screen). `docs/visceral/` holds the filmstrips of the wound effects.
   `src/main.js` renders and handles input.
 - `src/body.js` fits the skinned body asset to the humanoid's rest pose by body name, and
   `src/zombies.js` drives one bone per MuJoCo body from the physics pose, with three levels of detail
-  and a coarse skin that only casts the shadow, and moves the shoulders by their pose-space
-  correctives (`src/correctives.js`) before skinning.
+  and a coarse skin that only casts the shadow, and moves and turns the skin of the shoulders and
+  neck by their pose-space correctives (`src/correctives.js`) before skinning. The neck bends through
+  a helper bone halfway between chest and head.
 - `src/hair.js` grows the short crop as skinned fur shells over the scalp, stained from the blood layer.
 - `src/gore.js` is the wound ballistics: pooled blood and dust particles, splats on floor and walls
   shaped by the angle they land at, muzzle flash and tracers. `src/pools.js` spreads the blood the core
-  says a lying body has lost as a thin viscous film on a rough, slightly tilted floor, around the
+  says a lying body has lost, alive or dead, as a thin viscous film on a rough, slightly tilted floor, around the
   body that blocks it (one hashed floor field over the whole arena), and draws it with a glossy meniscus that clots from the thin edge in.
   `src/wounds.js` puts wounds on the skinned body: a decal per wound (a dark cavity with a
   normal-mapped rim, or a torn exit), and stains, runs, cloth soak and blood on the hands that press
@@ -67,7 +68,9 @@ on a real screen). `docs/visceral/` holds the filmstrips of the wound effects.
   helper bone halfway between chest and arm, and the arm, to poses dumped by `test/stretch.mjs`,
   into `assets/visual/shoulders.json`, and `scripts/fit-correctives.mjs` fits per-vertex shoulder
   displacements, driven by how each arm is turned against the chest, to the same poses, into
-  `assets/visual/correctives.json`. `node test/gore.mjs` checks the wound effects, the skinning and their cost with 20
+  `assets/visual/correctives.json`. `scripts/fit-neck.mjs` measures and fits the neck the same way
+  (poses from `test/stretch.mjs` or `test/neckclip.mjs`), into `assets/visual/neck.json`, against
+  the cut test of `test/neckcut.mjs`. `node test/gore.mjs` checks the wound effects, the skinning and their cost with 20
   zombies; `node test/filmstrip.mjs` films a shot.
 - `assets/humanoid.xml` is MuJoCo's humanoid (Apache-2.0, see `assets/LICENSE.mujoco`), used as the
   zombie body template.

@@ -138,12 +138,15 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     });
   }
   const stats = { updateMs: 0 };
+  const normalTurns = uniform(1);
   const frustum = new THREE.Frustum(), _sphere = new THREE.Sphere(new THREE.Vector3(), 1.2);
   return {
     stats,
     zombies,
     // False skins without the correctives, to compare.
     correcting: true,
+    // 0 leaves the corrected skin's normals as modelled, to compare.
+    normalTurns,
     levels: [...LEVELS],
     hairReach: HAIR_REACH,
     // From this level of detail on the crop draws fewer shells.
@@ -209,7 +212,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
         const n = normalLocal.normalize();
         const a = select(abs(n.x).lessThan(0.9), vec3(1, 0, 0), vec3(0, 1, 0));
         const t = a.sub(n.mul(a.dot(n))).normalize(), b = cross(n, t);
-        normalLocal.assign(n.add(t.mul(turnT)).add(b.mul(turnB)).normalize());
+        normalLocal.assign(n.add(t.mul(turnT.mul(normalTurns))).add(b.mul(turnB.mul(normalTurns))).normalize());
         positionLocal.addAssign(disp);
         return setup.call(this, builder);
       };

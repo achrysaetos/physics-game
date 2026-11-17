@@ -23,7 +23,7 @@ const BINS = [[0, 30], [30, 45], [45, 60], [60, 180]];
 // SMOOTH keeping neighbors' alike, SIDE keeping nearby skin points on their side of each other:
 // pairs closer than PAIR m whose normals meet at more than acos(FACING) and whose gap across one's
 // surface starts above GAP m must keep KEEP of it.
-const REACH = 0.03, SIZE = Number(process.env.SIZE ?? 0.5), SMOOTH = Number(process.env.SMOOTH ?? 300), SIDE = Number(process.env.SIDE ?? 30);
+const REACH = 0.03, SIZE = Number(process.env.SIZE ?? 0.5), SMOOTH = Number(process.env.SMOOTH ?? 300), SIDE = Number(process.env.SIDE ?? 3000);
 const PAIR = 0.025, GAP = 0.002, KEEP = 0.3, FACING = 0.3, ITERATIONS = Number(process.env.ITERATIONS ?? 400), MAX_FRAMES = 300, LR = 0.0015;
 const args = process.argv.slice(2);
 const flag = (name, def) => { const k = args.indexOf(name); if (k < 0) return def; const v = args[k + 1]; args.splice(k, 2); return v; };
