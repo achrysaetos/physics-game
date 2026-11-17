@@ -56,6 +56,10 @@ export async function loadCore() {
       const base = (M._dw_xpos() >> 3) + 3 * id;
       return Array.from(M.HEAPF64.subarray(base, base + 3));
     },
+    joints(i, n) {
+      const base = M._dw_joints(i) >> 3;
+      return M.HEAPF64.slice(base, base + n);
+    },
     time: () => M._dw_time(),
     externalWrench: () => M._dw_zombie_external_wrench(),
     zombieMass: (i) => M._dw_zombie_mass(i),

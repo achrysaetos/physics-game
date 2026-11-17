@@ -4237,6 +4237,13 @@ EMSCRIPTEN_KEEPALIVE double dw_zombie_external_wrench() {
 
 EMSCRIPTEN_KEEPALIVE double dw_zombie_mass(int zi) { return zombies[zi].mass; }
 
+// Zombie zi's joint angles in rad, in kActuators order.
+EMSCRIPTEN_KEEPALIVE const double* dw_joints(int zi) {
+  static double q[kActCount];
+  for (int a = 0; a < kActCount; a++) q[a] = jointPos(zombies[zi], a);
+  return q;
+}
+
 // One step of the learned get-up for zombie zi (observe, run the network, set its muscles). Not
 // called by the brain yet, whose next control() overrides the muscles; test/policycost.mjs prices it.
 EMSCRIPTEN_KEEPALIVE void dw_getup_policy(int zi) { getupStep(zombies[zi]); }
