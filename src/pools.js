@@ -71,7 +71,7 @@ export function createPools(scene, cap) {
   const state = Array.from({ length: cap }, () => ({
     live: false, active: false, x0: 0, y0: 0, ci: 0, cj: 0, born: 0, idle: 0,
     h: new Float32Array(n), b: new Float32Array(n), pin: new Float32Array(n), block: new Float32Array(n).fill(1),
-    clot: new Float32Array(n), wet: new Uint8Array(n), flux: new Float32Array(n), dirty: false, volume: 0, lastStep: 0, clotIn: 0, uploadIn: 0, i0: GRID, i1: -1, j0: GRID, j1: -1,
+    clot: new Float32Array(n), wet: new Uint8Array(n), known: new Uint8Array(n), flux: new Float32Array(n), dirty: false, volume: 0, lastStep: 0, clotIn: 0, uploadIn: 0, i0: GRID, i1: -1, j0: GRID, j1: -1,
   }));
 
   const slot = varying(instanceIndex.toFloat());
@@ -132,7 +132,18 @@ export function createPools(scene, cap) {
     const k = (G / (3 * NU)) * dt / (CELL * CELL);
     // Only the film's bounding box and the ring of dry cells round it can change.
     const i0 = Math.max(0, s.i0 - 1), i1 = Math.min(GRID - 1, s.i1 + 1), j0 = Math.max(0, s.j0 - 1), j1 = Math.min(GRID - 1, s.j1 + 1);
-    for (let j = j0; j <= j1; j++) flux.fill(0, j * GRID + i0, j * GRID + i1 + 1);
+    for (let j = j0; j <= j1; j++) {
+      flux.fill(0, j * GRID + i0, j * GRID + i1 + 1);
+      // The floor under a cell is looked up the first time the film comes near it, so starting a
+      // pool costs nothing.
+      for (let i = i0; i <= i1; i++) {
+        const c = j * GRID + i;
+        if (s.known[c]) continue;
+        s.known[c] = 1;
+        b[c] = floorHeight(s.ci + i, s.cj + j);
+        pin[c] = floorPin(s.ci + i, s.cj + j);
+      }
+    }
     const face = (c, e) => {
       const dh = h[c] + b[c] - (h[e] + b[e]);
       const from = dh > 0 ? c : e, to = dh > 0 ? e : c;
@@ -201,13 +212,7 @@ export function createPools(scene, cap) {
       s.clot.fill(0);
       s.wet.fill(0);
       s.block.fill(1);
-      for (let j = 0; j < GRID; j++) {
-        for (let k = 0; k < GRID; k++) {
-          const c = j * GRID + k;
-          s.b[c] = floorHeight(s.ci + k, s.cj + j);
-          s.pin[c] = floorPin(s.ci + k, s.cj + j);
-        }
-      }
+      s.known.fill(0);
       texData.fill(0, 4 * n * i, 4 * n * (i + 1));
       origin.setXY(i, s.x0, s.y0);
       origin.needsUpdate = true;

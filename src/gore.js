@@ -39,7 +39,7 @@ const CHIP = new THREE.Color(0.2, 0.19, 0.18);
 const rand = (a, b) => a + Math.random() * (b - a);
 const Z = new THREE.Vector3(0, 0, 1);
 const _v = new THREE.Vector3(), _w = new THREE.Vector3(), _u = new THREE.Vector3();
-const _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _m = new THREE.Matrix4(), _c = new THREE.Color();
+const _s = new THREE.Vector3(), _m = new THREE.Matrix4(), _c = new THREE.Color();
 
 function spriteTexture(size, draw) {
   const canvas = document.createElement('canvas');
@@ -225,15 +225,23 @@ class Particles {
       v[3 * i + 2] = v[3 * i + 2] * damp - this.grav[i] * dt;
       for (let k = 0; k < 3; k++) p[3 * i + k] += v[3 * i + k] * dt;
       if (land && land(this, i)) { this.kill(i); continue; }
-      _v.fromArray(p, 3 * i);
-      _w.fromArray(v, 3 * i);
-      const speed = _w.length();
-      _q.setFromUnitVectors(Z, speed > 1e-4 ? _w.divideScalar(speed) : Z);
+      // The instance matrix written directly: the drop's long axis along its velocity, any roll.
+      const vx = v[3 * i], vy = v[3 * i + 1], vz = v[3 * i + 2], speed = Math.hypot(vx, vy, vz);
+      let dx = 0, dy = 0, dz = 1;
+      if (speed > 1e-4) { dx = vx / speed; dy = vy / speed; dz = vz / speed; }
+      let ax, ay, az;
+      if (Math.abs(dz) < 0.9) { const l = Math.hypot(dx, dy); ax = dy / l; ay = -dx / l; az = 0; }
+      else { const l = Math.hypot(dy, dz); ax = 0; ay = dz / l; az = -dy / l; }
+      const bx = dy * az - dz * ay, by = dz * ax - dx * az, bz = dx * ay - dy * ax;
       const s = this.size[i];
       // Flying blood reads as fine streaks, the distance a drop covers in a frame or so.
-      if (this.flags[i] & BLOOD_FLAG) _m.compose(_v, _q, _s.set(0.6 * s, 0.6 * s, s + Math.min(0.05, 0.008 * speed)));
-      else _m.compose(_v, _q, _s.set(s, s, s * Math.min(4, 1 + 0.05 * speed)));
-      _m.toArray(this.mesh.instanceMatrix.array, 16 * i);
+      const blood = this.flags[i] & BLOOD_FLAG, across = blood ? 0.6 * s : s;
+      const along = blood ? s + Math.min(0.05, 0.008 * speed) : s * Math.min(4, 1 + 0.05 * speed);
+      const e = this.mesh.instanceMatrix.array, o = 16 * i;
+      e[o] = ax * across; e[o + 1] = ay * across; e[o + 2] = az * across; e[o + 3] = 0;
+      e[o + 4] = bx * across; e[o + 5] = by * across; e[o + 6] = bz * across; e[o + 7] = 0;
+      e[o + 8] = dx * along; e[o + 9] = dy * along; e[o + 10] = dz * along; e[o + 11] = 0;
+      e[o + 12] = p[3 * i]; e[o + 13] = p[3 * i + 1]; e[o + 14] = p[3 * i + 2]; e[o + 15] = 1;
       i++;
     }
     this.mesh.count = this.n;
@@ -381,7 +389,12 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     // Props sample a map from the start, so the first bullet mark swaps a texture instead of
     // compiling a new shader mid-fight.
     if (body !== 0) mesh.material.map = white;
-    if (body === 0 && geomInfo[o] === 6) boxes.push({ mesh, half: new THREE.Vector3(geomInfo[o + 1], geomInfo[o + 2], geomInfo[o + 3]) });
+    // Every flying drop is tested against every box every frame, so each box keeps its world
+    // bounds and inverse turn, taken once a frame.
+    if (body === 0 && geomInfo[o] === 6) {
+      const half = new THREE.Vector3(geomInfo[o + 1], geomInfo[o + 2], geomInfo[o + 3]);
+      boxes.push({ mesh, half, inverse: new THREE.Quaternion(), reach: new THREE.Vector3() });
+    }
   });
 
   const drops = new Particles(scene, DROP_CAP, new THREE.IcosahedronGeometry(1, 0),
@@ -562,7 +575,9 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       return true;
     }
     for (const b of boxes) {
-      _v.copy(_p).sub(b.mesh.position).applyQuaternion(_q.copy(b.mesh.quaternion).invert());
+      _v.copy(_p).sub(b.mesh.position);
+      if (Math.abs(_v.x) > b.reach.x || Math.abs(_v.y) > b.reach.y || Math.abs(_v.z) > b.reach.z) continue;
+      _v.applyQuaternion(b.inverse);
       if (Math.abs(_v.x) > b.half.x || Math.abs(_v.y) > b.half.y || Math.abs(_v.z) > b.half.z) continue;
       const pen = [b.half.x - Math.abs(_v.x), b.half.y - Math.abs(_v.y), b.half.z - Math.abs(_v.z)];
       const axis = pen.indexOf(Math.min(...pen));
@@ -789,6 +804,16 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
         t.mesh.scale.set(0.006, 0.006, Math.max(0.05, head - tail));
       }
       const t1 = performance.now();
+      for (const b of boxes) {
+        b.inverse.copy(b.mesh.quaternion).invert();
+        // Half the world-aligned box round it: |R| times the half extents.
+        const e = _m.makeRotationFromQuaternion(b.mesh.quaternion).elements, h = b.half;
+        b.reach.set(
+          Math.abs(e[0]) * h.x + Math.abs(e[4]) * h.y + Math.abs(e[8]) * h.z,
+          Math.abs(e[1]) * h.x + Math.abs(e[5]) * h.y + Math.abs(e[9]) * h.z,
+          Math.abs(e[2]) * h.x + Math.abs(e[6]) * h.y + Math.abs(e[10]) * h.z,
+        );
+      }
       drops.update(dt, land);
       mist.update(dt);
       const t2 = performance.now();
