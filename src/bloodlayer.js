@@ -6,7 +6,7 @@
 import * as THREE from 'three';
 import { NodeMaterial } from 'three/webgpu';
 import {
-  Fn, attribute, vec2, vec3, vec4, float, length, clamp, smoothstep, sin, atan, select, max, mx_worley_noise_float,
+  Fn, attribute, vec2, vec3, vec4, float, length, clamp, smoothstep, sin, atan, select, max, mx_worley_noise_float, mx_noise_float,
 } from 'three/tsl';
 
 export const LAYER = 1024;
@@ -19,7 +19,7 @@ const CAP_TRIS = 6000, CHUNK = 24;
 const BUILD_BUDGET = 0.3;
 const BATCH = 4, WAIT = 0.08;
 
-export const KIND = { sag: 0, blob: 1, stroke: 2 };
+export const KIND = { sag: 0, blob: 1, stroke: 2, wick: 3 };
 
 // Where each vertex sits in the layer, nudged PAD_PX outward where the UV layout is cut so
 // bilinear sampling at a seam never reads unpainted texels, and the bind-space point that
@@ -69,7 +69,10 @@ export function seamPadding(S) {
 // The stamp's coverage at local point q (meters), by kind:
 // sag: a soft gradient stretched and shifted downhill (fresh stains);
 // blob: a lobed shape with an edge softness (spreading pools, soaked cloth, spatter);
-// stroke: a round-capped line along +x of length len (runs).
+// stroke: a round-capped line along +x of length len (runs);
+// wick: blood soaking through woven cloth: it spreads further along the threads that run
+// downhill than across them, its edge frayed finely along the weave and coarsely where the
+// cloth took it up unevenly, with a darker tide line where it is drying at the front.
 // Exits add procedural spatter of small droplets around the stain.
 const stampFragment = Fn(() => {
   const L = attribute('local', 'vec2'), A = attribute('shapeA', 'vec4'), B = attribute('shapeB', 'vec4');
@@ -89,7 +92,16 @@ const stampFragment = Fn(() => {
   const blob = smoothstep(soft.oneMinus(), float(1), rr).oneMinus();
   const sx = clamp(q.x, 0, len);
   const line = smoothstep(float(0.6), float(1), length(vec2(q.x.sub(sx), q.y)).div(r)).oneMinus();
-  const shape = select(kind.lessThan(0.5), grad, select(kind.lessThan(1.5), blob, line));
+  // Weave coordinates: warp along downhill, weft across, in stain radii.
+  const wq = vec2(along.div(r), across.div(r));
+  const fray = mx_noise_float(vec3(wq.x.mul(3), wq.y.mul(5), seed)).mul(0.55)
+    .add(mx_noise_float(vec3(wq.x.mul(9), wq.y.mul(26), seed.add(3))).mul(0.25))
+    .add(mx_noise_float(vec3(wq.x.mul(40), wq.y.mul(160), seed.add(7))).mul(0.12));
+  const wr = length(vec2(wq.x.sub(sag.mul(0.35)).div(sag.mul(0.45).add(1)), wq.y.mul(1.2))).div(fray.mul(jag).add(1));
+  const front = smoothstep(float(1), float(0.94), wr);
+  const tide = smoothstep(float(0.72), float(0.93), wr).mul(front).mul(0.35);
+  const wick = front.mul(smoothstep(float(0), float(0.6), wr).mul(0.1).add(0.62)).add(tide);
+  const shape = select(kind.lessThan(0.5), grad, select(kind.lessThan(1.5), blob, select(kind.lessThan(2.5), line, wick)));
   const cell = mx_worley_noise_float(vec3(q.div(r).mul(5), seed));
   const dots = smoothstep(float(0.3), float(0.18), cell).mul(smoothstep(float(1.4), float(0.5), rho)).mul(spatter);
   const a = max(shape, dots).mul(col.a);

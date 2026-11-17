@@ -50,6 +50,10 @@ const VIEWS = {
   headabove: { bone: 'head', eye: [0.1, -0.25, 0.35] },
   bodyabove: { bone: 'waist_lower', eye: [0.6, -1.2, 1.6] },
   ground: { eye: [-0.9, -1.2, 1.1], look: [0.4, 0.3, 0] },
+  // Cameras on zombie 0's pool, wherever it spread.
+  pool: { pool: true, eye: [0.9, -1.5, 1.5], look: [0, 0, 0] },
+  pooltop: { pool: true, eye: [0.01, -0.01, 2.2], look: [0, 0, 0] },
+  poolclose: { pool: true, eye: [0.5, -0.7, 0.5], look: [0, 0, 0] },
 };
 
 async function capture(page, opts = { type: 'jpeg', quality: 88 }) {
@@ -119,7 +123,10 @@ try {
         if (!v) throw new Error(`unknown view ${name}`);
         await page.evaluate((view) => {
           const dw = window.__dw;
-          if (view.mark) {
+          if (view.pool) {
+            const c = dw.gore().pool(0)?.center ?? [dw.zombies[0].x, dw.zombies[0].y];
+            dw.view = { follow: false, eye: view.eye.map((x, k) => x + (c[k] ?? 0)), look: view.look.map((x, k) => x + (c[k] ?? 0)) };
+          } else if (view.mark) {
             dw.view = { follow: false, eye: view.eye.map((x, k) => x + view.at[k]), look: view.look.map((x, k) => x + view.at[k]) };
           } else if (view.bone) {
             const B = dw.bodies(), m = B.zombies[0].bones[B.segments.indexOf(view.bone)].matrixWorld.elements;

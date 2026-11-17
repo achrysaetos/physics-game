@@ -1,22 +1,22 @@
 // A short, matted crop as fur shells: copies of the scalp pushed out along the normal and leaned
 // away from the crown, each cut to the cross-sections of thin strands that taper toward the tips.
-// The shells reuse the body's skinning and UVs, so they ride the head; blood painted on the
-// scalp shows between the strands.
+// The shells reuse the body's skinning and UVs, so they ride the head and read the zombie's blood
+// layer: blood on the scalp mats the strands over it dark and wet.
 import * as THREE from 'three';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
-import { attribute, texture, vec3, float, mix, smoothstep } from 'three/tsl';
+import { attribute, texture, uv, vec3, float, mix, smoothstep, normalView, positionView, abs, max, sRGBTransferEOTF } from 'three/tsl';
 
-const SHELLS = 6;
-const LENGTH = 0.008;
+const SHELLS = 7;
+const LENGTH = 0.009;
 const LEAN = 0.009;
 // Strands per meter across the scalp.
-const DENSITY = 900;
+const DENSITY = 1100;
 const CELLS = 64;
 
 // A tiling strand map: R, the distance to the nearest strand in a jittered grid of CELLS^2
 // strands, in cell widths; G and B, smooth tiling noise at two coarser scales for clumping
-// and tone. Sampled by texture instead of evaluated per fragment, which costs software
-// renderers dearly with six shells on twenty heads.
+// and tone; A, a random shade for the nearest strand. Sampled by texture instead of evaluated
+// per fragment, which costs software renderers dearly with seven shells on twenty heads.
 function strandTexture() {
   const N = 256, px = new Uint8Array(4 * N * N);
   let seed = 7;
@@ -29,20 +29,21 @@ function strandTexture() {
     const sx = tx * tx * (3 - 2 * tx), sy = ty * ty * (3 - 2 * ty);
     return (at(x0, y0) * (1 - sx) + at(x0 + 1, y0) * sx) * (1 - sy) + (at(x0, y0 + 1) * (1 - sx) + at(x0 + 1, y0 + 1) * sx) * sy;
   };
-  const clump = lattice(8), tone = lattice(3);
+  const clump = lattice(8), tone = lattice(3), shade = Array.from({ length: CELLS * CELLS }, () => Math.round(255 * rnd()));
   for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
     const cx = (x + 0.5) / N * CELLS, cy = (y + 0.5) / N * CELLS;
-    let best = 9;
+    let best = 9, id = 0;
     for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
       const gx = ((Math.floor(cx) + i) % CELLS + CELLS) % CELLS, gy = ((Math.floor(cy) + j) % CELLS + CELLS) % CELLS;
       const [p, q] = pts[gy * CELLS + gx];
-      best = Math.min(best, Math.hypot(cx - (p + Math.floor(cx) + i - gx), cy - (q + Math.floor(cy) + j - gy)));
+      const d = Math.hypot(cx - (p + Math.floor(cx) + i - gx), cy - (q + Math.floor(cy) + j - gy));
+      if (d < best) { best = d; id = gy * CELLS + gx; }
     }
     const o = 4 * (y * N + x);
     px[o] = Math.min(255, Math.round(255 * best));
     px[o + 1] = Math.round(255 * smoothNoise(clump, 8, x / N, y / N));
     px[o + 2] = Math.round(255 * smoothNoise(tone, 3, x / N, y / N));
-    px[o + 3] = 255;
+    px[o + 3] = shade[id];
   }
   const t = new THREE.DataTexture(px, N, N);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
@@ -121,20 +122,32 @@ export function hairGeometry(asset, fitted) {
   return g;
 }
 
-export function hairMaterial() {
+// The hair of one zombie, reading that zombie's blood layer.
+export function hairMaterial(bloodLayer) {
   const m = new MeshStandardNodeMaterial();
   strands ??= strandTexture();
   const su = attribute('strandUv', 'vec2'), f = attribute('shell', 'float'), cover = attribute('cover', 'float');
-  // Strands about a millimeter apart; each cross-section shrinks toward the tip, and sparse
-  // cover leaves fewer, shorter strands.
+  // Strands about a millimeter apart; each cross-section shrinks toward the tip. Toward the
+  // hairline cover falls and the strands grow sparser and shorter, so the crop thins into the
+  // skin instead of ending in a cap's rim; seen edge-on, the outer shells thin too, so the
+  // silhouette is a fringe of tips rather than stacked sheets.
   const map = texture(strands, su);
   const cell = map.r.mul(1.4), clump = map.g;
-  const reach = cover.mul(clump.mul(0.6).add(0.55));
-  const radius = mix(float(0.55), float(0.12), f).mul(smoothstep(f.sub(0.15), f.add(0.15), reach));
+  const thick = smoothstep(float(0.15), float(0.75), cover);
+  const reach = cover.mul(cover).mul(clump.mul(0.6).add(0.55)).add(map.a.mul(0.25).mul(thick));
+  const facing = abs(normalView.dot(positionView.normalize().negate()));
+  const edgeOn = mix(float(1), smoothstep(float(0.05), float(0.45), facing), f);
+  const radius = mix(float(0.55), float(0.12), f).mul(smoothstep(f.sub(0.15), f.add(0.15), reach)).mul(mix(float(0.55), float(1), thick)).mul(edgeOn);
   m.opacityNode = smoothstep(radius, radius.mul(0.7), cell);
   m.alphaTest = 0.5;
-  const tone = texture(strands, su.mul(0.37)).b;
-  m.colorNode = mix(vec3(0.018, 0.014, 0.011), mix(vec3(0.045, 0.036, 0.028), vec3(0.075, 0.066, 0.058), tone), f);
-  m.roughness = 0.75;
+  // Each strand its own shade of dark brown going gray, lighter toward the tip.
+  const tone = texture(strands, su.mul(0.37)).b, shade = map.a;
+  const hair = mix(vec3(0.016, 0.013, 0.011), mix(vec3(0.05, 0.04, 0.032), vec3(0.09, 0.082, 0.074), tone), f.mul(0.7).add(shade.mul(0.5)).min(1));
+  // Blood on the scalp wets the strands over it: dark red and glossy, clotting toward black.
+  const layer = texture(bloodLayer, uv());
+  const soaked = smoothstep(float(0.05), float(0.6), layer.a);
+  const blood = sRGBTransferEOTF(layer.rgb.div(max(layer.a, float(1e-4)))).mul(0.55);
+  m.colorNode = mix(hair, blood, soaked.mul(0.85));
+  m.roughnessNode = mix(mix(float(0.62), float(0.5), shade), float(0.25), soaked);
   return m;
 }

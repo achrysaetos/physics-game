@@ -4,7 +4,7 @@
 // lowest level always casts the shadow: in SHADOW_LAYER it is seen only by the sun's camera.
 import * as THREE from 'three';
 import { bodyGeometry } from './body.js';
-import { hairGeometry, hairMaterial } from './hair.js';
+import { hairGeometry } from './hair.js';
 
 const ZOMBIE_GROUP = 1;
 // Distance in meters at which each detail level takes over: full, then the asset's lods in order.
@@ -39,7 +39,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     return g.setIndex(new THREE.BufferAttribute(index, 1));
   })];
   const lowest = geometries.length - 1;
-  const hairGeom = hairGeometry(asset, fit), hairMat = hairMaterial();
+  const hairGeom = hairGeometry(asset, fit);
   const bodySegments = [];
 
   const zombies = [];
@@ -52,6 +52,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
       bones.push(bone);
       boneGeom[b] = firstGeom.get(boneBodyIds[z * nb + b]) ?? -1;
     }
+    for (const h of fit.helpers) boneGeom[h.bone] = -1;
     const skeleton = new THREE.Skeleton(bones, fit.boneInverses.map((m) => m.clone()));
     const segs = new Map();
     for (let b = 0; b < nb; b++) segs.set(boneBodyIds[z * nb + b], [...(segs.get(boneBodyIds[z * nb + b]) ?? []), b]);
@@ -68,7 +69,8 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
       return m;
     });
     meshes[lowest].layers.set(SHADOW_LAYER);
-    const hair = new THREE.SkinnedMesh(hairGeom, hairMat);
+    // Its material comes with the zombie's blood layer (src/wounds.js).
+    const hair = new THREE.SkinnedMesh(hairGeom);
     hair.bind(skeleton, new THREE.Matrix4());
     hair.frustumCulled = false;
     hair.receiveShadow = true;
@@ -77,6 +79,23 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
   }
 
   const _q = new THREE.Quaternion(), _p = new THREE.Vector3(), _s = new THREE.Vector3(1, 1, 1);
+  // A helper's skinning matrix: the two segments' rotations halved, and their shared joint where
+  // the two carry it on average. Its inverse bind matrix is the identity.
+  const _ka = new THREE.Matrix4(), _kb = new THREE.Matrix4(), _qa = new THREE.Quaternion(), _qb = new THREE.Quaternion();
+  const _ja = new THREE.Vector3(), _jb = new THREE.Vector3();
+  function helperMatrix(z, h) {
+    const inv = fit.boneInverses;
+    _ka.multiplyMatrices(z.bones[h.parent].matrixWorld, inv[h.parent]);
+    _kb.multiplyMatrices(z.bones[h.child].matrixWorld, inv[h.child]);
+    _qa.setFromRotationMatrix(_ka);
+    _qb.setFromRotationMatrix(_kb);
+    _qa.slerp(_qb, 0.5);
+    _ja.copy(h.joint).applyMatrix4(_ka);
+    _jb.copy(h.joint).applyMatrix4(_kb);
+    const m = z.bones[h.bone].matrixWorld.makeRotationFromQuaternion(_qa);
+    _ja.add(_jb).multiplyScalar(0.5).sub(_jb.copy(h.joint).applyMatrix4(m));
+    m.setPosition(_ja);
+  }
   const stats = { updateMs: 0 };
   const frustum = new THREE.Frustum(), _sphere = new THREE.Sphere(new THREE.Vector3(), 1.2);
   return {
@@ -106,6 +125,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
           _q.set(pose[o + 4], pose[o + 5], pose[o + 6], pose[o + 3]);
           z.bones[b].matrixWorld.compose(_p, _q, _s);
         }
+        for (const h of fit.helpers) helperMatrix(z, h);
         _sphere.center.setFromMatrixPosition(z.bones[0].matrixWorld);
         const d = _sphere.center.distanceTo(camera.position);
         let level = 0;

@@ -135,21 +135,61 @@ function boneFrame(from, to, roll, parentFrame) {
   return new THREE.Matrix4().makeBasis(u, w, axis);
 }
 
+// The body asset, with the shoulders' fitted weights (scripts/fit-shoulders.mjs) over the
+// modelled ones: skinIndex and skinWeight skin the mesh, heaviest bone first, and fitIndex and
+// fitWeight shape the bind pose from MakeHuman's.
 export async function loadBodyAsset(base) {
-  const [meta, bin] = await Promise.all([
+  const [meta, bin, shoulders] = await Promise.all([
     fetch(new URL('body.json', base)).then((r) => r.json()),
     fetch(new URL('body.bin', base)).then((r) => r.arrayBuffer()),
+    fetch(new URL('shoulders.json', base)).then((r) => (r.ok ? r.json() : null)),
   ]);
   const n = meta.vertices, t = meta.triangles;
   let o = 0;
   const take = (Type, count) => { const a = new Type(bin, o, count); o += count * Type.BYTES_PER_ELEMENT; return a; };
-  return {
+  const asset = {
     meta,
     position: take(Float32Array, 3 * n), normal: take(Float32Array, 3 * n), uv: take(Float32Array, 2 * n),
-    skinIndex: take(Uint8Array, 4 * n), skinWeight: take(Uint8Array, 4 * n), cloth: take(Uint8Array, n), hair: take(Uint8Array, n),
+    fitIndex: take(Uint8Array, 4 * n), fitWeight: take(Uint8Array, 4 * n), cloth: take(Uint8Array, n), hair: take(Uint8Array, n),
     index: (o += (4 - ((2 * n) % 4)) % 4, take(Uint32Array, 3 * t)),
     lods: meta.lodTriangles.map((n) => take(Uint32Array, 3 * n)),
+    helpers: shoulders?.helpers ?? [],
   };
+  asset.skinIndex = Uint8Array.from(asset.fitIndex);
+  asset.skinWeight = Uint8Array.from(asset.fitWeight);
+  jawToHead(asset);
+  for (const [v, ...iw] of shoulders?.weights ?? []) {
+    const order = [0, 1, 2, 3].sort((a, b) => iw[2 * b + 1] - iw[2 * a + 1]);
+    order.forEach((j, k) => {
+      asset.skinIndex[4 * v + k] = iw[2 * j];
+      asset.skinWeight[4 * v + k] = iw[2 * j + 1];
+    });
+  }
+  return asset;
+}
+
+// The modelled weights give skin to the nearest bone line, and the chest's line ends at the neck
+// joint just behind the chin, so the mouth and jaw went with the chest and folded through the
+// throat when the head bowed. The head takes all the skin above the line from the chin's
+// underside to the base of the skull, blending into the chest over the 5 cm of neck below it.
+function jawToHead(asset) {
+  const J = asset.meta.joints, segs = asset.meta.segments.map((s) => s.name);
+  const head = segs.indexOf('head'), chest = segs.indexOf('torso'), P = asset.position;
+  const back = J.neck[0] - 0.05, slope = (J.head[2] - J.jaw[2]) / (back - J.jaw[0]);
+  const I = asset.skinIndex, W = asset.skinWeight;
+  for (let v = 0; v < P.length / 3; v++) {
+    let h = 0, rest = 0;
+    for (let k = 0; k < 4; k++) {
+      if (I[4 * v + k] === head) h += W[4 * v + k];
+      else if (I[4 * v + k] !== chest) rest += W[4 * v + k];
+    }
+    if (rest || h === 255) continue;
+    const x = Math.min(1, Math.max(0, 1 + (P[3 * v + 2] - (J.jaw[2] + slope * (P[3 * v] - J.jaw[0]))) / 0.05));
+    const share = Math.round(255 * x * x * (3 - 2 * x));
+    if (share <= h) continue;
+    I.set(2 * share > 255 ? [head, chest, 0, 0] : [chest, head, 0, 0], 4 * v);
+    W.set(2 * share > 255 ? [share, 255 - share, 0, 0] : [255 - share, share, 0, 0], 4 * v);
+  }
 }
 
 // Fits the asset to the rest skeleton. Returns the bind-space geometry (MakeHuman's pose at the
@@ -196,9 +236,9 @@ export function fitBody(asset, rest) {
     p.fromArray(asset.position, 3 * i);
     nn.fromArray(asset.normal, 3 * i);
     for (let k = 0; k < 4; k++) {
-      const w = asset.skinWeight[4 * i + k] / 255;
+      const w = asset.fitWeight[4 * i + k] / 255;
       if (!w) continue;
-      const f = fit[asset.skinIndex[4 * i + k]];
+      const f = fit[asset.fitIndex[4 * i + k]];
       acc.addScaledVector(q.copy(p).applyMatrix4(f.P), w);
       accN.addScaledVector(q.copy(nn).applyMatrix3(f.normal), w);
     }
@@ -206,7 +246,21 @@ export function fitBody(asset, rest) {
     accN.normalize().toArray(normal, 3 * i);
   }
   const boneInverses = fit.map((f, k) => new THREE.Matrix4().copy(rest.get(boneBody[k]).geoms[0]).invert().multiply(f.A));
-  return { position, normal, boneBody, boneInverses, segments: segs.map((s) => s.name) };
+  // Where each segment's bone starts in bind space: the joint it turns about.
+  const joints = fit.map((f) => v3(f.seg.from).applyMatrix4(f.P));
+  // Helper bones follow the segments: each turns half way between two of them about the joint
+  // they share (src/zombies.js sets its matrix), and stands in for the second's body elsewhere.
+  const names = segs.map((s) => s.name);
+  const helpers = asset.helpers.map((h, k) => {
+    const [parent, child] = h.between.map((name) => names.indexOf(name));
+    return { bone: segs.length + k, parent, child, joint: joints[child].clone() };
+  });
+  for (const h of helpers) {
+    boneBody.push(boneBody[h.child]);
+    boneInverses.push(new THREE.Matrix4());
+    joints.push(h.joint);
+  }
+  return { position, normal, boneBody, boneInverses, joints, helpers, segments: [...names, ...asset.helpers.map((h) => h.name)] };
 }
 
 export function bodyGeometry(asset, fitted) {

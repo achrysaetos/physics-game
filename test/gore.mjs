@@ -224,46 +224,52 @@ try {
       return { drift: now.distanceTo(pred), decal: c.divideScalar(n).distanceTo(now) };
     };
     // Each joint's ring of vertices blended between a segment and its parent: skinned now, against
-    // where the two physics bodies, read straight from the physics pose, carry that ring from the
-    // rest pose (the mean of the child's and the parent's carry). Zero when the mesh moves with
-    // the bodies; a stale, misassigned or wrongly composed bone moves it by the body's travel.
+    // where its weights put it with every bone's matrix rebuilt from the physics pose. Zero when
+    // the mesh moves with the bodies; a stale, misassigned or wrongly composed bone moves it by
+    // the body's travel.
     const rest = dw.rest(), fit = dw.fit(), S = W.surface;
     const restGeom = fit.boneBody.map((b) => rest.get(b).geoms[0]);
     const parentSeg = fit.boneBody.map((b) => fit.boneBody.indexOf(rest.get(b).parent));
     const rings = fit.boneBody.map((_, k) => {
       const p = parentSeg[k];
-      if (p < 0) return null;
+      if (p < 0 || fit.helpers.some((h) => h.bone === k)) return null;
       const verts = [];
       for (let v = 0; v < S.nv; v++) {
         const w = [0, 1, 2, 3].map((j) => [S.skinIndex[4 * v + j], S.skinWeight[4 * v + j] / 255]).sort((a, b) => b[1] - a[1]);
         if (w[1][1] >= 0.3 && ((w[0][0] === k && w[1][0] === p) || (w[0][0] === p && w[1][0] === k))) verts.push(v);
       }
-      const c = W.wounds[0].bind.clone().set(0, 0, 0), v3 = c.clone(), m = restGeom[0].clone();
-      for (const v of verts) {
-        for (let j = 0; j < 4; j++) {
-          const wt = S.skinWeight[4 * v + j] / 255;
-          if (!wt) continue;
-          const b = S.skinIndex[4 * v + j];
-          m.multiplyMatrices(restGeom[b], fit.boneInverses[b]);
-          c.addScaledVector(v3.fromArray(S.pos, 3 * v).applyMatrix4(m), wt);
-        }
-      }
-      return { k, p, verts, rest: c.divideScalar(verts.length || 1) };
+      return { k, verts };
     }).filter((r) => r && r.verts.length);
     const geomNow = (z, k, out) => {
       const pose = dw.pose(), o = 7 * B.zombies[z].boneGeom[k];
       return out.compose({ x: pose[o], y: pose[o + 1], z: pose[o + 2] },
         { _w: pose[o + 3], _x: pose[o + 4], _y: pose[o + 5], _z: pose[o + 6] }, { x: 1, y: 1, z: 1 });
     };
+    // Where bone b's skinning matrix should be, from the physics pose alone; a shoulder helper's
+    // halves the turn between its two segments' and sits where the two carry their joint on average.
+    const Q = B.zombies[0].mesh.quaternion.constructor;
+    const skinNow = (z, b) => {
+      const h = fit.helpers.find((x) => x.bone === b);
+      if (!h) return geomNow(z, b, restGeom[0].clone()).multiply(fit.boneInverses[b]);
+      const ka = skinNow(z, h.parent), kb = skinNow(z, h.child);
+      const m = restGeom[0].clone().makeRotationFromQuaternion(new Q().setFromRotationMatrix(ka).slerp(new Q().setFromRotationMatrix(kb), 0.5));
+      const j = h.joint.clone().applyMatrix4(ka).add(h.joint.clone().applyMatrix4(kb)).multiplyScalar(0.5);
+      return m.setPosition(j.sub(h.joint.clone().applyMatrix4(m)));
+    };
     window.__jointError = (z) => {
       let worst = { err: 0, name: '' };
-      const m = restGeom[0].clone();
+      const K = new Map(), v = W.wounds[0].bind.clone(), q = v.clone();
+      const skin = (b) => K.get(b) ?? K.set(b, skinNow(z, b)).get(b);
       for (const r of rings) {
-        const c = r.rest.clone().set(0, 0, 0), v = c.clone();
-        for (const i of r.verts) c.add(B.vertex(z, i, v));
-        c.divideScalar(r.verts.length);
-        const carry = (k) => r.rest.clone().applyMatrix4(m.copy(restGeom[k]).invert().premultiply(geomNow(z, k, m.clone())));
-        const err = c.distanceTo(carry(r.k).add(carry(r.p)).multiplyScalar(0.5));
+        const c = v.clone().set(0, 0, 0), e = c.clone();
+        for (const i of r.verts) {
+          c.add(B.vertex(z, i, v));
+          for (let j = 0; j < 4; j++) {
+            const wt = S.skinWeight[4 * i + j] / 255;
+            if (wt) e.addScaledVector(q.fromArray(S.pos, 3 * i).applyMatrix4(skin(S.skinIndex[4 * i + j])), wt);
+          }
+        }
+        const err = c.distanceTo(e) / r.verts.length;
         if (err > worst.err) worst = { err, name: B.segments[r.k] };
       }
       return worst;
@@ -396,10 +402,16 @@ try {
       `three shotgun blasts dropped the pelvis to ${fmt(low)} m, turned the head ${fmt(neck, 0)} deg on the neck and moved a shoulder ${fmt(clav, 1)} cm on its clavicle; worst joint ring ${fmt(100 * worst.err, 1)} cm from where its two bodies carry it (${worst.name}) over 2.5 s (need < 2 cm, neck > 5 deg, clavicle > 0.5 cm)`);
   }
   {
-    // Twenty seconds more on the ground: a pool has spread out from under the body in lobes and
-    // shows from above as a red area of about the size the pool says it is.
-    for (let k = 0; k < 20; k++) await film(1000);
+    // Twenty seconds more on the ground: a pool has spread out from under the body as a thin film
+    // fed by the blood the core says it lost, still growing but more slowly, in a shape set by the
+    // body and the floor rather than a disc, and shows from above as a red area of about its size.
+    const grow = [];
+    for (let k = 1; k <= 20; k++) {
+      await film(1000);
+      if (k === 5 || k === 10 || k === 20) grow.push(await page.evaluate(() => window.__dw.gore().pool(0)?.area ?? 0));
+    }
     const pool = await page.evaluate(() => window.__dw.gore().pool(0));
+    const lost = await page.evaluate(() => window.__dw.zombies[0].blood * 5);
     let red = 0;
     if (pool) {
       await page.evaluate((c) => { window.__dw.view = { follow: false, eye: [c[0], c[1] + 0.01, 2.5], look: [c[0], c[1], 0] }; }, pool.center);
@@ -422,8 +434,33 @@ try {
       }, shot.toString('base64'));
       await page.evaluate(() => { window.__dw.view = null; });
     }
-    check('blood pools under the body', pool && pool.lobes >= 4 && pool.area > 0.05 && red > 0.5 * pool.area,
-      pool ? `pool of ${fmt(pool.area, 3)} m2 in ${pool.lobes} lobes after ${fmt(pool.age, 0)} s; ${fmt(red, 3)} m2 of red seen from above, body included (need >= 4 lobes, > 0.05 m2, red > half the pool)` : 'no pool');
+    const filmMm = pool ? (1000 * pool.volume) / Math.max(pool.area, 1e-6) : 0;
+    // The edge's speed, from the radius of a disc of the same area.
+    const radius = grow.map((a) => Math.sqrt(a / Math.PI)), early = (radius[1] - radius[0]) / 5, late = (radius[2] - radius[1]) / 10;
+    check('blood pools under the body', pool && pool.area > 0.05 && filmMm > 0.5 && filmMm < 4 && late > 0 && late < early && pool.fill < 0.7 && red > 0.5 * pool.area,
+      pool ? `pool of ${fmt(pool.area, 3)} m2 holding ${fmt(1000 * pool.volume, 2)} L after ${fmt(pool.age, 0)} s (the core reports ${fmt(lost, 2)} L lost from 5 L, ${fmt(1000 * pool.drained, 2)} L drained from the wounds after death), a ${fmt(filmMm, 1)} mm film; its edge moved ${fmt(1000 * early, 1)} mm/s over 5-10 s and ${fmt(1000 * late, 1)} mm/s over 10-20 s; covers ${fmt(100 * pool.fill, 0)}% of the disc out to its farthest edge; ${fmt(red, 3)} m2 of red seen from above, body included (need > 0.05 m2, film 0.5-4 mm, edge still moving but slower, < 70% of the disc, red > half the pool)` : 'no pool');
+    // Skin and cloth lying in the pool, the hands among them, have taken up its blood. The blood
+    // layers draw one zombie's queued stains a frame, and the software renderer gives two frames
+    // a second, so the stopped clock is left to run a few seconds of frames first.
+    await page.waitForTimeout(12000);
+    const wet = await page.evaluate(async () => {
+      const W = window.__dw.wounds(), S = W.surface, B = window.__dw.bodies(), g = window.__dw.gore();
+      const hands = B.segments.flatMap((n, k) => (n.startsWith('hand_') ? [k] : []));
+      const v3 = B.zombies[0].mesh.position.clone();
+      const out = { touching: 0, stained: 0, hands: 0, handsStained: 0, floorHands: W.stats.floorHands, dry: [] };
+      for (let v = 0; v < S.nv && out.touching < 120; v += 7) {
+        B.vertex(0, v, v3);
+        if (v3.z > 0.02 || g.poolDepth(v3.x, v3.y) < 0.0003) continue;
+        const a = await window.__alphaAt(0, [S.uv[2 * v], S.uv[2 * v + 1]]), hand = hands.includes(S.skinIndex[4 * v]);
+        out.touching++;
+        if (a > 0.3) out.stained++;
+        else if (out.dry.length < 4) out.dry.push(`${B.segments[S.skinIndex[4 * v]]} at ${(100 * v3.z).toFixed(1)} cm in ${(1000 * g.poolDepth(v3.x, v3.y)).toFixed(1)} mm`);
+        if (hand) { out.hands++; if (a > 0.3) out.handsStained++; }
+      }
+      return out;
+    });
+    check('what lies in the pool takes up its blood', wet.touching >= 5 && wet.stained >= 0.8 * wet.touching && wet.floorHands > 0,
+      `${wet.stained} of ${wet.touching} sampled body points lying in the pool stained at alpha > 0.3 (${wet.handsStained} of ${wet.hands} on the hands); hands were stained by the floor ${wet.floorHands} times${wet.dry.length ? `; unstained: ${wet.dry.join(', ')}` : ''} (need >= 5 points, 80% stained, hands stained by the floor)`);
     // A fresh pistol hit on a zombie standing clear of the pool: what its spray leaves.
     await page.evaluate(() => { window.__dw.respawn(4, -2, Math.PI, 1); });
     await film(800);
