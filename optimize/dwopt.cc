@@ -2100,7 +2100,7 @@ int dragCmd(const std::string& startsPath, double seconds) {
   const std::vector<Start> starts = readStarts(startsPath);
   Zombie& z = zombies[0];
   int tried = 0, moved = 0, prone = 0;
-  double total = 0, onFront = 0;
+  double total = 0, onFront = 0, offEnd = 0;
   for (const Start& st : starts) {
     dw_respawn(0, 0, 0, 0);
     loadStart(d, st);
@@ -2137,14 +2137,17 @@ int dragCmd(const std::string& startsPath, double seconds) {
       onFront += faceDown(z) * kDt / seconds;
       if (z.down != Down::Drag) enterDown(z, Down::Drag), z.downFor = 1e9;
     }
+    const double* T = d->xmat + 9 * z.torso;
+    offEnd += std::fabs(std::remainder(std::atan2(player[1] - z.com[1], player[0] - z.com[0]) - std::atan2(T[5], T[2]), 2 * mjPI)) * 180 / mjPI;
     const double gain = start - std::hypot(player[0] - z.com[0], player[1] - z.com[1]);
     total += gain;
     moved += gain >= 0.3;
     if (std::getenv("DW_VERBOSE")) std::printf("%s: %.2f m closer, facing %.2f\n", st.tag.c_str(), gain, facing(z));
   }
   if (std::getenv("DW_FRAMES")) return 0;
-  std::printf("dragged: %d/%d got >= 0.3 m closer in %.0f s, mean %.1f cm/s, face down %.0f%% of the time\n", moved, tried, seconds,
-              100 * total / std::max(1, tried) / seconds, 100 * onFront / std::max(1, tried));
+  std::printf("dragged: %d/%d got >= 0.3 m closer in %.0f s, mean %.1f cm/s, face down %.0f%% of the time, ends %.0f deg off the player\n",
+              moved, tried, seconds, 100 * total / std::max(1, tried) / seconds, 100 * onFront / std::max(1, tried),
+              offEnd / std::max(1, tried));
   return 0;
 }
 

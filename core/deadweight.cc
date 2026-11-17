@@ -2524,8 +2524,12 @@ bool trackStep(Zombie& z, Muscle cmd[kActCount]) {
   return true;
 }
 
+// A rise whose hips are not yet off the floor as far as a crawl this long into it is not going to
+// stand: it gives that one up rather than heave for the full kTrackGiveUp.
+constexpr double kTrackClearT = 4, kTrackClearHips = 0.4;
 void stageTrack(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActCount]) {
-  if (!trackStep(z, cmd) || z.stageT > tune[kTrackGiveUp]) z.stageT = 1e9;  // gives the attempt up
+  const bool hopeless = z.stageT > kTrackClearT && z.risePeak < kTrackClearHips;
+  if (!trackStep(z, cmd) || z.stageT > tune[kTrackGiveUp] || hopeless) z.stageT = 1e9;  // gives the attempt up
   for (int a = 0; a < kActCount; a++) tau[a] = 0;
 }
 
@@ -2991,7 +2995,7 @@ constexpr DownSpec kDownSpecs[kDownCount] = {
 // and comes back slower in step, so it drags for shorter spells but its rests stay short.
 constexpr double kTired = 0.12, kRecover = 0.08, kGetUpSpend = 0.04, kWind = 0.25;
 constexpr double kFirstStrain = 5;  // s down before a badly hurt body first tries to push itself up
-constexpr double kNear = 1.2;  // m to the player within which it reaches out rather than drags
+constexpr double kNear = 1.2;  // m to the player within which it reaches out rather than drags, unless it faces the player
 
 double uniform(Zombie& z) {
   z.noise ^= z.noise << 13;
@@ -3096,8 +3100,9 @@ void chooseDown(Zombie& z, const Sense& s) {
   // Getting to the player is what it wants; fresh pain doubles it up first, and arms too weak to
   // drag it leave it straining or lying on its side.
   double w[kDownCount] = {0};
-  // Face down it does not curl up: that buries its arms under it, out of reach of anything.
-  w[(int)Down::Curl] = faceDown(z) ? 0 : 2 * pain * pain;
+  // Face down it does not curl up: that buries its arms under it, out of reach of anything. Nor
+  // does it without the pain to double it up.
+  w[(int)Down::Curl] = faceDown(z) || pain < 0.2 ? 0 : 2 * pain * pain;
   // It tries to push itself up once or twice, each time later than the last, rested for it, and
   // from its front or its back: lying on its side, a push-up only props it on one arm.
   w[(int)Down::Strain] = z.strains < 3 && z.t >= std::fmax(z.riseAfter, kFirstStrain) && z.energy >= kTired + kWind * stamina(z) &&
@@ -3106,7 +3111,11 @@ void chooseDown(Zombie& z, const Sense& s) {
                              : 0;
   // Now and then it reaches out for the player rather than dragging on.
   w[(int)Down::Reach] = !armsWork || z.t < z.reachAfter ? 0 : s.dist < kNear ? 1 : s.dist < 6 ? 0.6 : 0;
-  w[(int)Down::Drag] = armsWork && s.dist >= kNear ? 1 : 0;
+  // Close by it drags only toward a player ahead of it: a stroke off to one side at arm's length
+  // carries it past.
+  const double* T = d->xmat + 9 * z.torso;
+  const double ahead = std::remainder(std::atan2(player[1] - z.com[1], player[0] - z.com[0]) - std::atan2(T[5], T[2]), 2 * mjPI);
+  w[(int)Down::Drag] = armsWork && (s.dist >= kNear || std::fabs(ahead) < 0.6) ? 1 : 0;
   w[(int)Down::Side] = !armsWork && std::fabs(facing(z)) > 0.4 ? 0.5 : 0;
   w[(int)Down::Rest] = armsWork ? 0 : 1;
   double total = 0;
