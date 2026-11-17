@@ -46,7 +46,8 @@ async function world() {
 
 function label(core) {
   const z = core.zombie(0), s = core.zombieState();
-  if (z.brain === 'Fallen') return `Fallen:${DOWN[s[SF.down]]}`;
+  // Not yet face down, the drag rolls over onto its front first (downDrag in the core).
+  if (z.brain === 'Fallen') return `Fallen:${DOWN[s[SF.down]]}${DOWN[s[SF.down]] === 'Drag' && s[SF.facing] > -0.2 ? '(roll)' : ''}`;
   if (z.brain === 'GettingUp') return `GettingUp:${STAGES[s[SF.stage]]}`;
   return z.brain;
 }
@@ -86,7 +87,7 @@ async function scenarios() {
     core.step(steps(walk));
     core.shoot(...aim(core, body), SHOTGUN_IMPULSE);
     const tr = newTrace(`shotgun ${seed}`);
-    record(core, tr, steps(14));
+    record(core, tr, steps(20));
     out.push(tr);
   }
   for (let seed = 1; seed <= lightSeeds; seed++) {

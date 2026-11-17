@@ -430,6 +430,11 @@ struct Gait {
 
 constexpr int kWbcContacts = 14, kWbcEdges = 4;  // whole-body QP: floor contacts, friction pyramid edges
 
+// One muscle's command for this step: PD toward target plus a feedforward torque (N*m).
+struct Muscle {
+  double target, kp, kd, ff;
+};
+
 struct Zombie {
   int torso, pelvis, foot[2], shin[2], shoulder[2], hand[2];
   int site[kSites];  // body id of each kBodyLimbs entry
@@ -495,11 +500,9 @@ struct Zombie {
   double refGoal[2];  // COM goal over the floor, eased toward where the reference puts it
   int refHold;      // steps left on which the last solve's torques are held instead of solving again
   bool refWaiting;  // the reference waited on the last solve
-};
-
-// One muscle's command for this step: PD toward target plus a feedforward torque (N*m).
-struct Muscle {
-  double target, kp, kd, ff;
+  Muscle sent[kActCount];     // the command the muscles last got
+  double sentRate[kActCount][2];  // how fast its target and its feedforward torque are changing
+  bool smoothing;   // the floor's commands go through smoothDrive
 };
 
 // What the brain sees of its own body, in world frame unless named otherwise.
@@ -1114,9 +1117,12 @@ void rollOver(Zombie& z, Muscle cmd[kActCount]) {
   const int low = z.rollSide, high = 1 - low;
   const double across = low == 1 ? 1 : -1;
   // The far knee comes up with its foot planted, then drops across the body and the foot pushes;
-  // the far arm reaches up and over to the floor past the near shoulder and pulls.
-  const bool pull = std::fmod(z.t, tune[kRollPeriod]) > 0.4 * tune[kRollPeriod];
-  const double reach[3] = {pull ? 0.15 : 0.45, across * (pull ? 0.1 : 0.35), -0.05};
+  // the far arm reaches up and over to the floor past the near shoulder and pulls. It swings from
+  // one to the other and back once an attempt, rather than switching: switched, the arm and leg
+  // snapped across at every switch.
+  const double pull = 0.5 - 0.5 * std::cos(2 * mjPI * (std::fmod(z.t, tune[kRollPeriod]) / tune[kRollPeriod] - 0.2));
+  const auto mix = [pull](double reaching, double pulling) { return reaching + pull * (pulling - reaching); };
+  const double reach[3] = {mix(0.45, 0.15), across * mix(0.35, 0.1), -0.05};
   double local[3];
   fromShoulder(z, high, reach, local);
   armIK(z, high, local);
@@ -1127,9 +1133,9 @@ void rollOver(Zombie& z, Muscle cmd[kActCount]) {
   armIK(z, low, local);
   holdArm(z, low, 1, cmd);
   const int o = high * kLegStride;
-  cmd[kHipYR + o].target = pull ? -tune[kRollHipY2] : -tune[kRollHipY];
-  cmd[kHipXR + o].target = pull ? tune[kRollHipX] : 0;
-  cmd[kHipZR + o].target = pull ? tune[kRollHipZ] : 0;
+  cmd[kHipYR + o].target = -mix(tune[kRollHipY], tune[kRollHipY2]);
+  cmd[kHipXR + o].target = mix(0, tune[kRollHipX]);
+  cmd[kHipZR + o].target = mix(0, tune[kRollHipZ]);
   cmd[kKneeR + o].target = -tune[kRollKnee];
   cmd[kAbdZ].target = -across * 0.6;
   cmd[kNeckZ].target = -across * 0.8;
@@ -3325,12 +3331,16 @@ void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
     const double share = tune[kDragReach];
     const bool reaching = ph < share;
     const double v = reaching ? ph / share : (ph - share) / (1 - share);
+    // Each stroke eases in and out (a minimum-jerk profile) and the forces swell and fade over it,
+    // as a person's do: linear strokes turned back at once and forces switched on and off jerked
+    // the limbs at every turn. The force's peak is pi / 2 of its share so a stroke pushes as much.
+    const double ease = v * v * v * (10 - 15 * v + 6 * v * v), swell = 0.5 * mjPI * std::sin(mjPI * v);
     // Elbow from beside the ribs to well ahead of the shoulder and back; the hand lies ahead of it.
     const double span = tune[kDragAhead] + tune[kDragBehind];
-    const double fwd = reaching ? -tune[kDragBehind] + span * v : tune[kDragAhead] - span * v;
+    const double fwd = reaching ? -tune[kDragBehind] + span * ease : tune[kDragAhead] - span * ease;
     double elbow[3], hand[3], local[3], elbowLocal[3];
     offset(sh, yaw, fwd, out * 0.12, 0, elbow);
-    elbow[2] = reaching ? 0.04 + 0.08 * std::sin(mjPI * v) : 0.0;
+    elbow[2] = reaching ? 0.12 * std::sin(mjPI * v) : 0.0;
     offset(elbow, yaw, tune[kDragHand], -out * 0.05, 0, hand);
     torsoLocal(z, hand, local);
     torsoLocal(z, elbow, elbowLocal);
@@ -3342,21 +3352,21 @@ void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
       // Press the forearm down to grip, and drag it back.
       const double* fore = d->xpos + 3 * z.hand[side];
       double F[3];
-      mju_scl3(F, back, tune[kDragPull] * z.mass * kGravity);
-      F[2] = -tune[kDragPress] * z.mass * kGravity;
+      mju_scl3(F, back, swell * tune[kDragPull] * z.mass * kGravity);
+      F[2] = -swell * tune[kDragPress] * z.mass * kGravity;
       for (int a : kArmActs[side]) cmd[a].ff += pushTorque(z, a, fore, F);
     }
     const int leg = 1 - side;
     if (!legs) continue;
     // Knee up and out while this arm reaches, shoving back against the floor while it pulls.
-    const double draw = reaching ? v : 1 - v;
+    const double draw = reaching ? ease : 1 - ease;
     legPose(leg, tune[kDragHipX] * draw, -tune[kDragHipY] * draw, -tune[kDragKnee] * draw, 0.4, cmd);
     const int o = leg * kLegStride;
     cmd[kHipZR + o].target = tune[kDragHipZ] * draw;
     if (!reaching) {
       double F[3];
-      mju_scl3(F, back, tune[kDragShove] * z.mass * kGravity);
-      F[2] = -tune[kDragKneePress] * z.mass * kGravity;
+      mju_scl3(F, back, swell * tune[kDragShove] * z.mass * kGravity);
+      F[2] = -swell * tune[kDragKneePress] * z.mass * kGravity;
       const double* knee = d->xanchor + 3 * z.jnt[kKneeR + o];
       for (int a = kHipXR + o; a <= kHipYR + o; a++) cmd[a].ff += pushTorque(z, a, knee, F);
     }
@@ -3389,6 +3399,40 @@ void downAgonal(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
 double toneFor(const Zombie& z, int a) {
   if (z.brain != Brain::Fallen || z.down != Down::Agonal || (a != kAbdY && a != kNeckY && a != kNeckX && a != kNeckZ && a != kClavXR && a != kClavXL)) return z.tone;
   return std::fmax(z.tone, 0.8);
+}
+
+// A person on the floor moves smoothly, below about 3 Hz. The floor activities' commands step:
+// one activity hands over to the next, a roll alternates push and pull, a slack body firms up. So
+// they reach the muscles through a critically damped lag at kDriveHz on each target and
+// feedforward torque, and a first-order one on the stiffness, picking up from where each joint is
+// and what the muscles last got. The agonal gasps are left out: they are abrupt.
+constexpr double kDriveHz = 2.5;
+void smoothDrive(Zombie& z, bool on, Muscle cmd[kActCount]) {
+  if (on && !z.smoothing) {
+    for (int a = 0; a < kActCount; a++) {
+      z.sent[a].target = jointPos(z, a);
+      z.sentRate[a][0] = d->qvel[z.jd[a]];
+      z.sentRate[a][1] = 0;
+    }
+  }
+  z.smoothing = on;
+  if (on) {
+    const double w = 2 * mjPI * kDriveHz, dt = m->opt.timestep;
+    for (int a = 0; a < kActCount; a++) {
+      Muscle& y = z.sent[a];
+      double* rate = z.sentRate[a];
+      rate[0] += (w * w * (cmd[a].target - y.target) - 2 * w * rate[0]) * dt;
+      rate[1] += (w * w * (cmd[a].ff - y.ff) - 2 * w * rate[1]) * dt;
+      y.target += rate[0] * dt;
+      y.ff += rate[1] * dt;
+      y.kp += (cmd[a].kp - y.kp) * w * dt;
+      y.kd += (cmd[a].kd - y.kd) * w * dt;
+    }
+  }
+  for (int a = 0; a < kActCount; a++) {
+    if (on) cmd[a] = z.sent[a];
+    else z.sent[a] = cmd[a];
+  }
 }
 
 using DownFn = void (*)(Zombie&, const Sense&, Muscle*, double*);
@@ -3534,6 +3578,7 @@ void control(Zombie& z) {
       z.tone = agonal(z, cmd);
       break;
   }
+  smoothDrive(z, z.brain == Brain::Fallen && z.down != Down::Agonal, cmd);
 
   for (int a = 0; a < kActCount; a++) {
     const double scale = toneFor(z, a) * z.strength[a];
