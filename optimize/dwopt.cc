@@ -1783,8 +1783,39 @@ int legshotCmd() {
   return 0;
 }
 
+// A knockdown that leaves the body whole: one pistol round to a limb in a third of the seeds, then a
+// hard shove (a body check) from any side. Mirrors lightPlan() in test/getup.mjs.
+struct LightPlan {
+  const char* limb;  // nullptr: no round
+  double shoveAngle, shoveImpulse;
+};
+
+template <class Rnd>
+LightPlan lightPlan(Rnd& rnd) {
+  static const char* const kLimbs[] = {"thigh_right", "thigh_left", "upper_arm_right", "upper_arm_left", "shin_right", "shin_left"};
+  LightPlan p;
+  p.limb = rnd() < 1.0 / 3 ? kLimbs[(int)(rnd() * 6)] : nullptr;
+  p.shoveAngle = rnd() * 2 * mjPI;
+  p.shoveImpulse = 70 + 30 * rnd();
+  return p;
+}
+
+void lightKnock(const LightPlan& p) {
+  if (p.limb) {
+    shootAt((std::string("z0_") + p.limb).c_str(), 2.88);
+    dw_step(40);
+  }
+  const Zombie& z = zombies[0];
+  const double zx = d->xpos[3 * z.torso], zy = d->xpos[3 * z.torso + 1];
+  dw_set_player(zx + std::cos(p.shoveAngle), zy + std::sin(p.shoveAngle), p.shoveAngle + mjPI);
+  dw_shove(p.shoveImpulse, 1.6);
+  dw_set_player(0, 0, 0);
+}
+
 // test/getup.mjs knockdown(): seconds from the fall until it stood, for seeds first..first+n-1.
-int knockdownCmd(int first, int n) {
+// With `light`, test/getup.mjs lightKnockdown() instead: an unhurt or barely hurt body bowled over
+// by a hard shove, sometimes after one pistol round to a limb.
+int knockdownCmd(int first, int n, bool light = false) {
   initWorld(1);
   int stood = 0, fell = 0;
   for (int seed = first; seed < first + n; seed++) {
@@ -1795,7 +1826,13 @@ int knockdownCmd(int first, int n) {
     dw_set_player(0, 0, 0);
     dw_respawn(0, r * std::cos(ang), r * std::sin(ang), ang + mjPI);
     dw_step((int)std::lround(walk / 0.005));
-    shootAt((std::string("z0_") + body).c_str(), kShotgun);
+    if (light) {
+      const LightPlan lp = lightPlan(rnd);
+      body = lp.limb ? lp.limb : "shove";
+      lightKnock(lp);
+    } else {
+      shootAt((std::string("z0_") + body).c_str(), kShotgun);
+    }
     const Zombie& z = zombies[0];
     double fellAt = -1, stoodAt = -1, peak = 0, hips = 0;
     int stage = -1;
@@ -1829,6 +1866,54 @@ int knockdownCmd(int first, int n) {
                 stoodAt > 0 ? (std::to_string(stoodAt - fellAt) + " s").c_str() : "did not stand", peak, hips, stage, log.c_str());
   }
   std::printf("stood within 12 s: %d/%d\n", stood, fell);
+  return 0;
+}
+
+const char* const kBrainNames[] = {"Walk", "Fallen", "GettingUp", "Crawl", "Dead"};
+const char* const kDownNames[] = {"Writhe", "Curl", "Rest", "Strain", "Side", "Reach", "Grab", "Drag", "Agonal"};
+
+// test/reflexes.mjs stay-down scenes: a shotgun knockdown (seed as in knockdown), then the player
+// stands `near` m from where it fell (0: stays at the origin); prints each change of what it does
+// on the floor with the blood lost, the chest height and how far it has moved, until it dies or
+// `seconds` pass.
+int downCmd(int seed, double seconds, double near) {
+  initWorld(1);
+  uint32_t a = seed;
+  auto rnd = [&] { return mulberry(a) / 4294967296.0; };
+  const double ang = rnd() * 2 * mjPI, r = 3 + rnd() * 3, walk = 1 + rnd();
+  const char* const kTrunk[] = {"torso", "waist_lower", "torso"};
+  const char* body = kTrunk[(int)(rnd() * 3)];
+  dw_set_player(0, 0, 0);
+  dw_respawn(0, r * std::cos(ang), r * std::sin(ang), ang + mjPI);
+  dw_step((int)std::lround(walk / 0.005));
+  shootAt((std::string("z0_") + body).c_str(), kShotgun);
+  const Zombie& z = zombies[0];
+  dw_step(200);
+  const double x0 = z.com[0], y0 = z.com[1];
+  if (near > 0) {
+    const double n = std::hypot(x0, y0);
+    dw_set_player(x0 * (1 - near / n), y0 * (1 - near / n), 0);
+  }
+  int last = -2;
+  double chest = 0;
+  for (int i = 1; i <= (int)std::lround(seconds / 0.005); i++) {
+    // DW_FORCE=<n> holds it at one activity (Down order) whenever it would choose, for probing.
+    if (std::getenv("DW_FORCE") && z.brain == Brain::Fallen && z.down != Down::Writhe && z.down != Down::Agonal && z.down != Down::Grab &&
+        (int)z.down != (int)env("DW_FORCE", 0))
+      enterDown(zombies[0], (Down)(int)env("DW_FORCE", 0));
+    if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 100) == 0) dumpFrame(i * 0.005);
+    dw_step(1);
+    const int label = z.brain == Brain::Fallen ? (int)z.down : 100 + (int)z.brain;
+    chest = std::fmax(chest, d->xpos[3 * z.torso + 2]);
+    if (label != last && !std::getenv("DW_FRAMES")) {
+      std::printf("%7.2f %-9s blood %.3f aware %.2f chest %.2f peak %.2f moved %.2f facing %.2f grip %.0f\n", i * 0.005,
+                  label >= 100 ? kBrainNames[label - 100] : kDownNames[label], bloodLost(z), consciousness(z), d->xpos[3 * z.torso + 2], chest,
+                  std::hypot(z.com[0] - x0, z.com[1] - y0), facing(z), zombieState[kSfGrip]);
+      last = label;
+      chest = 0;
+    }
+    if (z.brain == Brain::Dead) break;
+  }
   return 0;
 }
 
@@ -1994,6 +2079,8 @@ int main(int argc, char** argv) {
   if (cmd == "roll" && argc > 3) return rollCmd(argv[2], std::atof(argv[3]));
   if (cmd == "legshot") return legshotCmd();
   if (cmd == "knockdown" && argc > 3) return knockdownCmd(std::atoi(argv[2]), std::atoi(argv[3]));
+  if (cmd == "down" && argc > 4) return downCmd(std::atoi(argv[2]), std::atof(argv[3]), std::atof(argv[4]));
+  if (cmd == "light" && argc > 3) return knockdownCmd(std::atoi(argv[2]), std::atoi(argv[3]), true);
   if (cmd == "plan" && argc > 5) return planCmd(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]));
   if (cmd == "frames" && argc > 3) return framesCmd(argv[2], std::atof(argv[3]));
   if (cmd == "track" && argc > 5) return trackCmd(argv[2], argv[3], argv[4], argv[5]);
