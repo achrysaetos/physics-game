@@ -2733,6 +2733,13 @@ void humanize(mjSpec* spec) {
     const double origin[3] = {0, 0, 0}, along[3] = {1, -s, -1};
     addHinge(spec, arm, side == 0 ? "shoulder3_right" : "shoulder3_left", origin, along, -70, 70);
   }
+  // Its hamstrings let the hip flex only 34 degrees past the knee, a straight-leg raise far short
+  // of an adult's 70 to 80 (Youdas et al. 2005, J Orthop Sports Phys Ther 35:246): bending over
+  // with the knees half straight, as people do with their hands on the floor to stand up, was out
+  // of reach. 0.65 lets the hip flex 75 degrees past the knee.
+  for (const char* hamstring : {"hamstring_right", "hamstring_left"}) {
+    mjs_asTendon(mjs_findElement(spec, mjOBJ_TENDON, hamstring))->range[0] = -0.65;
+  }
   mjsBody* head = mjs_findBody(spec, "head");
   const double neck[3] = {0, 0, -0.11};
   const double y[3] = {0, 1, 0}, x[3] = {1, 0, 0}, z[3] = {0, 0, 1};

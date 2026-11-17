@@ -1,0 +1,6 @@
+# From hands and knees: toes tucked, hips back over the heels into a deep squat with the hands
+# still down, push off the floor, chest up, stand.
+0.6 ankle_y=-0.5
+0.8 hip_y=-2.2 knee=-2.4 ankle_y=-0.7 abdomen_y=-0.5
+0.8 hip_y=-1.9 knee=-2.2 ankle_y=-0.7 abdomen_y=-0.3 hand_right=0.35,0.05,-0.35 hand_left=0.35,0.05,-0.35
+1.4 hip_y=-0.1 knee=-0.35 ankle_y=-0.3 abdomen_y=-0.25 neck_y=0 shoulder1=-0.05 shoulder2=0.79 elbow=-1.3 clavicle_z=0 clavicle_x=0 shoulder3=0
