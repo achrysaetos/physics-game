@@ -1230,9 +1230,10 @@ int statics(const Zombie& z, Share share, const double F[3], double tau[kActCoun
     v[j] = d->qfrc_bias[z.dof + j] - d->qfrc_passive[z.dof + j];
     for (int i = 0; i < 3; i++) v[j] += jac[i * m->nv + z.dof + j] * F[i];
   }
-  // A virtual torque M on the pelvis, to turn the trunk.
+  // A virtual torque M on the chest, the root: it turns the whole trunk on its supports, where on
+  // the pelvis it would only bend the waist.
   if (M) {
-    mj_jacBody(m, d, nullptr, jac, z.pelvis);
+    mj_jacBody(m, d, nullptr, jac, z.torso);
     for (int j = 0; j < nz; j++)
       for (int i = 0; i < 3; i++) v[j] += jac[i * m->nv + z.dof + j] * M[i];
   }
@@ -1534,6 +1535,318 @@ void stageRise(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActCo
     tau[kAnkYR + o] = clamp(tau[kAnkYR + o], -0.08 * load, 0.13 * load);
     tau[kAnkXR + o] = clamp(tau[kAnkXR + o], -0.05 * load, 0.05 * load);
   }
+}
+
+// Get-ups played from keys. Each key is a whole-body pose from a few numbers: its duration; per leg
+// hip flexion, knee, ankle and hip spread; abdomen flexion, twist and side bend, neck flexion; and
+// where each hand goes from its shoulder (forward, outward, up in the chest's frame, by IK). The
+// muscles carry the body on the key's supports by whole-body statics (statics()), so the pose
+// follows the keys instead of sagging, and a few servos act through those statics: the COM over
+// the supports, its height, and the pelvis lean. A spec holds one key per line as name=value, a
+// name without _r or _l setting both sides (hand=f,o,u), values carried from the key before:
+//   sup=h,k,f,b[,t]  weight shares on hands, knees, feet, buttocks, trunk
+//   com=kp comto=g   spring per kg pulling the COM over the supports (comto: one group only)
+//   comz=z pitch=r   COM height and pelvis lean goals (pitch=99: none)
+//   legs=s           leg stiffness share; until=b: hold the key, up to 2 s more, until bal < b
+// then optional goals after `|` the pose must meet when the key ends: chest>0.3, pelvis>0.4,
+// up>0.5, fwd<0.2, bal<0.05 (COM to the middle of the feet). A line starting with `!` is played
+// but not searched (optimize/dwopt ffcem).
+enum KeyParam : int {
+  kpDur, kpHipYR, kpKneeR, kpAnkleR, kpHipXR, kpHipYL, kpKneeL, kpAnkleL, kpHipXL,
+  kpAbdY, kpAbdZ, kpAbdX, kpNeckY, kpHandR, kpHandL = kpHandR + 3, kKP = kpHandL + 3
+};
+const char* const kKPNames[kKP] = {"dur", "hip_y_r", "knee_r", "ankle_y_r", "hip_x_r", "hip_y_l", "knee_l", "ankle_y_l", "hip_x_l", "abdomen_y",
+                                   "abdomen_z", "abdomen_x", "neck_y", "hf_r", "ho_r", "hu_r", "hf_l", "ho_l", "hu_l"};
+enum KeyFeature : int { kfChest, kfPelvis, kfUp, kfFwd, kfBal, kfCount };
+const char* const kKFNames[kfCount] = {"chest", "pelvis", "up", "fwd", "bal"};
+struct KeyGoal {
+  int f;
+  bool above;
+  double v;
+};
+struct KeySpec {
+  double p[kKP];
+  std::vector<KeyGoal> goals;
+  bool fixed = false;
+  double sup[5] = {0, 0, 0, 0, 0};
+  double comKp = 0;
+  double comZ = 0;
+  double pitch = 99;
+  double legStiff = 1;
+  int comTo = -1;
+  double untilBal = 0;
+  double shin = 99, foot = 99;  // shin and foot pitch goals the knee and ankle follow (99: none)
+  double armStiff = 1;          // arm muscles' share of their table stiffness (arms=)
+};
+
+int keyParam(const std::string& name) {
+  for (int i = 0; i < kKP; i++)
+    if (name == kKPNames[i]) return i;
+  return -1;
+}
+
+// Parses a spec; returns an empty list and names the problem in *err when it cannot.
+std::vector<KeySpec> parseKeys(const std::string& text, std::string* err = nullptr) {
+  std::vector<KeySpec> keys;
+  double p[kKP] = {0.6};
+  for (int i = kpHandR; i < kKP; i += 3) p[i] = 0.1, p[i + 1] = 0.1, p[i + 2] = -0.4;
+  KeySpec carried;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t end = text.find('\n', at);
+    if (end == std::string::npos) end = text.size();
+    std::string line = text.substr(at, end - at);
+    at = end + 1;
+    line = line.substr(0, line.find('#'));
+    const size_t first = line.find_first_not_of(" \t");
+    if (first == std::string::npos) continue;
+    KeySpec k = carried;
+    k.goals.clear();
+    k.fixed = false;
+    k.untilBal = 0;
+    if (line[first] == '!') k.fixed = true, line[first] = ' ';
+    const size_t bar = line.find('|');
+    const std::string pose = line.substr(0, bar), goals = bar == std::string::npos ? "" : line.substr(bar + 1);
+    auto words = [](const std::string& s) {
+      std::vector<std::string> out;
+      size_t i = 0;
+      while (true) {
+        i = s.find_first_not_of(" \t\r", i);
+        if (i == std::string::npos) break;
+        const size_t j = s.find_first_of(" \t\r", i);
+        out.push_back(s.substr(i, j == std::string::npos ? std::string::npos : j - i));
+        if (j == std::string::npos) break;
+        i = j;
+      }
+      return out;
+    };
+    for (const std::string& item : words(pose)) {
+      const std::string name = item.substr(0, item.find('=')), val = item.substr(item.find('=') + 1);
+      const double x = std::atof(val.c_str());
+      if (name == "sup") {
+        for (double& s : k.sup) s = 0;
+        std::sscanf(val.c_str(), "%lf,%lf,%lf,%lf,%lf", &k.sup[0], &k.sup[1], &k.sup[2], &k.sup[3], &k.sup[4]);
+      } else if (name == "com") {
+        k.comKp = x;
+      } else if (name == "comto") {
+        k.comTo = (int)x;
+      } else if (name == "comz") {
+        k.comZ = x;
+      } else if (name == "pitch") {
+        k.pitch = x;
+      } else if (name == "legs") {
+        k.legStiff = x;
+      } else if (name == "until") {
+        k.untilBal = x;
+      } else if (name == "arms") {
+        k.armStiff = x;
+      } else if (name == "shin") {
+        k.shin = x;
+      } else if (name == "foot") {
+        k.foot = x;
+      } else if (name == "hand" || name == "hand_r" || name == "hand_l") {
+        for (int i : {kpHandR, kpHandL}) {
+          if ((name == "hand_r" && i != kpHandR) || (name == "hand_l" && i != kpHandL)) continue;
+          std::sscanf(val.c_str(), "%lf,%lf,%lf", &p[i], &p[i + 1], &p[i + 2]);
+        }
+      } else if (keyParam(name) >= 0) {
+        p[keyParam(name)] = x;
+      } else if (keyParam(name + "_r") >= 0) {
+        p[keyParam(name + "_r")] = p[keyParam(name + "_l")] = x;
+      } else {
+        if (err) *err = "unknown key value " + name;
+        return {};
+      }
+    }
+    for (int i = 0; i < kKP; i++) k.p[i] = p[i];
+    for (const std::string& g : words(goals)) {
+      const size_t op = g.find_first_of("<>");
+      int fi = 0;
+      while (fi < kfCount && g.substr(0, op) != kKFNames[fi]) fi++;
+      if (op == std::string::npos || fi == kfCount) {
+        if (err) *err = "unknown goal " + g;
+        return {};
+      }
+      k.goals.push_back({fi, g[op] == '>', std::atof(g.c_str() + op + 1)});
+    }
+    carried = k;
+    keys.push_back(k);
+  }
+  return keys;
+}
+
+void keyPose(const Zombie& z, const double p[kKP], double q[kActCount]) {
+  for (int a = 0; a < kActCount; a++) q[a] = 0;
+  for (int side = 0; side < 2; side++) {
+    const int o = side * kLegStride, b = side * 4;
+    q[kHipYR + o] = p[kpHipYR + b];
+    q[kKneeR + o] = p[kpKneeR + b];
+    q[kAnkYR + o] = p[kpAnkleR + b];
+    q[kHipXR + o] = p[kpHipXR + b];
+  }
+  q[kAbdY] = p[kpAbdY];
+  q[kAbdZ] = p[kpAbdZ];
+  q[kAbdX] = p[kpAbdX];
+  q[kNeckY] = p[kpNeckY];
+  Zombie zz = z;
+  for (int side = 0; side < 2; side++) {
+    for (int k = 0; k < kArmDof; k++) zz.armQ[side][k] = 0;
+    const double* h = p + (side == 0 ? kpHandR : kpHandL);
+    const double rel[3] = {h[0], side == 0 ? -h[1] : h[1], h[2]};
+    double local[3];
+    fromShoulder(zz, side, rel, local);
+    for (int it = 0; it < 40; it++) armIK(zz, side, local);
+    for (int k = 0; k < kArmDof; k++) q[kArmActs[side][k]] = zz.armQ[side][k];
+  }
+}
+
+// Support group of a body: 0 hands and forearms, 1 knees (shins, thighs), 2 feet, 3 buttocks
+// (pelvis, waist), 4 the rest of the trunk, head and upper arms.
+int supGroup(int body) {
+  static const int kGroup[] = {4, 4, 3, 3, 1, 1, 2, 1, 1, 2, 4, 0, 0, 4, 0, 0};
+  return kGroup[bodySite[body]];
+}
+
+double feetMiddle(const Zombie& z, int i) {
+  double c = 0;
+  for (int side = 0; side < 2; side++) c += 0.5 * (d->xpos[3 * z.foot[side] + i] + 0.035 * d->xmat[9 * z.foot[side] + 3 * i]);
+  return c;
+}
+
+double keyFeature(const Zombie& z, int f) {
+  switch (f) {
+    case kfChest: return d->xpos[3 * z.torso + 2];
+    case kfPelvis: return d->xpos[3 * z.pelvis + 2];
+    case kfUp: return d->xmat[9 * z.torso + 8];
+    case kfFwd: return d->xmat[9 * z.torso + 6];
+    default: return std::hypot(z.com[0] - feetMiddle(z, 0), z.com[1] - feetMiddle(z, 1));
+  }
+}
+
+// How far the pose is from meeting a goal, 0 when it does.
+double keyMiss(const Zombie& z, const KeyGoal& g) {
+  const double v = keyFeature(z, g.f);
+  return std::fmax(0, g.above ? g.v - v : v - g.v);
+}
+
+struct KeyPlay {
+  const std::vector<KeySpec>* keys;
+  int key;   // keys->size() once the last key is being held
+  int step;  // control steps into the key
+  double prev[kActCount], to[kActCount], prevSup[5];
+  double comZ0, pitch0, yaw;
+  double shin0[2], foot0[2];
+};
+
+// Forward tilt of a body's frame toward heading yaw: for the legs, the joint angles summed down
+// the chain from the pelvis (thigh = pelvis + hip_y, shin = thigh - knee, foot = shin + ankle_y).
+double bodyPitch(int body, double yaw) {
+  const double* P = d->xmat + 9 * body;
+  return std::atan2(P[2] * std::cos(yaw) + P[5] * std::sin(yaw), P[8]);
+}
+double pelvisPitch(const Zombie& z, double yaw) { return bodyPitch(z.pelvis, yaw); }
+
+void keyEnter(const Zombie& z, KeyPlay& kp, int key) {
+  const std::vector<KeySpec>& keys = *kp.keys;
+  if (key > 0) {
+    for (int a = 0; a < kActCount; a++) kp.prev[a] = kp.to[a];
+    for (int g = 0; g < 5; g++) kp.prevSup[g] = keys[key - 1].sup[g];
+  }
+  kp.key = key;
+  kp.step = 0;
+  keyPose(z, keys[std::min(key, (int)keys.size() - 1)].p, kp.to);
+  kp.comZ0 = z.com[2];
+  kp.pitch0 = pelvisPitch(z, kp.yaw);
+  for (int side = 0; side < 2; side++) {
+    kp.shin0[side] = bodyPitch(z.shin[side], kp.yaw);
+    kp.foot0[side] = bodyPitch(z.foot[side], kp.yaw);
+  }
+}
+
+void keyBegin(const Zombie& z, const std::vector<KeySpec>& keys, KeyPlay& kp) {
+  kp.keys = &keys;
+  for (int a = 0; a < kActCount; a++) kp.prev[a] = jointPos(z, a);
+  for (int g = 0; g < 5; g++) kp.prevSup[g] = keys[0].sup[g];
+  kp.yaw = bodyYaw(z);
+  keyEnter(z, kp, 0);
+}
+
+// One control step of the keys: joint targets and the statics torques. Returns true when this step
+// finished a key (kp.key has moved on; the key before it is the one whose goals are due).
+bool keyStep(const Zombie& z, KeyPlay& kp, Muscle cmd[kActCount], double tau[kActCount]) {
+  const std::vector<KeySpec>& keys = *kp.keys;
+  const bool held = kp.key >= (int)keys.size();
+  const KeySpec& key = keys[held ? keys.size() - 1 : kp.key];
+  const double dur = clamp(key.p[kpDur], 0.2, 3);
+  const int steps = (int)std::lround(dur / m->opt.timestep);
+  const double x = held ? 1 : std::fmin(1.0, (kp.step + 1) * m->opt.timestep / dur), w = x * x * (3 - 2 * x);
+  for (int a = 0; a < kActCount; a++) cmd[a] = {kp.prev[a] + w * (kp.to[a] - kp.prev[a]), kActuators[a].kp, kActuators[a].kd, 0};
+  // A shin or foot held at a lean: the knee or ankle follows whatever the segment above does.
+  for (int side = 0; side < 2; side++) {
+    const int o = side * kLegStride;
+    if (key.shin < 50) {
+      const double goal = kp.shin0[side] + w * (key.shin - kp.shin0[side]);
+      cmd[kKneeR + o].target = bodyPitch(m->body_parentid[z.shin[side]], kp.yaw) - goal;
+    }
+    if (key.foot < 50) {
+      const double goal = kp.foot0[side] + w * (key.foot - kp.foot0[side]);
+      cmd[kAnkYR + o].target = goal - bodyPitch(z.shin[side], kp.yaw);
+    }
+  }
+  double sw[5], F[3] = {0, 0, 0}, M[3] = {0, 0, 0};
+  for (int g = 0; g < 5; g++) sw[g] = held ? key.sup[g] : kp.prevSup[g] + w * (key.sup[g] - kp.prevSup[g]);
+  auto share = [&](int body) { return sw[supGroup(body)]; };
+  if (key.comKp > 0) {
+    FloorContact c[kMaxContacts];
+    const int n = floorContacts(z, c);
+    double goal[3] = {0, 0, z.com[2]}, total = 0;
+    for (int k = 0; k < n; k++) {
+      const double s = key.comTo < 0 ? share(c[k].body) : supGroup(c[k].body) == key.comTo;
+      for (int i = 0; i < 2; i++) goal[i] += s * c[k].p[i];
+      total += s;
+    }
+    if (total > 0) {
+      for (int i = 0; i < 2; i++) goal[i] /= total;
+      comForce(z, goal, key.comKp, F);
+      F[2] = 0;
+      // No more than the floor's grip can give: a fifth of the weight sideways.
+      const double most = 0.2 * z.mass * kGravity, now = std::hypot(F[0], F[1]);
+      if (now > most) F[0] *= most / now, F[1] *= most / now;
+    }
+  }
+  if (key.comZ > 0) {
+    constexpr double kz = 30;
+    const double goal = kp.comZ0 + w * (key.comZ - kp.comZ0);
+    F[2] = z.mass * (kz * (goal - z.com[2]) - 2 * std::sqrt(kz) * z.vel[2]);
+  }
+  if (key.pitch < 50) {
+    constexpr double kr = 300;
+    double err[3];
+    orientationError(z.pelvis, kp.yaw, kp.pitch0 + w * (key.pitch - kp.pitch0), err);
+    const double* spin = d->cvel + 6 * z.pelvis;
+    // A torque on the pelvis itself (steerPelvis asks it of the hips, which turn the pelvis the other way).
+    for (int i = 0; i < 3; i++) M[i] = kr * err[i] - 0.15 * kr * spin[i];
+  }
+  statics(z, share, F, tau, nullptr, M);
+  if (key.sup[2] > 0.5) {
+    // On its feet: the shins lean back as the COM drifts ahead of them (the ankle strategy).
+    const double c = std::cos(kp.yaw), s = std::sin(kp.yaw);
+    const double e = (z.com[0] - feetMiddle(z, 0)) * c + (z.com[1] - feetMiddle(z, 1)) * s, ev = z.vel[0] * c + z.vel[1] * s;
+    for (int side = 0; side < 2; side++) cmd[kAnkYR + side * kLegStride].target += 3 * e + ev;
+  }
+  for (int side = 0; side < 2; side++)
+    for (int a = kHipXR + side * kLegStride; a <= kAnkXR + side * kLegStride; a++) cmd[a].kp *= key.legStiff, cmd[a].kd *= key.legStiff;
+  for (int side = 0; side < 2; side++)
+    for (int a : kArmActs[side]) cmd[a].kp *= key.armStiff, cmd[a].kd *= key.armStiff;
+  if (held) return false;
+  kp.step++;
+  const bool late = kp.step >= steps;
+  const bool waited = key.untilBal <= 0 || keyFeature(z, kfBal) < key.untilBal || kp.step >= steps + (int)std::lround(2 / m->opt.timestep);
+  if (late && waited) {
+    keyEnter(z, kp, kp.key + 1);
+    return true;
+  }
+  return false;
 }
 
 // The stage that matches the pose the body is in now.

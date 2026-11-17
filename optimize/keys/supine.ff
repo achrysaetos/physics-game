@@ -1,0 +1,9 @@
+# On the back to standing the way people do it: knees up, curl and prop on the hands, sit up with
+# the feet flat, rock forward over the feet into a squat with the hands pushing off, stand.
+dur=0.6 hip_y=-1.2 knee=-2.0 ankle_y=-0.3 abdomen_y=0 hand=0.0,0.2,-0.4 sup=0,0,0.3,0.4,0.3
+dur=1.0 hip_y=-1.6 knee=-2.1 abdomen_y=-1.0 neck_y=-0.5 hand=-0.15,0.25,-0.35 sup=0.3,0,0.2,0.5,0 pitch=-0.6 | up>0.5
+dur=1.0 hip_y=-2.1 knee=-2.2 ankle_y=-0.3 abdomen_y=-0.4 neck_y=0 hand=-0.15,0.25,-0.45 sup=0.2,0,0.2,0.6,0 pitch=0.1 | up>0.85
+dur=1.2 hip_y=-2.48 knee=-2.3 ankle_y=-0.55 abdomen_y=-0.3 hand=0.4,0.05,-0.3 sup=0.2,0,0.8,0,0 com=20 comto=2 pitch=0.8 until=0.06 | pelvis>0.3
+! dur=0.8 hip_y=-2.0 knee=-1.3 ankle_y=-0.3 abdomen_y=0 com=0 pitch=99 sup=0,0,1,0,0
+! dur=0.6 hip_y=-1.4 knee=-0.7 ankle_y=-0.1
+! dur=1.2 hip_y=-0.27 knee=-0.1 ankle_y=0 hand=0.25,0.0,-0.5

@@ -2407,140 +2407,15 @@ int sketchCmd(const std::string& keysPath, const std::string& from, int idx) {
 
 // ---- Key poses searched by the cross-entropy method, in few dimensions ----
 //
-// Each key is a whole-body pose from a few numbers: its duration; per leg hip flexion, knee,
-// ankle and hip spread; abdomen flexion, twist and side bend, neck flexion; and where each hand
-// goes from its shoulder (forward, outward, up in the chest's frame, by IK). A spec file holds one
-// key per line as name=value, a name without _r or _l setting both sides (hand=f,o,u), unnamed
-// values carried from the key before, then optional goals after `|` that the pose must meet when
-// the key ends: chest>0.3, pelvis>0.4, up>0.5, fwd<0.2, bal<0.05 (COM to the middle of the feet,
-// horizontally). A line starting with `!` is played but not searched. The last key is held for
-// DW_HOLD s and must end standing.
-enum KeyParam : int {
-  kpDur, kpHipYR, kpKneeR, kpAnkleR, kpHipXR, kpHipYL, kpKneeL, kpAnkleL, kpHipXL,
-  kpAbdY, kpAbdZ, kpAbdX, kpNeckY, kpHandR, kpHandL = kpHandR + 3, kKP = kpHandL + 3
-};
-const char* const kKPNames[kKP] = {"dur", "hip_y_r", "knee_r", "ankle_y_r", "hip_x_r", "hip_y_l", "knee_l", "ankle_y_l", "hip_x_l", "abdomen_y",
-                                   "abdomen_z", "abdomen_x", "neck_y", "hf_r", "ho_r", "hu_r", "hf_l", "ho_l", "hu_l"};
-enum KeyFeature : int { kfChest, kfPelvis, kfUp, kfFwd, kfBal, kfCount };
-const char* const kKFNames[kfCount] = {"chest", "pelvis", "up", "fwd", "bal"};
-struct KeyGoal {
-  int f;
-  bool above;
-  double v;
-};
-struct KeySpec {
-  double p[kKP];
-  std::vector<KeyGoal> goals;
-  bool fixed = false;
-  // Weight shares the muscles carry on the hands, knees, feet and buttocks (sup=h,k,f,b), and the
-  // spring per kg pulling the COM over the middle of those supports (com=kp); ffplay only.
-  double sup[5] = {0, 0, 0, 0, 0};
-  double comKp = 0;
-  double comZ = 0;      // COM height goal (comz=), 0 none
-  double pitch = 99;    // pelvis forward lean goal (pitch=), rad; 99 none
-  double legStiff = 1;  // leg muscles' share of their table stiffness (legs=)
-  int comTo = -1;       // support group the COM servo aims at (comto=), -1 the share-weighted middle
-  double untilBal = 0;  // hold the key past its time, up to 2 s more, until bal < this (until=)
-};
-
-int keyParam(const std::string& name) {
-  for (int i = 0; i < kKP; i++)
-    if (name == kKPNames[i]) return i;
-  return -1;
-}
-
 std::vector<KeySpec> readKeySpec(const std::string& path) {
-  std::vector<KeySpec> keys;
-  double p[kKP] = {0.6};
-  for (int i = kpHandR; i < kKP; i += 3) p[i] = 0.1, p[i + 1] = 0.1, p[i + 2] = -0.4;
-  double sup[5] = {0, 0, 0, 0, 0}, comKp = 0, comZ = 0, pitch = 99, legStiff = 1;
-  int comTo = -1;
-  std::ifstream f(path);
-  for (std::string line; std::getline(f, line);) {
-    line = line.substr(0, line.find('#'));
-    if (line.find_first_not_of(" \t") == std::string::npos) continue;
-    KeySpec k;
-    const size_t bang = line.find('!');
-    if (bang != std::string::npos && bang == line.find_first_not_of(" \t")) k.fixed = true, line[bang] = ' ';
-    const std::string pose = line.substr(0, line.find('|'));
-    const std::string goals = line.find('|') == std::string::npos ? "" : line.substr(line.find('|') + 1);
-    std::istringstream in(pose);
-    for (std::string item; in >> item;) {
-      const std::string name = item.substr(0, item.find('=')), val = item.substr(item.find('=') + 1);
-      if (name == "sup") {
-        std::sscanf(val.c_str(), "%lf,%lf,%lf,%lf,%lf", &sup[0], &sup[1], &sup[2], &sup[3], &sup[4]);
-        continue;
-      }
-      if (name == "comz" || name == "pitch" || name == "legs") {
-        (name == "comz" ? comZ : name == "pitch" ? pitch : legStiff) = std::atof(val.c_str());
-        continue;
-      }
-      if (name == "com") {
-        comKp = std::atof(val.c_str());
-        continue;
-      }
-      if (name == "comto") {
-        comTo = std::atoi(val.c_str());
-        continue;
-      }
-      if (name == "until") {
-        k.untilBal = std::atof(val.c_str());
-        continue;
-      }
-      std::vector<std::string> sides = {name};
-      if (keyParam(name) < 0 && name != "hand_r" && name != "hand_l") sides = {name + "_r", name + "_l"};
-      for (const std::string& n : sides) {
-        if (n == "hand_r" || n == "hand_l") {
-          const int i = n == "hand_r" ? kpHandR : kpHandL;
-          std::sscanf(val.c_str(), "%lf,%lf,%lf", &p[i], &p[i + 1], &p[i + 2]);
-          continue;
-        }
-        const int i = keyParam(n);
-        if (i < 0) std::fprintf(stderr, "unknown key value %s\n", name.c_str()), std::exit(1);
-        p[i] = std::atof(val.c_str());
-      }
-    }
-    mju_copy(k.p, p, kKP);
-    mju_copy(k.sup, sup, 5);
-    k.comKp = comKp;
-    k.comZ = comZ;
-    k.pitch = pitch;
-    k.legStiff = legStiff;
-    k.comTo = comTo;
-    std::istringstream gin(goals);
-    for (std::string g; gin >> g;) {
-      const size_t op = g.find_first_of("<>");
-      int fi = 0;
-      while (fi < kfCount && g.substr(0, op) != kKFNames[fi]) fi++;
-      if (fi == kfCount) std::fprintf(stderr, "unknown goal %s\n", g.c_str()), std::exit(1);
-      k.goals.push_back({fi, g[op] == '>', std::atof(g.c_str() + op + 1)});
-    }
-    keys.push_back(k);
-  }
+  std::string err;
+  std::vector<KeySpec> keys = parseKeys(slurp(path), &err);
+  if (keys.empty()) std::fprintf(stderr, "%s: %s\n", path.c_str(), err.empty() ? "no keys" : err.c_str()), std::exit(1);
   return keys;
 }
 
 // Joint targets of a key. Joints the key does not name stay at zero, the neutral standing pose.
-void keyPose(const double p[kKP], double q[kActCount]) {
-  for (int a = 0; a < kActCount; a++) q[a] = 0;
-  for (int side = 0; side < 2; side++) {
-    const int o = side * kLegStride, b = side * 4;
-    q[kHipYR + o] = p[kpHipYR + b];
-    q[kKneeR + o] = p[kpKneeR + b];
-    q[kAnkYR + o] = p[kpAnkleR + b];
-    q[kHipXR + o] = p[kpHipXR + b];
-  }
-  q[kAbdY] = p[kpAbdY];
-  q[kAbdZ] = p[kpAbdZ];
-  q[kAbdX] = p[kpAbdX];
-  q[kNeckY] = p[kpNeckY];
-  Zombie zz = zombies[0];
-  for (int side = 0; side < 2; side++) {
-    for (int k = 0; k < kArmDof; k++) zz.armQ[side][k] = 0;
-    const double* h = p + (side == 0 ? kpHandR : kpHandL);
-    armTarget(zz, side, h[0], h[1], h[2], q);
-  }
-}
+void keyPose(const double p[kKP], double q[kActCount]) { keyPose(zombies[0], p, q); }
 
 double keyFeature(const mjData* dd, int f) {
   const Zombie& z = zombies[0];
@@ -2694,122 +2569,66 @@ int keycemCmd(const std::string& specPath, const std::string& from, int idx, con
 
 // Support group of a zombie body: 0 hands and forearms, 1 knees (shins and thighs), 2 feet,
 // 3 buttocks (pelvis and lower waist), 4 back (chest, head, upper arms).
-int supGroup(int body) {
-  static const int kGroup[] = {4, 4, 3, 3, 1, 1, 2, 1, 1, 2, 4, 0, 0, 4, 0, 0};
-  return kGroup[bodySite[body]];
-}
 
-// Plays keys on the game world's own zombie (global d) with the muscles carrying the body's weight
-// on the key's supports (the core's carry(): gravity through each support's joints, shared by its
-// weight), so the pose follows the keys instead of sagging under soft muscles. Prints a feature
-// track or, with DW_FRAMES, stick frames. Returns the run's score as playKeys does.
+// Plays keys on the game world's own zombie (global d) with the core's key player, as the game
+// does but at full strength. Prints a feature track or, with DW_FRAMES, stick frames. Scores the
+// run: goals missed at the ends of keys, and how far from standing the last key's DW_HOLD s are.
 KeyRun ffPlay(const std::vector<KeySpec>& keys, bool frames, bool verbose) {
   Zombie& z = zombies[0];
-  double prev[kActCount], to[kActCount], prevSup[5];
-  for (int a = 0; a < kActCount; a++) prev[a] = d->qpos[z.jq[a]];
-  mju_copy(prevSup, keys[0].sup, 5);
-  for (int i = 0; i < 3; i++) z.com[i] = d->subtree_com[3 * z.torso + i];
-  const double hold = env("DW_HOLD", 1.0), cap = env("DW_CAP", 1);
   mj_forward(m, d);
-  const double yaw0 = bodyYaw(z);
+  sense(z);
+  const double hold = env("DW_HOLD", 1.0), cap = env("DW_CAP", 1), limit = env("DW_LIMIT", 20);
+  KeyPlay kp;
+  keyBegin(z, keys, kp);
   KeyRun run{0, 0, false};
-  int step = 0;
-  for (size_t k = 0; k <= keys.size(); k++) {
-    const bool last = k == keys.size();
-    const KeySpec& key = keys[last ? k - 1 : k];
-    const double dur = last ? hold : clamp(key.p[0], 0.2, 3);
-    keyPose(key.p, to);
-    // COM height and pelvis lean ease from where they are as the key starts.
-    const double keyComZ = d->subtree_com[3 * z.torso + 2];
-    const double keyPitch = std::atan2(std::hypot(d->xmat[9 * z.pelvis + 2], d->xmat[9 * z.pelvis + 5]), d->xmat[9 * z.pelvis + 8]);
-    const int steps = (int)std::lround(dur / kDt), extra = key.untilBal > 0 ? (int)std::lround(2 / kDt) : 0;
-    for (int s = 0; s < steps + extra; s++, step++) {
-      if (s >= steps && keyFeature(d, kfBal) < key.untilBal) break;
-      const double w = last ? 1 : smoothstep(std::fmin(1.0, (s + 1) * kDt / dur));
-      mj_step1(m, d);
-      senseFeet();
-      sense(z);
-      Muscle cmd[kActCount];
-      for (int a = 0; a < kActCount; a++) cmd[a] = {prev[a] + w * (to[a] - prev[a]), kActuators[a].kp, kActuators[a].kd, 0};
-      double sw[5], tau[kActCount] = {0}, F[3] = {0, 0, 0};
-      for (int g = 0; g < 5; g++) sw[g] = prevSup[g] + w * (key.sup[g] - prevSup[g]);
-      auto share = [&](int body) { return sw[supGroup(body)]; };
-      if (key.comKp > 0) {
-        // Toward the share-weighted middle of the contacts.
-        FloorContact c[kMaxContacts];
-        const int n = floorContacts(z, c);
-        double goal[3] = {0, 0, z.com[2]}, total = 0;
-        for (int k = 0; k < n; k++) {
-          const double s = key.comTo < 0 ? share(c[k].body) : supGroup(c[k].body) == key.comTo;
-          for (int i = 0; i < 2; i++) goal[i] += s * c[k].p[i];
-          total += s;
-        }
-        if (total > 0) {
-          for (int i = 0; i < 2; i++) goal[i] /= total;
-          comForce(z, goal, key.comKp, F);
-          F[2] = 0;
-        }
+  int heldSteps = 0;
+  for (int step = 0; heldSteps < (int)std::lround(hold / kDt) && step * kDt < limit; step++) {
+    mj_step1(m, d);
+    senseFeet();
+    sense(z);
+    Muscle cmd[kActCount];
+    double tau[kActCount] = {0};
+    const int was = kp.key;
+    if (keyStep(z, kp, cmd, tau))
+      for (const KeyGoal& g : keys[was].goals) {
+        const double miss = keyMiss(z, g);
+        run.cost += 20 * miss * miss + 0.2 * miss;
       }
-      if (key.comZ > 0) {
-        const double goal = keyComZ + w * (key.comZ - keyComZ), kz = env("DW_KZ", 30);
-        F[2] = z.mass * (kz * (goal - z.com[2]) - 2 * std::sqrt(kz) * z.vel[2]);
-      }
-      double M[3] = {0, 0, 0};
-      if (key.pitch < 50) {
-        double err[3];
-        orientationError(z.pelvis, yaw0, keyPitch + w * (key.pitch - keyPitch), err);
-        const double* spin = d->cvel + 6 * z.pelvis;
-        const double kr = env("DW_KR", 300);
-        for (int i = 0; i < 3; i++) M[i] = -(kr * err[i] - 0.15 * kr * spin[i]);
-      }
-      statics(z, share, F, tau, nullptr, M);
-      if (const double kb = env("DW_KB", 0); kb > 0 && key.sup[2] > 0.5) {
-        // Ankle strategy: lean the shins back as the COM drifts ahead of the feet.
-        double feet[2] = {0, 0};
-        for (int side = 0; side < 2; side++)
-          for (int i = 0; i < 2; i++) feet[i] += 0.5 * (d->xpos[3 * z.foot[side] + i] + 0.035 * d->xmat[9 * z.foot[side] + 3 * i]);
-        const double c = std::cos(yaw0), sn = std::sin(yaw0);
-        const double e = (z.com[0] - feet[0]) * c + (z.com[1] - feet[1]) * sn - env("DW_BOFF", 0), ev = z.vel[0] * c + z.vel[1] * sn;
-        for (int side = 0; side < 2; side++) cmd[kAnkYR + side * kLegStride].target += kb * e + env("DW_KBD", 0.3) * ev;
-      }
-      for (int side = 0; side < 2; side++)
-        for (int a = kHipXR + side * kLegStride; a <= kAnkXR + side * kLegStride; a++) cmd[a].kp *= key.legStiff, cmd[a].kd *= key.legStiff;
-      for (int a = 0; a < kActCount; a++) {
-        cmd[a].ff = tau[a];
-        drive(z.act[a], cmd[a], cap * kActuators[a].maxTorque);
-      }
-      mj_step2(m, d);
-      if (std::getenv("DW_TRACE") && step % 10 == 0) {
-        auto tq = [&](int a) { return d->actuator_force[z.act[a]] * m->actuator_gear[6 * z.act[a]]; };
-        std::printf("  %.2f", step * kDt);
-        for (int a : {kSh1R, kSh2R, kElbR, kHipYR, kKneeR, kAnkYR})
-          std::printf(" | %s q %.2f u %.2f ff %.0f out %.0f", kActuators[a].name, jointPos(z, a), cmd[a].target, cmd[a].ff, tq(a));
-        std::printf(" | touch h%d k%d f%d\n", touching[z.hand[0]] > 0, touching[z.shin[0]] > 0, touching[z.foot[0]] > 0);
-      }
-      if (frames && step % (int)env("DW_FRAMES", 40) == 0) dumpFrame(step * kDt);
-      if (verbose && step % 40 == 0)
-        std::printf("t %.1f key %zu chest %.2f pelvis %.2f up %.2f fwd %+.2f bal %.2f | hands %d%d knees %d%d feet %d%d butt %d\n", step * kDt, k,
-                    keyFeature(d, kfChest), keyFeature(d, kfPelvis), keyFeature(d, kfUp), keyFeature(d, kfFwd), keyFeature(d, kfBal),
-                    touching[z.hand[0]] > 0, touching[z.hand[1]] > 0, touching[z.shin[0]] > 0, touching[z.shin[1]] > 0, touching[z.foot[0]] > 0,
-                    touching[z.foot[1]] > 0, touching[z.pelvis] > 0);
-      if (last) {
-        const double lack = std::fmax(0, 1.15 - keyFeature(d, kfChest)), tip = std::fmax(0, 0.9 - keyFeature(d, kfUp));
-        run.cost += kDt * (40 * lack * lack + 10 * tip * tip + 40 * mju_pow(keyFeature(d, kfBal), 2));
-      }
+    for (int a = 0; a < kActCount; a++) {
+      cmd[a].ff = tau[a];
+      drive(z.act[a], cmd[a], cap * kActuators[a].maxTorque);
     }
-    if (!last) {
-      for (const KeyGoal& g : key.goals) {
-        const double miss = g.above ? g.v - keyFeature(d, g.f) : keyFeature(d, g.f) - g.v;
-        if (miss > 0) run.cost += 20 * miss * miss + 0.2 * miss;
-      }
-      mju_copy(prev, to, kActCount);
-      mju_copy(prevSup, key.sup, 5);
+    mj_step2(m, d);
+    if (std::getenv("DW_TRACE") && step % 10 == 0) {
+      auto tq = [&](int a) { return d->actuator_force[z.act[a]] * m->actuator_gear[6 * z.act[a]]; };
+      std::printf("  %.2f", step * kDt);
+      for (int a : {kSh1R, kSh2R, kElbR, kHipYR, kKneeR, kAnkYR})
+        std::printf(" | %s q %.2f u %.2f ff %.0f out %.0f", kActuators[a].name, jointPos(z, a), cmd[a].target, cmd[a].ff, tq(a));
+      std::printf(" | touch h%d k%d f%d\n", touching[z.hand[0]] > 0, touching[z.shin[0]] > 0, touching[z.foot[0]] > 0);
+    }
+    if (frames && step % (int)env("DW_FRAMES", 40) == 0) dumpFrame(step * kDt);
+    if (std::getenv("DW_PITCH") && step % 40 == 0)
+      std::printf("pitch pelvis %.2f thigh %.2f shin %.2f foot %.2f | hip %.2f knee %.2f ankle %.2f\n", bodyPitch(z.pelvis, kp.yaw),
+                  bodyPitch(m->body_parentid[z.shin[0]], kp.yaw), bodyPitch(z.shin[0], kp.yaw), bodyPitch(z.foot[0], kp.yaw), jointPos(z, kHipYR),
+                  jointPos(z, kKneeR), jointPos(z, kAnkYR));
+    if (verbose && step % 40 == 0)
+      std::printf("t %.1f key %d chest %.2f pelvis %.2f up %.2f fwd %+.2f bal %.2f | hands %d%d knees %d%d feet %d%d butt %d\n", step * kDt, kp.key,
+                  keyFeature(z, kfChest), keyFeature(z, kfPelvis), keyFeature(z, kfUp), keyFeature(z, kfFwd), keyFeature(z, kfBal), touching[z.hand[0]] > 0,
+                  touching[z.hand[1]] > 0, touching[z.shin[0]] > 0, touching[z.shin[1]] > 0, touching[z.foot[0]] > 0, touching[z.foot[1]] > 0,
+                  touching[z.pelvis] > 0);
+    if (kp.key >= (int)keys.size() - 1) {
+      // The last key and its hold: scored on how far from standing it is.
+      if (kp.key == (int)keys.size()) heldSteps++;
+      const double lack = std::fmax(0, 1.15 - keyFeature(z, kfChest)), tip = std::fmax(0, 0.9 - keyFeature(z, kfUp));
+      run.cost += kDt * (40 * lack * lack + 10 * tip * tip + 40 * mju_pow(keyFeature(z, kfBal), 2));
     }
   }
-  run.chest = keyFeature(d, kfChest);
-  run.stood = run.chest > 1.1 && keyFeature(d, kfUp) > 0.85 && keyFeature(d, kfBal) < 0.1;
+  if (kp.key < (int)keys.size()) run.cost += 100;
+  run.chest = keyFeature(z, kfChest);
+  run.stood = run.chest > 1.1 && keyFeature(z, kfUp) > 0.85 && keyFeature(z, kfBal) < 0.1;
   return run;
 }
+
 
 int ffplayCmd(const std::string& specPath, const std::string& from, int idx) {
   initWorld(1, "/optimize/floor.xml");
@@ -2818,6 +2637,113 @@ int ffplayCmd(const std::string& specPath, const std::string& from, int idx) {
   const bool frames = std::getenv("DW_FRAMES") != nullptr;
   const KeyRun run = ffPlay(keys, frames, !frames);
   if (!frames) std::printf("cost %.3f chest %.2f %s\n", run.cost, run.chest, run.stood ? "stood" : "did not stand");
+  return 0;
+}
+
+void writeFfSpec(const std::string& path, const std::vector<KeySpec>& keys) {
+  std::ofstream f(path);
+  f.precision(4);
+  for (const KeySpec& k : keys) {
+    if (k.fixed) f << "! ";
+    for (int i = 0; i < kpHandR; i++) f << kKPNames[i] << '=' << k.p[i] << ' ';
+    f << "hand_r=" << k.p[kpHandR] << ',' << k.p[kpHandR + 1] << ',' << k.p[kpHandR + 2] << ' ';
+    f << "hand_l=" << k.p[kpHandL] << ',' << k.p[kpHandL + 1] << ',' << k.p[kpHandL + 2] << ' ';
+    f << "sup=" << k.sup[0] << ',' << k.sup[1] << ',' << k.sup[2] << ',' << k.sup[3] << " com=" << k.comKp << " comto=" << k.comTo
+      << " comz=" << k.comZ << " pitch=" << k.pitch << " legs=" << k.legStiff << " arms=" << k.armStiff << " shin=" << k.shin << " foot=" << k.foot;
+    if (k.untilBal > 0) f << " until=" << k.untilBal;
+    if (!k.goals.empty()) f << " |";
+    for (const KeyGoal& g : k.goals) f << ' ' << kKFNames[g.f] << (g.above ? '>' : '<') << g.v;
+    f << '\n';
+  }
+}
+
+// dwopt ffcem <spec> <starts|supine|prone|pose:..> <idx,idx,...> <out spec>: CEM over a statics key
+// spec's numbers (poses, supports, lean and height goals), scored on the mean over the starts.
+int ffcemCmd(const std::string& specPath, const std::string& from, const std::string& idxs, const std::string& out) {
+  initWorld(1, "/optimize/floor.xml");
+  std::vector<mjData*> starts;
+  std::istringstream in(idxs);
+  for (std::string tok; std::getline(in, tok, ',');) {
+    keyStart(from, std::atoi(tok.c_str()));
+    starts.push_back(mj_makeData(m));
+    mj_copyData(starts.back(), m, d);
+  }
+  const std::vector<KeySpec> init = readKeySpec(specPath);
+  constexpr int kExtra = 11;  // sup h,k,f,b, com, comz, pitch, legs, arms, shin, foot
+  const int per = kKP + kExtra, n = (int)init.size() * per;
+  std::vector<double> mean(n), sigma(n);
+  const double sAng = env("DW_SIGMA", 0.2), sHand = env("DW_SIGMA_HAND", 0.06), sDur = env("DW_SIGMA_T", 0.12);
+  for (size_t k = 0; k < init.size(); k++) {
+    const KeySpec& K = init[k];
+    double* mu = &mean[k * per];
+    double* sg = &sigma[k * per];
+    for (int i = 0; i < kKP; i++) mu[i] = K.p[i], sg[i] = i == kpDur ? sDur : i >= kpHandR ? sHand : sAng;
+    for (int g = 0; g < 4; g++) mu[kKP + g] = K.sup[g], sg[kKP + g] = 0.1;
+    mu[kKP + 4] = K.comKp, sg[kKP + 4] = K.comKp > 0 ? 3 : 0;
+    mu[kKP + 5] = K.comZ, sg[kKP + 5] = K.comZ > 0 ? 0.04 : 0;
+    mu[kKP + 6] = K.pitch, sg[kKP + 6] = K.pitch < 50 ? 0.15 : 0;
+    mu[kKP + 7] = K.legStiff, sg[kKP + 7] = 0.1;
+    mu[kKP + 8] = K.armStiff, sg[kKP + 8] = 0.1;
+    mu[kKP + 9] = K.shin, sg[kKP + 9] = K.shin < 50 ? 0.15 : 0;
+    mu[kKP + 10] = K.foot, sg[kKP + 10] = K.foot < 50 ? 0.15 : 0;
+    if (K.fixed)
+      for (int i = 0; i < per; i++) sg[i] = 0;
+  }
+  auto unpack = [&](const std::vector<double>& th) {
+    std::vector<KeySpec> keys = init;
+    for (size_t k = 0; k < keys.size(); k++) {
+      const double* t = &th[k * per];
+      mju_copy(keys[k].p, t, kKP);
+      for (int g = 0; g < 4; g++) keys[k].sup[g] = std::fmax(0, t[kKP + g]);
+      keys[k].comKp = std::fmax(0, t[kKP + 4]);
+      keys[k].comZ = t[kKP + 5];
+      keys[k].pitch = t[kKP + 6];
+      keys[k].legStiff = clamp(t[kKP + 7], 0.05, 1.5);
+      keys[k].armStiff = clamp(t[kKP + 8], 0.05, 1.5);
+      keys[k].shin = t[kKP + 9];
+      keys[k].foot = t[kKP + 10];
+    }
+    return keys;
+  };
+  auto score = [&](const std::vector<KeySpec>& keys) {
+    KeyRun total{0, 0, true};
+    for (mjData* st : starts) {
+      mj_copyData(d, m, st);
+      const KeyRun r = ffPlay(keys, false, false);
+      total.cost += r.cost / starts.size();
+      total.chest += r.chest / starts.size();
+      total.stood = total.stood && r.stood;
+    }
+    return total;
+  };
+  const int samples = (int)env("DW_SAMPLES", 40), elites = (int)env("DW_ELITES", 8), iters = (int)env("DW_CEM_ITERS", 40);
+  Rng rng{0x5eedull + (uint64_t)env("DW_SEED", 1)};
+  std::vector<double> best = mean;
+  KeyRun bestRun = score(init);
+  std::printf("init cost %.3f chest %.2f\n", bestRun.cost, bestRun.chest);
+  for (int it = 0; it < iters; it++) {
+    std::vector<std::vector<double>> th(samples, mean);
+    for (int i = 1; i < samples; i++)
+      for (int j = 0; j < n; j++) th[i][j] += sigma[j] * rng.normal();
+    th[std::min(1, samples - 1)] = best;
+    std::vector<KeyRun> res(samples);
+    for (int i = 0; i < samples; i++) res[i] = score(unpack(th[i]));
+    std::vector<int> order(samples);
+    for (int i = 0; i < samples; i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return res[a].cost < res[b].cost; });
+    if (res[order[0]].cost < bestRun.cost) bestRun = res[order[0]], best = th[order[0]];
+    for (int j = 0; j < n; j++) {
+      if (sigma[j] == 0) continue;
+      double mu = 0, var = 0;
+      for (int e = 0; e < elites; e++) mu += th[order[e]][j] / elites;
+      for (int e = 0; e < elites; e++) var += mju_pow(th[order[e]][j] - mu, 2) / elites;
+      mean[j] = mu;
+      sigma[j] = std::fmax(0.7 * sigma[j] + 0.3 * std::sqrt(var), 0.01);
+    }
+    std::printf("iter %d best %.3f chest %.2f%s | this iter %.3f\n", it, bestRun.cost, bestRun.chest, bestRun.stood ? " stood" : "", res[order[0]].cost);
+    std::fflush(stdout);
+    writeFfSpec(out, unpack(best));
+  }
   return 0;
 }
 
@@ -2894,6 +2820,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (cmd == "keycem" && argc > 5) return keycemCmd(argv[2], argv[3], std::atoi(argv[4]), argv[5]);
+  if (cmd == "ffcem" && argc > 5) return ffcemCmd(argv[2], argv[3], argv[4], argv[5]);
   if (cmd == "ffplay" && argc > 3) return ffplayCmd(argv[2], argv[3], argc > 4 ? std::atoi(argv[4]) : 0);
   if (cmd == "keyplay" && argc > 3) return keyplayCmd(argv[2], argv[3], argc > 4 ? std::atoi(argv[4]) : 0);
   if (cmd == "sketch" && argc > 3) return sketchCmd(argv[2], argv[3], argc > 4 ? std::atoi(argv[4]) : 0);

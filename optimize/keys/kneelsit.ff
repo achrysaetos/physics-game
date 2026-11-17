@@ -1,7 +1,11 @@
-# Hands and knees to standing through a heel sit: toes tucked, push back onto the heels, knees up
-# into a squat on the toes with the hands still down, hands off, stand.
-dur=0.5 hip_y=-1.5 knee=-1.65 ankle_y=-0.1 abdomen_y=0 hand=0.6,0.03,0.0 sup=0.4,0.6,0,0
-dur=1.2 hip_y=-1.8 knee=-2.7 ankle_y=-0.1 abdomen_y=-0.3 hand=0.5,0.05,-0.15 sup=0.3,0.5,0.2,0 com=15 comto=1 pitch=0.6
-dur=1.2 hip_y=-2.4 knee=-2.6 ankle_y=0.4 hand=0.5,0.05,-0.1 sup=0.3,0,0.7,0 com=20 comto=2 comz=0.48 pitch=0.4 until=0.08
-dur=0.6 hand=0.3,0.05,-0.3 sup=0,0,1,0
-dur=1.5 hip_y=-0.1 knee=-0.35 ankle_y=-0.3 abdomen_y=-0.25 hand=0.25,0.0,-0.5 comz=0.85 pitch=0.05
+# Hands and knees to standing through a heel sit: push back onto the heels with the shins flat and
+# the toes tucked, trunk up, onto the toes into a squat, heels down, stand.
+dur=0.4 hip_y=-1.5 knee=-1.65 ankle_y=0 abdomen_y=0 hand=0.6,0.03,0.0 sup=0.4,0.6,0,0
+dur=1.5 hip_y=-1.6 abdomen_y=-0.2 hand=0.5,0.05,-0.3 sup=0.3,0.5,0.2,0 shin=1.6 foot=1.6 pitch=0.5 com=40 comto=2 arms=0.2 legs=0.2 | bal<0.25 up>0.4
+dur=1.0 hip_y=-1.3 abdomen_y=0 hand=0.3,0.1,-0.4 sup=0.1,0.5,0.4,0 pitch=0.2 arms=0.5 legs=0.3 com=20 comto=2 | up>0.8 bal<0.15
+dur=1.2 hip_y=-2.2 sup=0,0,1,0 shin=0.6 foot=1.0 pitch=0.5 com=20 arms=1 legs=1 | pelvis>0.35 bal<0.08
+dur=1.0 hip_y=-2.48 shin=0.55 foot=0 pitch=0.73 | bal<0.08
+! dur=0.4 hip_y=-2.48 knee=-2.3 ankle_y=-0.55 abdomen_y=0 hand=0.3,0.05,-0.3 sup=0,0,1,0 shin=99 foot=99 pitch=99 com=0
+! dur=0.8 hip_y=-2.0 knee=-1.3 ankle_y=-0.3
+! dur=0.6 hip_y=-1.4 knee=-0.7 ankle_y=-0.1
+! dur=1.2 hip_y=-0.27 knee=-0.1 ankle_y=0 hand=0.25,0.0,-0.5
