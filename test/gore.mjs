@@ -73,28 +73,31 @@ try {
   }
 
   {
-    // Drips must leave the wound where the torso is now, not where it was when shot. Drops born this
-    // frame with a drip's low speed are drips; their distance to the torso is checked every frame
-    // from 1 s after the shot, once the zombie has walked on, until a dozen have been seen.
-    const start = await page.evaluate(() => [window.__dw.zombies[0].x, window.__dw.zombies[0].y]);
+    // Drips must leave the wound where the torso is now, not where it was when shot or last frame.
+    // Drops born this frame with a drip's low speed are drips; their distance to the chest's bone is checked every
+    // frame from 1 s after the shot, until a dozen have been seen and the chest has moved 40 cm.
     await page.waitForTimeout(1000);
     const drift = await page.evaluate(() => new Promise((resolve) => {
-      const near = [], t0 = performance.now();
+      const B = window.__dw.bodies(), chest = B.zombies[0].bones[B.segments.indexOf('torso')].matrixWorld;
+      const at = () => [chest.elements[12], chest.elements[13]];
+      const start = at(), near = [], t0 = performance.now();
+      let moved = 0;
       const tick = (now) => {
-        const d = window.__dw.gore().drops, z = window.__dw.zombies[0];
+        const d = window.__dw.gore().drops, [x, y] = at();
+        moved = Math.max(moved, Math.hypot(x - start[0], y - start[1]));
         for (let i = 0; i < d.n; i++) {
           const speed = Math.hypot(d.v[3 * i], d.v[3 * i + 1]);
-          if (d.flags[i] & 1 && d.age[i] <= 0.051 && speed < 0.3) near.push(Math.hypot(d.p[3 * i] - z.x, d.p[3 * i + 1] - z.y));
+          if (d.flags[i] & 1 && d.age[i] === 0 && speed < 0.3) near.push(Math.hypot(d.p[3 * i] - x, d.p[3 * i + 1] - y));
         }
-        if (now - t0 < 4000 || (near.length < 12 && now - t0 < 20000)) requestAnimationFrame(tick);
-        else resolve({ x: z.x, y: z.y, near });
+        if ((now - t0 < 4000 || near.length < 12 || moved < 0.4) && now - t0 < 20000) requestAnimationFrame(tick);
+        else resolve({ moved, near });
       };
       requestAnimationFrame(tick);
     }));
-    const moved = Math.hypot(drift.x - start[0], drift.y - start[1]);
-    const far = drift.near.filter((r) => r > 0.35).length;
-    check('wounds ride the body', moved > 0.3 && drift.near.length >= 5 && far === 0,
-      `torso walked ${fmt(moved)} m; ${drift.near.length} fresh drips seen, ${far} more than 0.35 m from the torso`);
+    const moved = drift.moved;
+    const far = drift.near.filter((r) => r > 0.25).length;
+    check('wounds ride the body', moved > 0.4 && drift.near.length >= 5 && far === 0,
+      `chest moved ${fmt(moved)} m; ${drift.near.length} fresh drips seen, ${far} more than 0.25 m from the chest (farthest ${fmt(Math.max(...drift.near))} m)`);
   }
 
   // Sustained fire for 20 s, so the slow software renderer still gives the percentiles enough frames:
@@ -265,12 +268,13 @@ try {
       const exit = W.wounds.find((w) => w.active && w.z === 0 && w.kind === 'exit');
       const runs = W.runs.filter((r) => r.z === 0 && r.segs.size > 1);
       if (!runs.length || !exit) return { crossed: [], runs: W.runs.filter((r) => r.z === 0 && r.segs.size).length };
-      const end = (r) => W.locate(0, r.tri, r.p, r.p.clone()).world.z;
-      const best = runs.sort((a, b) => end(a) - end(b))[0];
+      // Lowest end in the standing bind pose, so how far it ran down the body does not depend on
+      // how the zombie is bent when this is read.
+      const best = runs.sort((a, b) => a.p.z - b.p.z)[0];
       const at = W.locate(0, best.tri, best.p, best.p.clone());
       return {
         crossed: [...best.segs].map((k) => segs[k]),
-        drop: W.worldPoint(exit, exit.bind.clone()).z - at.world.z,
+        drop: exit.bind.z - best.p.z,
         alpha: await window.__alphaAt(0, at.uv),
         runs: runs.length,
         cloth: S.cloth[S.idx[3 * best.tri]],
@@ -278,7 +282,7 @@ try {
     });
     check('blood runs across segments', run.crossed.length > 1 && run.drop > 0.03 && run.alpha > 0.2,
       run.crossed.length > 1
-        ? `a run from the exit wound crossed ${run.crossed.join(' -> ')}, ending ${fmt(100 * run.drop, 1)} cm lower, painted at alpha ${fmt(run.alpha)} where it ended (need > 1 segment, > 3 cm, > 0.2)`
+        ? `a run from the exit wound crossed ${run.crossed.join(' -> ')}, ending ${fmt(100 * run.drop, 1)} cm lower on the standing body, painted at alpha ${fmt(run.alpha)} where it ended (need > 1 segment, > 3 cm, > 0.2)`
         : `no run crossed a segment boundary (${run.runs} runs)`);
   }
   {

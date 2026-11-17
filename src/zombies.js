@@ -75,6 +75,8 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
   return {
     stats,
     zombies,
+    // Bumped with every new pose, so callers caching bone matrices know when theirs are stale.
+    poseVersion: 0,
     geometry,
     segments: fit.segments,
     segmentsOfBody: (z, bodyId) => bodySegments[z].get(bodyId) ?? [],
@@ -85,6 +87,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     // the view are hidden here from a sphere around the pelvis.
     update(pose, camera) {
       const t0 = performance.now();
+      this.poseVersion++;
       camera.updateMatrixWorld();
       frustum.setFromProjectionMatrix(_m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
       for (const z of zombies) {

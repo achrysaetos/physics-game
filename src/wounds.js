@@ -148,12 +148,13 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   const skinned = new Float32Array(3 * S.nv), stamp = new Int32Array(S.nv).fill(-1);
   let epoch = 0;
   const skinMats = Array.from({ length: bodies.segments.length }, () => new THREE.Matrix4());
-  let matsFor = -1;
+  let matsFor = -1, matsVersion = -1;
   function beginQuery(z) {
     epoch++;
     const sk = bodies.zombies[z].mesh.skeleton;
     sk.bones.forEach((bone, k) => skinMats[k].multiplyMatrices(bone.matrixWorld, sk.boneInverses[k]));
     matsFor = z;
+    matsVersion = bodies.poseVersion;
   }
   function vertexWorld(v, out) {
     if (stamp[v] !== epoch) {
@@ -236,7 +237,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   }
 
   function worldPoint(z, tri, b1, b2, out) {
-    if (matsFor !== z) beginQuery(z);
+    if (matsFor !== z || matsVersion !== bodies.poseVersion) beginQuery(z);
     const i0 = S.idx[3 * tri], i1 = S.idx[3 * tri + 1], i2 = S.idx[3 * tri + 2];
     vertexWorld(i0, _a); vertexWorld(i1, _b); vertexWorld(i2, _c);
     return out.set(0, 0, 0).addScaledVector(_a, 1 - b1 - b2).addScaledVector(_b, b1).addScaledVector(_c, b2);
@@ -550,7 +551,6 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     },
 
     update(dt) {
-      matsFor = -1;
       updateWounds(dt);
       paintWork();
       stats.runSegments = runs.reduce((m, r) => Math.max(m, r.segs.size), stats.runSegments);
