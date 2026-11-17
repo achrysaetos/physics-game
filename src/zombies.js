@@ -64,7 +64,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
   // The drawn levels, then the shadow's skin.
   const geometries = [geometry, ...asset.lods.map(over), over(asset.shadowIndex)];
   const lowest = geometries.length - 2, shadow = lowest + 1;
-  const hairGeom = hairGeometry(asset, fit);
+  const [hairNear, hairFar] = hairGeometry(asset, fit);
   const bodySegments = [];
 
   const zombies = [];
@@ -95,7 +95,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     });
     meshes[shadow].layers.set(SHADOW_LAYER);
     // Its material comes with the zombie's blood layer (src/wounds.js).
-    const hair = new THREE.SkinnedMesh(hairGeom);
+    const hair = new THREE.SkinnedMesh(hairNear);
     hair.bind(skeleton, new THREE.Matrix4());
     hair.frustumCulled = false;
     hair.receiveShadow = true;
@@ -140,6 +140,8 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     correcting: true,
     levels: [...LEVELS],
     hairReach: HAIR_REACH,
+    // From this level of detail on the crop draws fewer shells.
+    hairFarLevel: 1,
     // Bumped with every new pose, so callers caching bone matrices know when theirs are stale.
     poseVersion: 0,
     geometry,
@@ -174,6 +176,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
         const seen = frustum.intersectsSphere(_sphere);
         for (let k = 0; k <= lowest; k++) z.meshes[k].visible = seen && k === level;
         z.hair.visible = seen && d < this.hairReach;
+        z.hair.geometry = level < this.hairFarLevel ? hairNear : hairFar;
       });
       stats.updateMs = performance.now() - t0;
     },

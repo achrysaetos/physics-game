@@ -4,7 +4,8 @@
 // largest and smallest stretch of the triangle's deformation, 1 when it keeps its shape. Skin that is stretched past 1.3 or squeezed below 0.7
 // reads as rubber at a glance.
 // usage: NODE_PATH=$(npm root -g) [SCENE=b] node test/stretch.mjs [heat.png] [frames.json]
-//   heat.png: stills of the worst frame's shoulders, skin shaded by stretch (red) and squeeze (blue)
+//   heat.png: stills of the shoulders, skin shaded by stretch (red) and squeeze (blue), without
+//   and with the shoulder correctives
 //   frames.json: every frame's bone matrices, for comparing skinning schemes offline
 import { createRequire } from 'module';
 import { spawn } from 'child_process';
@@ -127,14 +128,18 @@ try {
   const stills = [];
   const snap = async (label) => {
     if (!heat) return;
-    await page.evaluate(() => window.__heat(true));
-    for (const eye of [[-0.3, -0.6, 0.15], [0.4, -0.5, 0.2]]) {
-      await page.evaluate((e) => {
-        const B = window.__dw.bodies(), m = B.zombies[0].bones[B.segments.indexOf('upper_arm_right')].matrixWorld.elements;
-        window.__dw.view = { follow: false, eye: [m[12] + e[0], m[13] + e[1], m[14] + e[2]], look: [m[12], m[13], m[14] - 0.05] };
-      }, eye);
+    for (const corrected of [false, true]) {
+      await page.evaluate((c) => { window.__dw.bodies().correcting = c; }, corrected);
       await film(0);
-      stills.push({ label, png: (await page.screenshot({ type: 'jpeg', quality: 85 })).toString('base64') });
+      await page.evaluate(() => window.__heat(true));
+      for (const eye of [[-0.3, -0.6, 0.15], [0.4, -0.5, 0.2]]) {
+        await page.evaluate((e) => {
+          const B = window.__dw.bodies(), m = B.zombies[0].bones[B.segments.indexOf('upper_arm_right')].matrixWorld.elements;
+          window.__dw.view = { follow: false, eye: [m[12] + e[0], m[13] + e[1], m[14] + e[2]], look: [m[12], m[13], m[14] - 0.05] };
+        }, eye);
+        await film(0);
+        stills.push({ label: `${label}, ${corrected ? 'with' : 'without'} correctives`, png: (await page.screenshot({ type: 'jpeg', quality: 85 })).toString('base64') });
+      }
     }
     await page.evaluate(() => { window.__heat(false); window.__dw.view = null; });
   };

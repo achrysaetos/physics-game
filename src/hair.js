@@ -56,6 +56,11 @@ function strandTexture() {
 }
 let strands = null;
 
+// The shells drawn further away (from hairFarLevel in src/zombies.js), spaced out to the full length: there
+// the crop is a few dozen pixels tall and four layers read as seven.
+const FAR_SHELLS = [1, 3, 5, 6];
+
+// The crop's shells near and far, sharing their vertices.
 export function hairGeometry(asset, fitted) {
   const { hair, index, skinIndex, skinWeight, uv: uvs } = asset;
   const P = fitted.position, N = fitted.normal;
@@ -106,8 +111,7 @@ export function hairGeometry(asset, fitted) {
       }
     });
   }
-  const idx = new Uint32Array(tris.length * SHELLS);
-  for (let s = 0; s < SHELLS; s++) for (let t = 0; t < tris.length; t++) idx[s * tris.length + t] = s * nv + local.get(tris[t]);
+  const shells = (list) => Uint32Array.from(list.flatMap((s) => tris.map((v) => s * nv + local.get(v))));
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
@@ -117,9 +121,13 @@ export function hairGeometry(asset, fitted) {
   g.setAttribute('cover', new THREE.BufferAttribute(cover, 1));
   g.setAttribute('skinIndex', new THREE.BufferAttribute(si, 4));
   g.setAttribute('skinWeight', new THREE.BufferAttribute(sw, 4));
-  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.setIndex(new THREE.BufferAttribute(shells([...Array(SHELLS).keys()]), 1));
   g.computeBoundingSphere();
-  return g;
+  const far = new THREE.BufferGeometry();
+  for (const [name, a] of Object.entries(g.attributes)) far.setAttribute(name, a);
+  far.setIndex(new THREE.BufferAttribute(shells(FAR_SHELLS), 1));
+  far.boundingSphere = g.boundingSphere;
+  return [g, far];
 }
 
 // The hair of one zombie, reading that zombie's blood layer.
