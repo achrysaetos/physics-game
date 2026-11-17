@@ -3,13 +3,20 @@
  "license": "CC0-1.0 (MakeHuman base mesh hm08, released as CC0 in September 2020)",
  "vertices": 14677,
  "triangles": 27036,
+ "lodTriangles": [
+  12318,
+  5628
+ ],
  "layout": [
   "position f32x3",
   "normal f32x3",
   "uv f32x2",
   "skinIndex u8x4",
   "skinWeight u8x4",
-  "index u32x3"
+  "cloth u8",
+  "pad to 4 bytes",
+  "index u32x3",
+  "lodIndex u32x3 per lodTriangles entry"
  ],
  "segments": [
   {

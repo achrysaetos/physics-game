@@ -5,6 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import { bakeTextures, makeShader } from './bake-skin.mjs';
+import { lodIndex } from './body-lod.mjs';
 
 const OUT = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'assets', 'visual');
 const SOURCE = 'https://raw.githubusercontent.com/makehumancommunity/makehuman/master/makehuman/data/3dobjs/base.obj';
@@ -221,7 +222,7 @@ function sculpt(geo, normals, J, skin, nb, shade) {
   const chest = [front(1.15, 1.35, (y) => y > 0.05 && y < 0.14), front(1.15, 1.35, (y) => y < -0.05 && y > -0.14)];
   const belly = front(J['spine-3'][2], J['spine-3'][2] + 0.1, (y) => Math.abs(y) < 0.03);
   const cheeks = [J['r-eye'], J['l-eye']].map((e) => [e[0] - 0.005, e[1] * 1.25, e[2] - 0.045]);
-  const offset = new Float32Array(n);
+  const offset = new Float32Array(n), cloth = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
     if (geo.group[i] !== 'body') continue;
     const p = at(i), nx = normals[3 * i];
@@ -234,6 +235,7 @@ function sculpt(geo, normals, J, skin, nb, shade) {
     let sink = 0;
     for (const c of cheeks) sink += 0.0045 * gauss(Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]), 0.018);
     const s = shade(p, skin.index[4 * i], geo.group[i]);
+    cloth[i] = s.cloth;
     offset[i] = s.cloth ? (p[2] < J['spine-3'][2] ? 0.016 : 0.006) : -sink;
   }
   for (let it = 0; it < 2; it++) {
@@ -244,7 +246,15 @@ function sculpt(geo, normals, J, skin, nb, shade) {
     }
     offset.set(next);
   }
-  for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) P[3 * i + c] += offset[i] * normals[3 * i + c];
+  // Copies of a vertex split by UV seams must move together or the seam opens.
+  const shared = new Map();
+  for (let i = 0; i < n; i++) shared.set(geo.src[i], [...(shared.get(geo.src[i]) ?? []), i]);
+  for (const ids of shared.values()) {
+    const o = ids.reduce((a, i) => a + offset[i], 0) / ids.length;
+    const p = [0, 1, 2].map((c) => P[3 * ids[0] + c] + o * normals[3 * ids[0] + c]);
+    for (const i of ids) P.set(p, 3 * i);
+  }
+  return cloth;
 }
 
 const obj = parseObj(await loadObj(process.argv[2]));
@@ -255,12 +265,18 @@ const geo = buildGeometry(obj, ['body', 'helper-l-eye', 'helper-r-eye']);
 const nb = adjacency(geo);
 const skin = skinWeights(geo, S, assignLines(S, J), nb, 12);
 const restPos = Float32Array.from(geo.pos);
-sculpt(geo, vertexNormals(geo.pos, geo.tris, geo.src), J, skin, nb, makeShader(J, S));
+const cloth = sculpt(geo, vertexNormals(geo.pos, geo.tris, geo.src), J, skin, nb, makeShader(J, S));
 const normals = vertexNormals(geo.pos, geo.tris, geo.src);
 
+// Lower detail index buffers over the same vertices, for zombies further away: [share of skin kept].
+const LODS = [0.45, 0.2];
+const lods = LODS.map((keep) => lodIndex(geo.pos, geo.uv, geo.tris, (t) => geo.group[geo.tris[3 * t]] === 'body', keep));
+
 const n = geo.src.length;
-const parts = [geo.pos, normals, geo.uv, skin.index, skin.weight, geo.tris];
-const bin = Buffer.concat(parts.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength)));
+const parts = [geo.pos, normals, geo.uv, skin.index, skin.weight, cloth, geo.tris, ...lods];
+const bytes = parts.map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength));
+bytes.splice(6, 0, Buffer.alloc((4 - (n % 4)) % 4));
+const bin = Buffer.concat(bytes);
 const eyes = { right: J['r-eye'], left: J['l-eye'] };
 fs.mkdirSync(OUT, { recursive: true });
 fs.writeFileSync(path.join(OUT, 'body.bin'), bin);
@@ -269,10 +285,11 @@ fs.writeFileSync(path.join(OUT, 'body.json'), JSON.stringify({
   license: 'CC0-1.0 (MakeHuman base mesh hm08, released as CC0 in September 2020)',
   vertices: n,
   triangles: geo.tris.length / 3,
-  layout: ['position f32x3', 'normal f32x3', 'uv f32x2', 'skinIndex u8x4', 'skinWeight u8x4', 'index u32x3'],
+  lodTriangles: lods.map((l) => l.length / 3),
+  layout: ['position f32x3', 'normal f32x3', 'uv f32x2', 'skinIndex u8x4', 'skinWeight u8x4', 'cloth u8', 'pad to 4 bytes', 'index u32x3', 'lodIndex u32x3 per lodTriangles entry'],
   segments: S.map(({ name, from, to, roll }) => ({ name, from, to, roll })),
   joints: J,
   eyes,
 }, (k, v) => (typeof v === 'number' ? +v.toFixed(5) : v), 1));
-console.log(`body: ${n} vertices, ${geo.tris.length / 3} triangles, ${S.length} segments, ${(bin.length / 1e6).toFixed(2)} MB`);
+console.log(`body: ${n} vertices, ${geo.tris.length / 3} triangles (${lods.map((l) => l.length / 3).join(', ')} at lower detail), ${S.length} segments, ${(bin.length / 1e6).toFixed(2)} MB`);
 if (!process.env.NO_BAKE) bakeTextures({ geo: { ...geo, pos: restPos }, normals, J, skin, S, out: OUT });
