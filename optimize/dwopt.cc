@@ -5,6 +5,8 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -1843,9 +1845,22 @@ int knockdownCmd(int first, int n, bool light = false) {
     int stage = -1;
     std::string log;
     int last = -1;
+    // DW_COMACC (with a -DWBC_DEBUG_QP build, whose QP prints the COM acceleration it plans): each
+    // step's COM acceleration as it happened, over the first DW_COMACC s of the tracked rise.
+    const double comAccFor = env("DW_COMACC", 0);
+    double comHist[3][3] = {}, trackFrom = -1;
     for (int i = 1; i <= (int)std::lround(12.5 / 0.005); i++) {
+      if (comAccFor > 0 && trackFrom >= 0 && i * 0.005 - trackFrom < comAccFor) std::printf("step %d\n", i);
       dw_step(1);
       const double t = i * 0.005;
+      if (comAccFor > 0) {
+        if (trackFrom < 0 && z.brain == Brain::GettingUp && z.stage == Stage::Track) trackFrom = t;
+        std::memmove(comHist[1], comHist[0], sizeof(comHist[0]) * 2);
+        mju_copy3(comHist[0], d->subtree_com + 3 * z.torso);
+        if (trackFrom >= 0 && t - trackFrom < comAccFor + 0.01)
+          std::printf("actual step %d com acc %.2f %.2f %.2f\n", i - 1, (comHist[0][0] - 2 * comHist[1][0] + comHist[2][0]) / (0.005 * 0.005),
+                      (comHist[0][1] - 2 * comHist[1][1] + comHist[2][1]) / (0.005 * 0.005), (comHist[0][2] - 2 * comHist[1][2] + comHist[2][2]) / (0.005 * 0.005));
+      }
       if (fellAt < 0 && z.brain != Brain::Walk) fellAt = t;
       if (fellAt >= 0 && z.brain == Brain::Walk && z.falls > 0) reached = std::max(reached, 5);
       if (z.brain == Brain::GettingUp) {
@@ -3144,6 +3159,263 @@ int trackRefCmd(int clip, bool mirror, const std::string& from, int idx, double 
   return 0;
 }
 
+// ---- train/getup: the GPU trainer's model, starts and references, from the game's own code ----
+
+// One zombie on train/arena.xml, compiled and set up exactly as the game does it (de Leva masses,
+// affine actuators, floor friction), saved as MJCF that any MuJoCo 4 loads, with a .json of the
+// addresses and muscle table. MJCF keeps six digits, so .arrays holds every numeric array of the
+// game's model at full precision for the trainer to write over its compile (train/getup/model.py).
+// Exits 1 if the MJCF does not recompile here to the same model within that rounding.
+int exportModelCmd(const std::string& out) {
+  const char* arenaPath = "/train/arena.xml";
+  initWorld(1, arenaPath);
+  const Zombie& z = zombies[0];
+  mjSpec* spec = buildWorld(slurp(root() + arenaPath).c_str(), slurp(root() + "/assets/humanoid.xml").c_str(), 1);
+  for (int a = 0; a < kActCount; a++) {
+    mjsActuator* act = mjs_asActuator(mjs_findElement(spec, mjOBJ_ACTUATOR, (std::string("z0_") + kActuators[a].name).c_str()));
+    act->biastype = mjBIAS_AFFINE;
+    act->ctrllimited = mjLIMITED_FALSE;
+    act->forcelimited = mjLIMITED_TRUE;
+    act->forcerange[0] = -kActuators[a].maxTorque / act->gear[0];
+    act->forcerange[1] = kActuators[a].maxTorque / act->gear[0];
+  }
+  mjModel* saved = mj_compile(spec, nullptr);
+  std::vector<char> xml(1 << 20);
+  char err[512] = "";
+  if (!saved || mj_saveXMLString(spec, xml.data(), (int)xml.size(), err, sizeof(err)) != 0) {
+    std::fprintf(stderr, "save failed: %s %s\n", err, mjs_getError(spec));
+    return 1;
+  }
+  mj_deleteModel(saved);
+  mj_deleteSpec(spec);
+  std::ofstream(out + ".xml") << xml.data();
+  mjSpec* back = mj_parseXMLString(xml.data(), nullptr, err, sizeof(err));
+  mjModel* m2 = back ? mj_compile(back, nullptr) : nullptr;
+  if (!m2) {
+    std::fprintf(stderr, "reload failed: %s\n", err);
+    return 1;
+  }
+  // Every numeric array of the reloaded model against the game's, but the muscle fields drive()
+  // rewrites each step and acc0, which the compiler derives from them.
+  const std::set<std::string> perStep = {"actuator_gainprm", "actuator_biasprm", "actuator_forcerange", "actuator_acc0"};
+  double worst = 0;
+  std::string worstName = "-";
+  int mismatched = 0;
+  {
+    MJMODEL_POINTERS_PREAMBLE(m)
+#define X(type, name, nr, nc)                                                                        \
+  if (perStep.count(#name)) {                                                                        \
+  } else if ((std::is_same<type, mjtNum>::value || std::is_same<type, int>::value) && m->nr == m2->nr) { \
+    for (long i = 0; i < (long)m->nr * (nc); i++) {                                                  \
+      const double gap = std::fabs((double)m->name[i] - (double)m2->name[i]);                       \
+      if (gap > worst) worst = gap, worstName = #name;                                              \
+    }                                                                                                \
+  } else if (m->nr != m2->nr) {                                                                      \
+    mismatched++;                                                                                    \
+  }
+    MJMODEL_POINTERS
+#undef X
+  }
+  std::printf("recompiled MJCF vs game model: worst gap %.3g in %s, %d arrays of another size\n", worst, worstName.c_str(), mismatched);
+  mj_deleteModel(m2);
+  mj_deleteSpec(back);
+  if (worst > 1e-3 || mismatched) return 1;
+  {
+    std::ofstream bin(out + ".arrays", std::ios::binary);
+    auto put = [&](const char* name, char type, long count, const void* data, size_t size) {
+      const uint16_t len = (uint16_t)std::strlen(name);
+      const int64_t n = count;
+      bin.write((const char*)&len, 2).write(name, len).write(&type, 1).write((const char*)&n, 8).write((const char*)data, count * size);
+    };
+    MJMODEL_POINTERS_PREAMBLE(m)
+#define X(type, name, nr, nc)                                                                                         \
+  if (std::is_same<type, mjtNum>::value) put(#name, 'd', (long)m->nr * (nc), m->name, sizeof(type));                  \
+  else if (std::is_same<type, int>::value) put(#name, 'i', (long)m->nr * (nc), m->name, sizeof(type));
+    MJMODEL_POINTERS
+#undef X
+  }
+  std::ofstream j(out + ".json");
+  j.precision(9);
+  j << "{\n  \"timestep\": " << m->opt.timestep << ", \"integrator\": " << m->opt.integrator << ",\n";
+  j << "  \"qpos\": " << z.qpos << ", \"dof\": " << z.dof << ", \"mass\": " << z.mass << ",\n";
+  auto body = [&](const char* name, int id) { j << "\"" << name << "\": " << id; };
+  j << "  \"body\": {";
+  body("torso", z.torso), j << ", ", body("pelvis", z.pelvis), j << ", ";
+  body("foot_right", z.foot[0]), j << ", ", body("foot_left", z.foot[1]), j << ", ";
+  body("shin_right", z.shin[0]), j << ", ", body("shin_left", z.shin[1]), j << ", ";
+  body("hand_right", z.hand[0]), j << ", ", body("hand_left", z.hand[1]), j << ", ";
+  body("head", z.site[1]);
+  j << "},\n  \"actuators\": [\n";
+  for (int a = 0; a < kActCount; a++) {
+    const int act = z.act[a];
+    const double* r = m->jnt_range + 2 * z.jnt[a];
+    j << "    {\"name\": \"" << kActuators[a].name << "\", \"id\": " << act << ", \"qpos\": " << z.jq[a] << ", \"dof\": " << z.jd[a]
+      << ", \"gear\": " << m->actuator_gear[6 * act] << ", \"kp\": " << kActuators[a].kp << ", \"kd\": " << kActuators[a].kd
+      << ", \"max_torque\": " << kActuators[a].maxTorque << ", \"range\": [" << r[0] << ", " << r[1] << "]}" << (a + 1 < kActCount ? ",\n" : "\n");
+  }
+  j << "  ]\n}\n";
+  std::printf("%s.xml: nq %d nv %d nu %d ngeom %d nbody %d, zombie mass %.2f kg\n", out.c_str(), (int)m->nq, (int)m->nv, (int)m->nu, (int)m->ngeom,
+              (int)m->nbody, z.mass);
+  return 0;
+}
+
+// Which way it lies: the chest's forward axis up is on the back, down is on the front.
+const char* lieTag(const Zombie& z) {
+  const double fwdZ = d->xmat[9 * z.torso + 6];
+  return fwdZ > 0.5 ? "back" : fwdZ < -0.5 ? "front" : "side";
+}
+
+// Light knockdowns (test/getup.mjs lightKnockdown) on seeds first..first+n-1; each time the brain
+// decides to get up, the state is a start. Use seeds no test or tuning run uses.
+int harvestLightCmd(int first, int n, const std::string& out) {
+  initWorld(1);
+  std::ofstream f(out, std::ios::app);
+  const Zombie& z = zombies[0];
+  int got = 0, count[3] = {0, 0, 0};
+  for (int seed = first; seed < first + n; seed++) {
+    uint32_t a = seed;
+    auto rnd = [&] { return mulberry(a) / 4294967296.0; };
+    const double ang = rnd() * 2 * mjPI, r = 3 + rnd() * 3, walk = 1 + rnd();
+    rnd();
+    dw_set_player(0, 0, 0);
+    dw_respawn(0, r * std::cos(ang), r * std::sin(ang), ang + mjPI);
+    dw_step((int)std::lround(walk / 0.005));
+    lightKnock(lightPlan(rnd));
+    Brain last = z.brain;
+    for (int i = 0; i < (int)(12 / 0.005); i++) {
+      dw_step(1);
+      if (last == Brain::Fallen && z.brain == Brain::GettingUp) {
+        const char* lie = lieTag(z);
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "%s-%d-%d", lie, seed, i);
+        Start st = capture(z, tag);
+        st.tone = z.tone;
+        writeStart(f, st);
+        got++;
+        count[lie[0] == 'b' ? 0 : lie[0] == 's' ? 1 : 2]++;
+      }
+      last = z.brain;
+    }
+  }
+  std::printf("%d starts (back %d, side %d, front %d) from seeds %d..%d appended to %s\n", got, count[0], count[1], count[2], first, first + n - 1, out.c_str());
+  return 0;
+}
+
+// Reference poses for the trainer's motion prior, one line each: source, mirrored, time, then qpos
+// of the zombie placed on the floor. The baked clips (core/getup.h) at their own rate and the CMU
+// subject 140 get-ups (optimize/data) at half theirs, each also mirrored.
+int refDumpCmd(const std::string& out) {
+  initWorld(1, "/optimize/floor.xml");
+  const Zombie& z = zombies[0];
+  std::ofstream f(out);
+  f.precision(6);
+  auto emit = [&](const std::string& src, int mirror, double t) {
+    f << src << ' ' << mirror << ' ' << t;
+    for (int i = 0; i < kNq; i++) f << ' ' << d->qpos[z.qpos + i];
+    f << '\n';
+  };
+  int lines = 0;
+  for (int c = 0; c < kRefClipCount; c++)
+    for (int mirror = 0; mirror < 2; mirror++)
+      for (int k = 0; k < kRefClips[c].n; k++) {
+        RefPose ref;
+        refSample(c, mirror, k / (double)kRefRate, ref);
+        placePose(ref.q, ref.torso, 0, 0);
+        emit("clip" + std::to_string(c), mirror, k / (double)kRefRate), lines++;
+      }
+  for (const char* trial : {"140_01", "140_08"}) {
+    const std::vector<Pose> poses = readPoses(root() + "/optimize/data/getup-" + trial + ".tsv");
+    for (size_t k = 0; k < poses.size(); k += 2)
+      for (int mirror = 0; mirror < 2; mirror++) {
+        double q[kActCount], t[4];
+        if (mirror) mirrorPose(poses[k].q, poses[k].torso, q, t);
+        else mju_copy(q, poses[k].q, kActCount), mju_copy4(t, poses[k].torso);
+        placePose(q, t, 0, 0);
+        emit(std::string("cmu") + trial, mirror, poses[k].t), lines++;
+      }
+  }
+  std::printf("%d reference poses to %s\n", lines, out.c_str());
+  return 0;
+}
+
+// ---- The learned get-up (core/getup_policy.h) on the exact model ----
+
+// Puts start st into zombie 0 with its tone and strength, the network's memory cleared.
+void policyStart(const Start& st) {
+  Zombie& z = zombies[0];
+  loadStart(d, st);
+  mju_copy(z.strength, st.strength, kActCount);
+  z.tone = st.tone;
+  for (float& a : z.getupAct) a = 0;
+}
+
+// One physics step with the policy, not the brain, driving zombie 0: what GetupEnv.step does.
+void policyPhysics(int i) {
+  Zombie& z = zombies[0];
+  if (i % kGetupEvery == 0) {
+    float obs[kGetupObs];
+    getupObserve(z, obs);
+    getupForward(obs, z.getupAct);
+  }
+  mj_step1(m, d);
+  senseFeet();
+  getupDrive(z);
+  mj_step2(m, d);
+}
+
+// Observation and command at each of `steps` policy steps from start idx, for train/getup/parity.py.
+int policyObsCmd(const std::string& startsPath, int idx, int steps) {
+  initWorld(1, "/train/arena.xml");
+  policyStart(readStarts(startsPath)[idx]);
+  const Zombie& z = zombies[0];
+  for (int k = 0; k < steps; k++) {
+    float obs[kGetupObs];
+    getupObserve(z, obs);
+    std::printf("obs");
+    for (float v : obs) std::printf(" %.7g", v);
+    for (int i = 0; i < kGetupEvery; i++) policyPhysics(k * kGetupEvery + i);
+    std::printf("\nact");
+    for (float v : z.getupAct) std::printf(" %.7g", v);
+    std::printf("\nstand %d\n", (int)getupStands(z));
+  }
+  return 0;
+}
+
+// The policy from starts first..first+n-1 on the game's own physics: stood (hand-off held 0.2 s
+// within 5 s, as in training) and when, per start and per way it lay.
+int policyEvalCmd(const std::string& startsPath, int first, int n) {
+  initWorld(1, "/train/arena.xml");
+  const std::vector<Start> starts = readStarts(startsPath);
+  const Zombie& z = zombies[0];
+  std::map<std::string, std::pair<int, int>> byLie;
+  double timeSum = 0;
+  int stood = 0, ran = 0;
+  for (int s = first; s < first + n && s < (int)starts.size(); s++) {
+    policyStart(starts[s]);
+    int hold = 0;
+    double at = -1, peak = 0;
+    for (int i = 0; i < (int)std::lround(5.0 / 0.005) && at < 0; i++) {
+      policyPhysics(i);
+      peak = std::fmax(peak, d->subtree_com[3 * z.torso + 2]);
+      if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 100) == 0) dumpFrame(i * 0.005);
+      if ((i + 1) % kGetupEvery) continue;
+      hold = getupStands(z) ? hold + 1 : 0;
+      if (hold >= 8) at = (i + 1) * 0.005;
+    }
+    const std::string lie = starts[s].tag.substr(0, starts[s].tag.find('-'));
+    byLie[lie].second++;
+    byLie[lie].first += at > 0;
+    stood += at > 0;
+    timeSum += at > 0 ? at : 0;
+    ran++;
+    if (!std::getenv("DW_FRAMES")) std::printf("start %d %s: %s, peak COM %.2f m\n", s, starts[s].tag.c_str(), at > 0 ? (std::to_string(at) + " s").c_str() : "did not stand", peak);
+  }
+  std::printf("stood %d/%d", stood, ran);
+  for (const auto& [lie, c] : byLie) std::printf(", %s %d/%d", lie.c_str(), c.first, c.second);
+  std::printf("; mean time to stand %.2f s\n", stood ? timeSum / stood : 0.0);
+  return 0;
+}
+
 int bench() {
   initWorld(1);
   dw_respawn(0, 4, 0, mjPI);
@@ -3159,6 +3431,11 @@ int bench() {
 int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "parity") return parity();
+  if (cmd == "exportmodel" && argc > 2) return exportModelCmd(argv[2]);
+  if (cmd == "harvestlight" && argc > 4) return harvestLightCmd(std::atoi(argv[2]), std::atoi(argv[3]), argv[4]);
+  if (cmd == "refdump" && argc > 2) return refDumpCmd(argv[2]);
+  if (cmd == "policyobs" && argc > 4) return policyObsCmd(argv[2], std::atoi(argv[3]), std::atoi(argv[4]));
+  if (cmd == "policyeval" && argc > 4) return policyEvalCmd(argv[2], std::atoi(argv[3]), std::atoi(argv[4]));
   if (cmd == "bench") return bench();
   if (cmd == "wbcstand") return wbcStandCmd();
   if (cmd == "keyinfo" && argc > 2) return keyInfoCmd(argv[2]);

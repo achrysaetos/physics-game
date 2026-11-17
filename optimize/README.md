@@ -38,6 +38,13 @@ Each lab replays a test's scene natively in seconds. Set `DW_ROOT` to the repo r
 | `dwopt bake <out.h> Name=<keys or tsv>...` (the game's: `Rise=optimize/keys/rise.keys Sit=optimize/keys/sit.keys`) | key files or retargeted mocap (`optimize/data/getup-*.tsv`) | writes the reference table (`core/getup.h`) after checking the left-right mirror |
 | `dwopt refframes <clip> <mirror> <every>` | a baked reference, posed frame by frame | stick frames for `view.py` |
 | `dwopt trackref <clip> <mirror> <from> <idx> [s]` | the tracked get-up (`trackStep`) from `<from>`; `DW_T0` is where in the reference it starts | COM, chest and reference clock per 0.25 s; `DW_FRAMES` draws it; build with `DWFLAGS=-DWBC_DEBUG` for support, contacts and point goals |
+| `dwopt exportmodel <out>` | one zombie on `train/arena.xml`, as the game compiles it | `<out>.xml`, `<out>.arrays` (every numeric array at full precision) and `<out>.json` (addresses, muscle table) for `train/getup`; fails if the MJCF does not recompile to the game's model |
+| `dwopt harvestlight <first> <n> <out>` | `dwopt light` knockdowns | appends a start (tagged back, side or front) each time the brain decides to get up |
+| `dwopt refdump <out>` | the baked clips and the CMU 140 get-ups, each mirrored | one line of qpos per reference pose, for the trainer's pose prior |
+| `dwopt policyobs <starts> <i> <steps>` | the learned get-up (`core/getup_policy.h`) from one start | its observation and command each policy step, for `train/getup/parity.py` |
+| `dwopt policyeval <starts> <first> <n>` | the learned get-up on the exact core, brain off for that zombie | per start: time to the hand-off or not; totals by back, side and front |
+
+`DW_COMACC=<s> dwopt light ...`, built with `DWFLAGS=-DWBC_DEBUG_QP`, prints the COM acceleration the whole-body QP plans next to the one that happened, over the first `s` of each tracked rise.
 
 `node test/trackcost.mjs [down] [s]` (with `TUNE=kTrackEvery=4,...`) shoves `down` of 20 zombies over at once and prints the wasm step cost by how many run the tracked get-up.
 

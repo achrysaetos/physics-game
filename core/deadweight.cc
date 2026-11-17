@@ -434,6 +434,7 @@ struct Zombie {
   int qpos, dof;
   int jnt[kActCount], jq[kActCount], jd[kActCount], act[kActCount];
   double strength[kActCount];
+  float getupAct[kActCount];  // the learned get-up's last command, -1..1 over each joint's range
   double stagger;
   Wound wounds[kMaxWounds];
   double startle;     // 1 at a hit, then fades
@@ -3815,22 +3816,17 @@ void destroy() {
   zombies.clear();
 }
 
-}  // namespace
+#include "getup_policy.h"
 
-extern "C" {
-
-EMSCRIPTEN_KEEPALIVE const char* dw_error() { return error; }
-
-// Returns ngeom, or -1 with dw_error() set.
-EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, int nzombies) {
-  destroy();
-  error[0] = 0;
+// The arena with nzombies copies of the body, as a spec the caller compiles and deletes; null with
+// `error` set when the XML is bad.
+mjSpec* buildWorld(const char* arenaXml, const char* zombieXml, int nzombies) {
   mjSpec* world = mj_parseXMLString(arenaXml, nullptr, error, sizeof(error));
-  if (!world) return -1;
+  if (!world) return nullptr;
   mjSpec* body = mj_parseXMLString(zombieXml, nullptr, error, sizeof(error));
   if (!body) {
     mj_deleteSpec(world);
-    return -1;
+    return nullptr;
   }
   mjsMaterial* skin = mjs_asMaterial(mjs_findElement(body, mjOBJ_MATERIAL, "body"));
   if (skin) {
@@ -3842,7 +3838,7 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
   if (!scaleToHumanMass(body)) {
     mj_deleteSpec(world);
     mj_deleteSpec(body);
-    return -1;
+    return nullptr;
   }
 
   if (mjsElement* floor = mjs_findElement(world, mjOBJ_GEOM, "floor")) mjs_asGeom(floor)->friction[0] = kFloorFriction;
@@ -3861,14 +3857,29 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
       std::snprintf(error, sizeof(error), "attach failed: %s", mjs_getError(world));
       mj_deleteSpec(world);
       mj_deleteSpec(body);
-      return -1;
+      return nullptr;
     }
   }
+  mj_deleteSpec(body);
   world->memory = (16 + 4 * (mjtSize)nzombies) << 20;
+  return world;
+}
+
+}  // namespace
+
+extern "C" {
+
+EMSCRIPTEN_KEEPALIVE const char* dw_error() { return error; }
+
+// Returns ngeom, or -1 with dw_error() set.
+EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, int nzombies) {
+  destroy();
+  error[0] = 0;
+  mjSpec* world = buildWorld(arenaXml, zombieXml, nzombies);
+  if (!world) return -1;
   m = mj_compile(world, nullptr);
   if (!m) std::snprintf(error, sizeof(error), "compile failed: %s", mjs_getError(world));
   mj_deleteSpec(world);
-  mj_deleteSpec(body);
   if (!m) return -1;
   d = mj_makeData(m);
 
@@ -4032,6 +4043,10 @@ EMSCRIPTEN_KEEPALIVE double dw_zombie_external_wrench() {
 }
 
 EMSCRIPTEN_KEEPALIVE double dw_zombie_mass(int zi) { return zombies[zi].mass; }
+
+// One step of the learned get-up for zombie zi (observe, run the network, set its muscles). Not
+// called by the brain yet, whose next control() overrides the muscles; test/policycost.mjs prices it.
+EMSCRIPTEN_KEEPALIVE void dw_getup_policy(int zi) { getupStep(zombies[zi]); }
 
 // Dev lever: overrides one walking gain (see Tune) so tuning sweeps need no rebuild.
 EMSCRIPTEN_KEEPALIVE void dw_tune(int i, double v) {

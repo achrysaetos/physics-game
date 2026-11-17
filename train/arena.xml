@@ -5,7 +5,8 @@
   <visual><map zfar="30"/></visual>
   <worldbody>
     <geom name="floor" type="plane" size="400 400 0.1" condim="3"/>
-    <body name="player" mocap="true" pos="0 0 -50">
+    <!-- The player is parked above, not under, the floor: MJX collides a static body with the plane. -->
+    <body name="player" mocap="true" pos="0 0 50">
       <geom name="player" type="capsule" size="0.3 0.6" group="3" condim="3"/>
     </body>
   </worldbody>
