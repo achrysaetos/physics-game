@@ -65,8 +65,27 @@ force on the center of mass delivered through the loaded leg, trunk orientation 
 loaded hip, and SIMBICON-style swing foot placement from the center of mass's position and
 velocity (Yin, Loken and van de Panne 2007). A motion-capture walk cycle sets the stance knee,
 the swing foot's clearance and the abdomen's motion. Leg hits weaken that leg's motors, so it
-limps. A shotgun blast or repeated hits overwhelm it, the muscles give out and it falls. Down on
-its back with working legs it tries the motion-capture get-up once, then crawls on hands and knees.
+limps. A shotgun blast or repeated hits overwhelm it, the muscles give out and it falls.
+
+## Blood and the floor
+
+Every wound bleeds at a rate set by where it is and how hard it was hit (`kBodyLimbs` in the core).
+Limb wounds clot over minutes; chest and belly wounds do not. The blood lost lowers muscle tone
+and strength from 15% of the blood volume, takes consciousness between 30% and 40%, and kills at
+50%, following the ATLS hemorrhage classes. Untreated, a shotgun blast to the chest kills in about
+three and a half minutes and a 9 mm round to it in about fifteen; a round through the thigh clots.
+
+A zombie on the floor that is too hurt to rise stays down. It writhes, curls round its wounds,
+lies still and breathes, strains to push up and collapses, rolls onto its side, reaches toward the
+player, grabs the player's ankle when it is within reach, and drags itself on its forearms toward
+the player. Each zombie leans toward some of these more than others, and what it has just done it
+is least likely to do again. The grab is a hand pressed on the player's leg through contact only;
+nothing holds it there. As the blood runs out it goes agonal: the stare fixes, the gasps slow, the
+limbs still, then it dies.
+
+`zombieState()` carries the blood lost, the bleeding rate, consciousness, the floor activity,
+hands on the player and whether it is too hurt to rise; `test/state.mjs` reads the field and
+activity names from the core source.
 
 - `test/realism.mjs` is the realism judge. `test/gaitlab.mjs` is the tuning bench for the
   controller's gains. `test/scenefilm.mjs` films a scripted scene at exact sim times.

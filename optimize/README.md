@@ -26,6 +26,9 @@ Each lab replays a test's scene natively in seconds. Set `DW_ROOT` to the repo r
 | `dwopt roll <starts> <s>` | harvested lying states | how many roll face down; with `DW_STAGE=<n>`, how many stand from that get-up stage |
 | `dwopt tuck <starts> <i> <hip> <knee> <push>` | one lying state | hip and chest height under a held tuck pose |
 | `dwopt crouch <starts> <i> <pitch> <hip> <knee> <rise>` | a teleported crouch | whether the walk's balance stands it up |
+| `dwopt light <first> <n>` | `test/reflexes.mjs` light knockdowns (shove or trip at full strength) | per seed: stood time, peaks, brain and stage timeline |
+| `dwopt down <seed> <s> <near>` | `test/reflexes.mjs` shotgun knockdowns, player at the origin or `near` m off | each floor activity as it starts, with blood, consciousness and grip; `DW_FORCE=<n>` holds one activity, `DW_TRACE=<t>` prints breathing from `t` |
+| `dwopt drag <starts> <s>` | harvested lying states | army-crawl speed toward the player (`DW_SPLIT=0/1` halves, `DW_FULL=1` full strength) |
 
 `DW_FRAMES=<steps>` on `knockdown`, `legshot` (with `DW_CASE`), `roll` (with `DW_IDX`) and `tuck`
 prints stick-figure frames instead. Draw them with
@@ -41,6 +44,7 @@ with a lab. It copies the binary into the run directory, checkpoints every gener
 python3 optimize/cma.py optimize/bear.params optimize/runs/bear1 40          # knockdowns 1001-1032
 CMA_LAB=legshot python3 optimize/cma.py optimize/kneel2.params optimize/runs/kneel4 40
 CMA_LAB=roll python3 optimize/cma.py optimize/roll.params optimize/runs/roll1 40
+CMA_LAB=drag python3 optimize/cma.py optimize/drag.params optimize/runs/drag1 40
 python3 optimize/apply.py optimize/runs/kneel4/state.json                     # write the best into the core
 ```
 

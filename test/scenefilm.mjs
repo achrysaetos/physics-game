@@ -5,7 +5,7 @@ import { createRequire } from 'module';
 import { spawn } from 'child_process';
 import { PISTOL_IMPULSE, SHOTGUN_IMPULSE, SHOVE_IMPULSE } from '../src/core.js';
 import { tuneOverrides } from './tune.mjs';
-import { knockdownPlan } from './getup.mjs';
+import { knockdownPlan, lightPlan } from './getup.mjs';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
@@ -94,6 +94,26 @@ const SCENES = {
     ...side, eye: [0.6, -2.6, 1.2], lookZ: 0.45,
     events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: k.x, y: k.y, yaw: k.yaw }, { t: k.walk, type: 'shoot', body: k.body, impulse: SHOTGUN_IMPULSE }],
     frames: range(k.walk + 3, 0.5, 12), title: `get-up lab seed ${process.env.SEED ?? 1}: shotgun to the ${k.body} at ${k.walk.toFixed(2)} s`,
+  };
+}
+
+{
+  const k = knockdownPlan(2);
+  SCENES.drag = {
+    follow: true, eye: [1.4, -2.2, 1.8], lookZ: 0.2, showPlayer: true,
+    events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: k.x, y: k.y, yaw: k.yaw }, { t: k.walk, type: 'shoot', body: k.body, impulse: SHOTGUN_IMPULSE }],
+    frames: range(k.walk + 4, 4, 12), title: `shotgun to the ${k.body} at ${k.walk.toFixed(2)} s; on the floor with the player 2 to 4 m off, 4 s apart`,
+  };
+}
+
+{
+  const seed = Number(process.env.SEED ?? 1), k = lightPlan(seed);
+  SCENES.light = {
+    ...side, eye: [0.6, -2.6, 1.2], lookZ: 0.45,
+    events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: k.x, y: k.y, yaw: k.yaw },
+      ...(k.limb ? [{ t: k.walk, type: 'shoot', body: k.limb, impulse: PISTOL_IMPULSE }] : []),
+      { t: k.walk + (k.limb ? 0.2 : 0), type: 'shove', from: k.shoveAngle, impulse: k.shoveImpulse, restore: [0, 0] }],
+    frames: range(k.walk + 0.5, 0.7, 12), title: `light knockdown seed ${seed}: ${k.limb ? `pistol to the ${k.limb}, then ` : ''}a ${k.shoveImpulse.toFixed(0)} N*s shove at full strength; 0.7 s apart`,
   };
 }
 
