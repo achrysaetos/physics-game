@@ -2,6 +2,7 @@
 // plans on the exact model, muscles and damage rules the game runs.
 #include "../core/deadweight.cc"
 
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -1753,6 +1754,7 @@ int legshotCmd() {
   // others.
   const int phases = (int)env("DW_PHASES", 1), phase0 = (int)env("DW_PHASE0", 0);
   int held = 0, total = 0;
+  std::vector<std::array<double, 8>> land;
   for (int ph = phase0; ph < phase0 + phases; ph++)
   for (const Case& c : cases) {
     total++;
@@ -1777,9 +1779,24 @@ int legshotCmd() {
       }
     }
     double kneel = 0, best = 0, near = 0, nearBest = 0, kneelStage = 0, knelt = 0, leadDown = 0;
+    bool landed = false;
     for (int i = 0; i < 1000; i++) {
       dw_step(1);
       const Zombie& zk = zombies[0];
+      if (!landed && zk.brain == Brain::GettingUp && zk.stage == Stage::Kneel && zk.sub == 1) {
+        // The moment the hurt knee lands: where the COM is against the knee and the good foot, in
+        // the hips' heading frame (forward, and out toward the good side).
+        landed = true;
+        const double* P = d->xmat + 9 * zk.pelvis;
+        const double yaw = std::atan2(P[3], P[0]), cy = std::cos(yaw), sy = std::sin(yaw), out = zk.lead == 0 ? -1 : 1;
+        double f[3];
+        footCenter(zk, zk.lead, f);
+        const double* k = d->xpos + 3 * zk.shin[1 - zk.lead];
+        auto fw = [&](const double* a, const double* b) { return cy * (a[0] - b[0]) + sy * (a[1] - b[1]); };
+        auto lt = [&](const double* a, const double* b) { return out * (-sy * (a[0] - b[0]) + cy * (a[1] - b[1])); };
+        const double zero[3] = {0, 0, 0};
+        land.push_back({fw(zk.com, k), lt(zk.com, k), fw(f, k), lt(f, k), bodyZ("pelvis"), (double)zk.footDown[zk.lead], fw(zk.vel, zero), lt(zk.vel, zero)});
+      }
       if (zk.brain == Brain::GettingUp && zk.stage == Stage::Kneel) {
         kneelStage += 0.005;
         if (zk.sub == 1) knelt += 0.005, leadDown += zk.footDown[zk.lead] * 0.005;
@@ -1802,6 +1819,15 @@ int legshotCmd() {
     }
     held += best >= 1;
     std::printf("%s x%d: on one knee %.2f s, near %.2f s, kneel stage %.2f s (knelt %.2f s, good foot down %.2f s), brain %d, chest %.2f\n", c.leg, c.n, best, nearBest, kneelStage, knelt, leadDown, (int)zombies[0].brain, d->xpos[3 * zombies[0].torso + 2]);
+  }
+  if (!land.empty()) {
+    std::array<double, 8> mean{};
+    for (const auto& l : land)
+      for (int k = 0; k < 8; k++) mean[k] += l[k] / land.size();
+    std::printf("hurt knee landed in %zu: then the COM %+.2f m ahead of it and %+.2f m out toward the good side, the good foot %+.2f ahead and %+.2f out, pelvis %.2f m, good foot down in %.0f%%, COM moving %+.2f m/s ahead and %+.2f out (means)\n",
+                land.size(), mean[0], mean[1], mean[2], mean[3], mean[4], 100 * mean[5], mean[6], mean[7]);
+    if (std::getenv("DW_LANDINGS"))
+      for (const auto& l : land) std::printf("  landing: com %+.2f %+.2f foot %+.2f %+.2f pelvis %.2f down %.0f vel %+.2f %+.2f\n", l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]);
   }
   std::printf("held >= 1 s in %d of %d\n", held, total);
   return 0;
@@ -3405,6 +3431,7 @@ struct Rom {
   double neckNorm = 0, neckTotal = 0;
   std::string neckAt;
   double past[kActCount] = {0};  // s spent more than 2 deg past the model's own range
+  int overCases[kActCount] = {0};  // cases in which it went more than 5 deg past an adult's range
   double worstPast[kActCount] = {0};
   std::string worstAt[kActCount];
   Rom() {
@@ -3412,7 +3439,8 @@ struct Rom {
   }
 };
 Rom rom;
-std::string romLabel;
+std::string romLabel, romFlagged;
+bool romOver[kActCount];
 
 double neckNorm(const Zombie& z) {
   const double f = jointPos(z, kNeckY) * 180 / mjPI, x = jointPos(z, kNeckX) * 180 / mjPI, t = jointPos(z, kNeckZ) * 180 / mjPI;
@@ -3430,6 +3458,15 @@ void romStep(int n) {
   const Zombie& z = zombies[0];
   for (int i = 0; i < n; i++) {
     dw_step(1);
+    if (romLabel != romFlagged) romFlagged = romLabel, std::fill(romOver, romOver + kActCount, false);
+    for (const HumanRange& h : kHumanRanges) {
+      const double q = jointPos(z, h.act) * 180 / mjPI;
+      if (!romOver[h.act] && (q < h.lo - 5 || q > h.hi + 5)) {
+        romOver[h.act] = true;
+        rom.overCases[h.act]++;
+        if (std::getenv("DW_ROM_EVENTS")) std::printf("  %s: %s %.0f deg, t %.3f brain %d down %d v %.1f\n", romLabel.c_str(), h.what, q, z.t, (int)z.brain, (int)z.down, d->qvel[z.jd[h.act]]);
+      }
+    }
     for (int a = 0; a < kActCount; a++) {
       const double q = jointPos(z, a) * 180 / mjPI;
       rom.lo[a] = std::fmin(rom.lo[a], q);
@@ -3468,6 +3505,7 @@ int romCmd(int seeds) {
     for (int a = 0; a < kActCount; a++) {
       all.lo[a] = std::fmin(all.lo[a], rom.lo[a]), all.hi[a] = std::fmax(all.hi[a], rom.hi[a]);
       all.past[a] += rom.past[a];
+      all.overCases[a] += rom.overCases[a];
       if (rom.worstPast[a] > all.worstPast[a]) all.worstPast[a] = rom.worstPast[a], all.worstAt[a] = rom.worstAt[a];
     }
     if (rom.neckTotal > all.neckTotal) all.neckTotal = rom.neckTotal, all.neckAt = rom.neckAt;
@@ -3553,15 +3591,16 @@ int romCmd(int seeds) {
   }
   groupDone("light knockdowns");
   merge();
-  std::printf("\n%-32s %16s %16s %16s\n", "joint", "model range", "reached", "adult range");
+  std::printf("\n%-32s %16s %16s %16s %9s\n", "joint", "model range", "reached", "adult range", "cases >5");
   int over = 0;
   for (const HumanRange& h : kHumanRanges) {
     const int j = zombies[0].jnt[h.act];
     const double lo = all.lo[h.act], hi = all.hi[h.act];
     const bool bad = lo < h.lo - 2 || hi > h.hi + 2;
     over += bad;
-    std::printf("%-32s %7.0f .. %4.0f %7.0f .. %4.0f %7.0f .. %4.0f %4s  past own range %.2f s, worst %.0f deg (%s)\n", h.what, m->jnt_range[2 * j] * 180 / mjPI,
-                m->jnt_range[2 * j + 1] * 180 / mjPI, lo, hi, h.lo, h.hi, bad ? "OVER" : "", all.past[h.act], all.worstPast[h.act], all.worstAt[h.act].c_str());
+    std::printf("%-32s %7.0f .. %4.0f %7.0f .. %4.0f %7.0f .. %4.0f %4s %4d  past own range %.2f s, worst %.0f deg (%s)\n", h.what, m->jnt_range[2 * j] * 180 / mjPI,
+                m->jnt_range[2 * j + 1] * 180 / mjPI, lo, hi, h.lo, h.hi, bad ? "OVER" : "", all.overCases[h.act], all.past[h.act], all.worstPast[h.act],
+                all.worstAt[h.act].c_str());
   }
   const bool neckBad = all.neckTotal > kNeckTurn + 2 || all.neckNorm > 1.05;
   std::printf("%-32s %16s %10.0f deg %13.0f deg %s  (%s)\n", "head on chest, whole turn", "", all.neckTotal, kNeckTurn, all.neckTotal > kNeckTurn + 2 ? "OVER" : "", all.neckAt.c_str());
@@ -3598,6 +3637,7 @@ int floorCmd(int first, int n) {
   initWorld(1);
   const Zombie& z = zombies[0];
   int sides = 0, rises = 0, stands = 0, drags = 0;
+  double dragged = 0, dragTime = 0;
   for (int seed = first; seed < first + n; seed++) {
     uint32_t a = seed;
     auto rnd = [&] { return mulberry(a) / 4294967296.0; };
@@ -3623,12 +3663,15 @@ int floorCmd(int first, int n) {
         last = now;
       }
       if (now == Down::Strain) rise = std::fmax(rise, chest - floor);
+      if (now == Down::Drag) dragTime += 0.005;
       if (now == Down::Side && std::fabs(facing(z)) < 0.35) side = true;
     }
     if (last == Down::Drag && dragFrom >= 0) closed += dragFrom - toPlayer();
     sides += side, rises += rise >= 0.06, stands += stood, drags += closed >= 0.2;
+    dragged += closed;
   }
-  std::printf("floor seeds %d..%d: on a side %d, chest lifted >= 6 cm %d, stood %d, dragged >= 20 cm %d of %d\n", first, first + n - 1, sides, rises, stands, drags, n);
+  std::printf("floor seeds %d..%d: on a side %d, chest lifted >= 6 cm %d, stood %d, dragged >= 20 cm %d of %d, %.1f cm/s over %.0f s dragging\n", first, first + n - 1, sides, rises,
+              stands, drags, n, 100 * dragged / std::fmax(1e-9, dragTime), dragTime);
   return 0;
 }
 

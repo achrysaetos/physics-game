@@ -103,6 +103,22 @@ async function twin(name, child, impulse, seconds, probe, x) {
   }
   return w;
 }
+
+// Twin worlds respawned and shot at n points 50 ms apart through the gait cycle, since what one
+// stride does after a hit is chaotic; returns run(shot, base) for each.
+async function phases(n, x, run) {
+  const [base, shot] = [await world(1), await world(1)];
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    for (const core of [base, shot]) {
+      core.respawn(0, x, 0.3, Math.PI);
+      core.step(steps(1.5 + 0.05 * k));
+    }
+    out.push(run(shot, base));
+  }
+  return out;
+}
+const median = (v) => [...v].sort((a, b) => a - b)[v.length >> 1];
 const HAND_RADIUS = 0.04;
 const at = (t, s) => Math.abs(t - s) < DT / 2;
 
@@ -141,19 +157,27 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
 }
 
 {
-  let dip = 0, fell = false;
-  const w = await twin('thigh_left', 'shin_left', PISTOL_IMPULSE, 6, (s, b, t) => {
-    if (t < 0.5) dip = Math.max(dip, 100 * (part(b, 'pelvis')[2] - part(s, 'pelvis')[2]));
-    fell ||= s.zombie(0).brain !== 'Walk';
+  let dip = 0;
+  const w = await twin('thigh_left', 'shin_left', PISTOL_IMPULSE, 0.5, (s, b) => {
+    dip = Math.max(dip, 100 * (part(b, 'pelvis')[2] - part(s, 'pelvis')[2]));
   }, 8);
-  const [base, shot] = [await scene(8), await scene(8)];
-  shoot(shot, 'thigh_left', 'shin_left', PISTOL_IMPULSE);
-  const r0 = [range(base), range(shot)];
-  base.step(steps(6));
-  shot.step(steps(6));
-  const closed = [r0[0] - range(base), r0[1] - range(shot)];
+  const runs = await phases(24, 8, (shot, base) => {
+    shoot(shot, 'thigh_left', 'shin_left', PISTOL_IMPULSE);
+    const r0 = [range(base), range(shot)];
+    let fell = false;
+    for (let i = 0; i < steps(6); i++) {
+      base.step(1);
+      shot.step(1);
+      fell ||= shot.zombie(0).brain !== 'Walk';
+    }
+    return { fell, ratio: (r0[1] - range(shot)) / (r0[0] - range(base)) };
+  });
+  const falls = runs.filter((r) => r.fell).length, ratio = median(runs.map((r) => r.ratio));
   check('pistol thigh: knee buckles', w.hitBody && dip >= 3, `pelvis up to ${fmt(dip, 1)} cm lower than the unshot twin in 0.5 s`);
-  check('pistol thigh: limps slower', !fell && closed[1] < 0.85 * closed[0], `closed ${fmt(closed[1], 2)} m in 6 s against ${fmt(closed[0], 2)} m unshot, fell=${fell}`);
+  // Over 48 phases on r13 it closed 0.26 to 0.40 of the twin's distance, and 0.84 with the hurt leg
+  // not spared; a single round to the thigh fell 0 to 3% of the time on r11 to r13.
+  check('pistol thigh: limps slower', falls <= runs.length / 6 && ratio < 0.6,
+    `closed a median ${fmt(ratio, 2)} of the unshot twin's distance in 6 s (need < 0.6), fell in ${falls} of ${runs.length} gait phases (need <= 1 in 6)`);
 }
 
 {
@@ -217,17 +241,21 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
 }
 
 {
-  const [base, shot] = [await scene(9), await scene(9)];
-  const r0 = [range(base), range(shot)];
-  for (let n = 0; n < 3; n++) {
-    shoot(shot, 'waist_lower', null, PISTOL_IMPULSE);
-    base.step(steps(0.8));
-    shot.step(steps(0.8));
-  }
-  base.step(steps(5));
-  shot.step(steps(5));
-  const closed = [r0[0] - range(base), r0[1] - range(shot)];
-  check('wounds accumulate', shot.zombie(0).brain !== 'Walk' || closed[1] < 0.6 * closed[0], `three gut shots: closed ${fmt(closed[1], 2)} m in 7.4 s against ${fmt(closed[0], 2)} m unshot, state ${shot.zombie(0).brain}, tone ${fmt(shot.zombie(0).tone, 2)}`);
+  const runs = await phases(12, 9, (shot, base) => {
+    const r0 = [range(base), range(shot)];
+    for (let n = 0; n < 3; n++) {
+      shoot(shot, 'waist_lower', null, PISTOL_IMPULSE);
+      base.step(steps(0.8));
+      shot.step(steps(0.8));
+    }
+    base.step(steps(5));
+    shot.step(steps(5));
+    const z = shot.zombie(0);
+    return { down: z.brain !== 'Walk', ratio: z.brain !== 'Walk' ? 0 : (r0[1] - range(shot)) / (r0[0] - range(base)), tone: z.tone };
+  });
+  // 0.54 to 0.57 over 12 phases on r13; 0.78 when pain takes nothing from it (kDrain 0).
+  const ratio = median(runs.map((r) => r.ratio));
+  check('wounds accumulate', ratio < 0.6, `three gut shots: closed a median ${fmt(ratio, 2)} of the unshot twin's distance in 7.4 s over ${runs.length} gait phases (need < 0.6; down counts 0), down in ${runs.filter((r) => r.down).length}, tone ${fmt(runs[0].tone, 2)}`);
 }
 
 {
@@ -316,24 +344,27 @@ for (const [label, name, child] of [['gut', 'waist_lower', null], ['chest', 'tor
   const cases = [];
   for (const [leg, child, n, impulse] of [['thigh_left', 'shin_left', 2, 1], ['thigh_right', 'shin_right', 2, 1], ['shin_left', null, 2, 1.5],
     ['shin_right', null, 2, 1.5], ['thigh_left', 'shin_left', 1, 2], ['thigh_right', 'shin_right', 1, 2], ['thigh_left', 'shin_left', 3, 1], ['shin_left', null, 1, 2]]) {
-    const core = await scene(6);
-    for (let k = 0; k < n; k++) {
-      shoot(core, leg, child, impulse * PISTOL_IMPULSE);
-      core.step(steps(0.3));
-    }
-    let kneel = 0, best = 0;
-    for (let i = 1; i <= steps(5); i++) {
-      core.step(1);
-      const knees = ['shin_left', 'shin_right'].map((b) => part(core, b)[2]);
-      const pelvis = part(core, 'pelvis')[2];
-      const down = Math.min(...knees) < 0.15 && Math.max(...knees) > 0.3 && pelvis > 0.45;
-      kneel = down ? kneel + DT : 0;
-      best = Math.max(best, kneel);
-    }
-    cases.push(best);
+    cases.push(...await phases(6, 6, (core) => {
+      for (let k = 0; k < n; k++) {
+        shoot(core, leg, child, impulse * PISTOL_IMPULSE);
+        core.step(steps(0.3));
+      }
+      let kneel = 0, best = 0;
+      for (let i = 1; i <= steps(5); i++) {
+        core.step(1);
+        const knees = ['shin_left', 'shin_right'].map((b) => part(core, b)[2]);
+        const pelvis = part(core, 'pelvis')[2];
+        const down = Math.min(...knees) < 0.15 && Math.max(...knees) > 0.3 && pelvis > 0.45;
+        kneel = down ? kneel + DT : 0;
+        best = Math.max(best, kneel);
+      }
+      return best;
+    }));
   }
   const held = cases.filter((t) => t >= 1).length;
-  check('a leg shot drops it to one knee', held > 0, `on one knee for >= 1 s in ${held} of ${cases.length} leg-shot cases (longest ${cases.map((t) => fmt(t, 1)).join(' / ')} s)`);
+  // r12's one pass in 8 was a lucky phase: dwopt legshot over 6 phases holds 0 of 48 on r12 and r13.
+  check('a leg shot drops it to one knee', held >= cases.length / 8,
+    `on one knee for >= 1 s in ${held} of ${cases.length} leg-shot cases, 8 shots from 6 gait phases (need 1 in 8); longest ${fmt(Math.max(...cases), 1)} s, >= 0.5 s in ${cases.filter((t) => t >= 0.5).length}`);
 }
 
 // Wounds bleed, and the blood lost takes the muscles, then the mind, then the life.
@@ -480,7 +511,7 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
 {
   const runs = [];
   const core = await world(1);
-  for (let seed = 1; seed <= 8; seed++) {
+  for (let seed = 1; seed <= 32; seed++) {
     const p = knockdownPlan(seed);
     core.setPlayer(0, 0, 0);
     core.respawn(0, p.x, p.y, p.yaw);
@@ -524,19 +555,24 @@ const motion = (a, b) => a.reduce((sum, p, k) => sum + dist(p, b[k]), 0) / a.len
     `${runs.filter((r) => !r.stood).length} of ${n} stayed down for 60 s; 10 s spans in which the body moved < 2 cm on average: ${runs.map((r) => r.still).join('/')} (need 0)`);
   check('on the floor: tries to rise and fails', runs.filter((r) => r.rise >= 0.06).length >= n / 2 && runs.every((r) => !r.stood),
     `chest lifted ${runs.map((r) => fmt(100 * r.rise)).join('/')} cm off its resting height in its attempts (need >= 6 cm in half), none stood`);
-  check('on the floor: rolls onto its side', runs.some((r) => r.side), `on its side while rolling in ${runs.filter((r) => r.side).length} of ${n}`);
+  // Each seed rolls onto its side or not by chance: 44 of 96 seeds did on r13, so 1 in 8 is far
+  // below any batch of 32 and far above a body that cannot roll.
+  check('on the floor: rolls onto its side', runs.filter((r) => r.side).length >= n / 8, `on its side while rolling in ${runs.filter((r) => r.side).length} of ${n} (need 1 in 8)`);
   check('on the floor: reaches toward the player', runs.filter((r) => r.reach >= 0.3).length >= n / 2,
     `a hand got ${runs.map((r) => fmt(100 * r.reach)).join('/')} cm nearer the player than its shoulder (need >= 30 in half)`);
   const looped = (s) => [1, 2, 3].some((p) => s.some((_, k) => k + 3 * p <= s.length && s.slice(k, k + 3 * p).every((a, j) => a === s[k + (j % p)])));
   const distinct = new Set(runs.map((r) => r.seq.join(' '))).size;
   check('on the floor: no two alike, no loop', distinct === n && runs.every((r) => !looped(r.seq) && new Set(r.seq).size >= 4),
     `${distinct} distinct sequences of ${n}; looping ${runs.filter((r) => looped(r.seq)).length}; kinds per run ${runs.map((r) => new Set(r.seq).size).join('/')} (need >= 4); e.g. ${runs[0].seq.slice(0, 9).join(' ')}`);
-  if (process.env.VERBOSE) for (const r of runs) console.log(`  seed ${r.seed}: ${r.seq.join(' ')}`);
+  if (process.env.VERBOSE) for (const r of runs) console.log(`  seed ${r.seed}: side ${r.side} closed ${fmt(100 * r.closed)} cm in ${fmt(r.dragT, 1)} s dragging; ${r.seq.join(' ')}`);
   // Dragging itself toward the player on its forearms: how fast that closes the gap, over all the
   // time spent at it (rolling face down first included).
   const dragged = runs.reduce((a, r) => a + r.closed, 0), dragT = runs.reduce((a, r) => a + r.dragT, 0);
-  check('on the floor: drags itself toward the player', runs.filter((r) => r.closed >= 0.2).length >= 2 && dragged / dragT >= 0.05,
-    `closed ${runs.map((r) => fmt(100 * r.closed)).join('/')} cm on the player while dragging (need >= 20 in two), ${fmt(100 * dragged / dragT, 1)} cm/s over ${fmt(dragT)} s of dragging (need >= 5), ${fmt(100 * dragged / n)} cm per minute on the floor`);
+  // A seed's drag closes 20 cm or more a third of the time, and the rate pooled over a batch of 32
+  // seeds fell below 3.7 cm/s in 1% of bootstrap draws from 96 seeds on r13 (median 9.2 cm/s).
+  const toward = runs.filter((r) => r.closed >= 0.2).length;
+  check('on the floor: drags itself toward the player', toward >= n / 8 && dragged / dragT >= 0.03,
+    `closed >= 20 cm on the player while dragging in ${toward} of ${n} (need 1 in 8), ${fmt(100 * dragged / dragT, 1)} cm/s over ${fmt(dragT)} s of dragging (need >= 3), ${fmt(100 * dragged / n)} cm per minute on the floor`);
 }
 
 {

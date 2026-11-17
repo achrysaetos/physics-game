@@ -584,7 +584,10 @@ void yawQuat(double q[4], double yaw) {
 double jointPos(const Zombie& z, int a) { return d->qpos[z.jq[a]]; }
 
 // torque = clamp(kp*(target - q) - kd*qdot + ff, -maxTorque, maxTorque), written as an affine
-// actuator so implicitfast integrates the damping term. Explicit kd chattered at dt = 5 ms.
+// actuator so implicitfast integrates the damping term. Explicit kd chattered at dt = 5 ms. The
+// target stays inside the joint's stops: a muscle that shortens past where the joint can go loses
+// its force rather than driving the joint through its ligaments (a walk aiming the swing ankle at
+// 166 degrees of dorsiflexion swung it into its stop at 30 rad/s).
 void drive(int act, const Muscle& mu, double maxTorque) {
   const double gear = m->actuator_gear[6 * act];
   m->actuator_gainprm[mjNGAIN * act] = mu.kp / gear;
@@ -593,7 +596,8 @@ void drive(int act, const Muscle& mu, double maxTorque) {
   m->actuator_biasprm[mjNBIAS * act + 2] = -mu.kd / (gear * gear);
   m->actuator_forcerange[2 * act] = -maxTorque / gear;
   m->actuator_forcerange[2 * act + 1] = maxTorque / gear;
-  d->ctrl[act] = mu.target;
+  const double* range = m->jnt_range + 2 * m->actuator_trnid[2 * act];
+  d->ctrl[act] = clamp(mu.target, range[0], range[1]);
 }
 
 // Rotation vector taking body's orientation to upright at the given heading and forward lean.
@@ -845,9 +849,11 @@ void walk(Zombie& z, const Sense& s, const Intent& in, Muscle cmd[kActCount]) {
   }
   F[2] = z.mass * (tune[kHeightKp] * (height - z.com[2]) - 2 * std::sqrt(tune[kHeightKp]) * z.vel[2]);
 
+  // Leg extensors push as hard as the sole tells them it is loaded: a stance foot knocked off the
+  // floor stops getting the support torque, which whipped its knee straight at 30 to 55 rad/s.
   double tau[kActCount] = {0};
   for (int side = 0; side < 2; side++) {
-    if (w[side] <= 0) continue;
+    if (w[side] <= 0 || !z.footDown[side]) continue;
     for (int a = 0; a <= kAnkXL; a++) {
       double t = gravityTorque(z, a, z.foot[side]);
       if (inLeg(a, side)) t += virtualTorque(z, a, z.foot[side], z.com, F);
@@ -2775,10 +2781,12 @@ void doubleOver(Zombie& z, const Sense&, Intent& in) {
   in.speed /= 1 + 0.8 * p;
 }
 
-// Blood loss and shock wear it down: the more it has been hurt, the slower it comes on.
+// Blood loss and shock wear it down: the more it has been hurt, the slower it comes on. The walk
+// holds the speed it is asked for since the joint stops, so the slowing has to be asked for here:
+// three gut rounds (vitality 0.84) halve it.
 void flag(Zombie& z, const Sense&, Intent& in) {
   const double v = vitality(z);
-  in.speed *= v * v;
+  in.speed *= v * v * v * v;
 }
 
 // A trunk hit drives a step or two back and off line, away from the shot.
@@ -3902,35 +3910,59 @@ void addNeck(mjSpec* spec) {
   }
 }
 
-// The humanoid has no neck and no shoulder girdle, and its elbow stops at 120 degrees of flexion
-// but hyperextends 30, so a hand cannot reach the middle of its own chest and the head cannot
-// duck. Its elbow sits at 70.5 degrees of flexion at zero; a human elbow goes from 10 degrees
-// past straight to about 145. The clavicle swings the shoulder forward and up about the sternum,
-// and the neck bends and turns the head. Angles in degrees, as the spec holds them.
+// Every limb and trunk joint's passive stops in degrees, in the joint's own sign, at an adult's
+// range (AAOS norms; the r12 and r13 rows in optimize/progress.tsv). Capsules and ligaments take up
+// over the last `ramp` degrees before each stop, so each limit acts from that far short of its stop,
+// its impedance rising from nothing there to full at it: a limb that arrives fast or a muscle that
+// pushes on decelerates into the stop instead of passing it, which a limit acting only at the stop
+// did by 10 to 50 degrees. The humanoid's own stops were wider than an adult's at the ankle (50 each
+// way), the hip's flexion and outward turn and the knee's flexion, and narrower at the hip's spread;
+// its elbow hyperextended 30 degrees, and its first shoulder hinge stopped at 60 degrees one way,
+// short of how far a human arm crosses the chest. Its elbow sits at 70.5 degrees of flexion at zero;
+// a human elbow goes from 10 degrees past straight to about 145. The humanoid has no shoulder
+// girdle: the clavicle swings the shoulder forward and up about the sternum, and the third shoulder
+// hinge twists the upper arm.
+struct JointStop {
+  const char* joint;
+  bool paired;  // one per side, named <joint>_right and <joint>_left
+  double lo, hi, ramp;
+};
+constexpr JointStop kJointStops[] = {
+    {"abdomen_z", false, -45, 45, 12},  {"abdomen_y", false, -75, 30, 12}, {"abdomen_x", false, -35, 35, 12},
+    {"hip_x", true, -40, 25, 12},       {"hip_z", true, -50, 35, 12},      {"hip_y", true, -130, 20, 12},
+    {"knee", true, -155, 2, 8},         {"ankle_y", true, -30, 50, 12},    {"ankle_x", true, -20, 35, 12},
+    {"shoulder1", true, -85, 85, 12},   {"shoulder2", true, -85, 60, 12},  {"elbow", true, -80, 75, 12},
+    {"clavicle_z", true, -15, 25, 8},   {"clavicle_x", true, -10, 35, 8},  {"shoulder3", true, -70, 70, 12},
+};
+
 void humanize(mjSpec* spec) {
-  for (const char* elbow : {"elbow_right", "elbow_left"}) {
-    double* range = mjs_asJoint(mjs_findElement(spec, mjOBJ_JOINT, elbow))->range;
-    range[0] = -80;
-    range[1] = 75;
-  }
-  // Its first shoulder hinge stops at 60 degrees one way and 85 the other, short of how far a
-  // human arm crosses the chest.
-  for (const char* shoulder : {"shoulder1_right", "shoulder1_left"}) {
-    mjs_asJoint(mjs_findElement(spec, mjOBJ_JOINT, shoulder))->range[1] = 85;
-  }
   for (int side = 0; side < 2; side++) {
     const double s = side == 0 ? 1 : -1;
     mjsBody* arm = mjs_findBody(spec, side == 0 ? "upper_arm_right" : "upper_arm_left");
     const double sternum[3] = {0.04, 0.15 * s, 0.01};
     const double zAxis[3] = {0, 0, s}, xAxis[3] = {-s, 0, 0};
-    addHinge(spec, arm, side == 0 ? "clavicle_z_right" : "clavicle_z_left", sternum, zAxis, -15, 25);
-    addHinge(spec, arm, side == 0 ? "clavicle_x_right" : "clavicle_x_left", sternum, xAxis, -10, 35);
+    addHinge(spec, arm, side == 0 ? "clavicle_z_right" : "clavicle_z_left", sternum, zAxis, 0, 0);
+    addHinge(spec, arm, side == 0 ? "clavicle_x_right" : "clavicle_x_left", sternum, xAxis, 0, 0);
     moveJointLast(spec, arm, side == 0 ? "shoulder1_right" : "shoulder1_left");
     moveJointLast(spec, arm, side == 0 ? "shoulder2_right" : "shoulder2_left");
     const double origin[3] = {0, 0, 0}, along[3] = {1, -s, -1};
-    addHinge(spec, arm, side == 0 ? "shoulder3_right" : "shoulder3_left", origin, along, -70, 70);
+    addHinge(spec, arm, side == 0 ? "shoulder3_right" : "shoulder3_left", origin, along, 0, 0);
   }
   addNeck(spec);
+  for (const JointStop& s : kJointStops) {
+    for (const char* side : {"_right", "_left"}) {
+      const std::string name = std::string(s.joint) + (s.paired ? side : "");
+      mjsJoint* j = mjs_asJoint(mjs_findElement(spec, mjOBJ_JOINT, name.c_str()));
+      j->range[0] = s.lo;
+      j->range[1] = s.hi;
+      const double ramp = s.ramp * mjPI / 180;
+      j->margin = ramp;
+      j->solimp_limit[0] = 0;
+      j->solimp_limit[1] = 0.99;
+      j->solimp_limit[2] = ramp;
+      if (!s.paired) break;
+    }
+  }
   for (int a = kClavZR; a < kActCount; a++) {
     mjsActuator* act = mjs_addActuator(spec, nullptr);
     mjs_setName(act->element, kActuators[a].name);
