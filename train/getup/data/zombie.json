@@ -30,8 +30,8 @@
     {"name": "clavicle_x_left", "id": 24, "qpos": 32, "dof": 31, "gear": 20, "kp": 80, "kd": 5, "max_torque": 40, "range": [-0.174532925, 0.610865238]},
     {"name": "shoulder3_right", "id": 25, "qpos": 29, "dof": 28, "gear": 20, "kp": 40, "kd": 3, "max_torque": 45, "range": [-1.22173048, 1.22173048]},
     {"name": "shoulder3_left", "id": 26, "qpos": 35, "dof": 34, "gear": 20, "kp": 40, "kd": 3, "max_torque": 45, "range": [-1.22173048, 1.22173048]},
-    {"name": "neck_y", "id": 27, "qpos": 7, "dof": 6, "gear": 20, "kp": 40, "kd": 2, "max_torque": 30, "range": [-1.04719755, 0.872664626]},
+    {"name": "neck_y", "id": 27, "qpos": 7, "dof": 6, "gear": 20, "kp": 40, "kd": 2, "max_torque": 30, "range": [-1.13446401, 0.959931089]},
     {"name": "neck_x", "id": 28, "qpos": 8, "dof": 7, "gear": 20, "kp": 30, "kd": 2, "max_torque": 25, "range": [-0.698131701, 0.698131701]},
-    {"name": "neck_z", "id": 29, "qpos": 9, "dof": 8, "gear": 20, "kp": 15, "kd": 1, "max_torque": 15, "range": [-1.22173048, 1.22173048]}
+    {"name": "neck_z", "id": 29, "qpos": 9, "dof": 8, "gear": 20, "kp": 15, "kd": 1, "max_torque": 15, "range": [-1.36135682, 1.36135682]}
   ]
 }

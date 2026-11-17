@@ -18,6 +18,48 @@ function reset(x = 6, y = 0) {
   core.respawn(0, x, y, Math.atan2(-y, -x));
 }
 
+// The head's turn on the chest, read from the head's and chest's geoms against their pose at rest
+// (neck straight): the whole angle, and its flexion (+) or extension, side bend and turn, in the
+// order the neck's hinges compose them. An adult's cervical spine reaches about 60 deg of flexion,
+// 70 of extension, 45 of side bend and 80 of turn, one at a time; together the head turns on the
+// chest no further than the turn alone.
+const NECK_LIMITS = { flex: 60, ext: 70, side: 45, turn: 80, whole: 80 };
+const geomOf = (name) => {
+  const info = core.geomInfo(), stride = info.length / core.ngeom, id = core.bodyId(`z0_${name}`);
+  let g = 0;
+  while (info[stride * g + 8] !== id) g++;
+  return g;
+};
+const HEAD = geomOf('head'), CHEST = geomOf('torso');
+const rot = (g) => {
+  const [w, x, y, z] = core.pose().slice(7 * g + 3, 7 * g + 7);
+  return [
+    [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+    [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+    [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+  ];
+};
+const mulT = (A, B) => [0, 1, 2].map((i) => [0, 1, 2].map((j) => A[0][i] * B[0][j] + A[1][i] * B[1][j] + A[2][i] * B[2][j]));
+const headOnChest = () => mulT(rot(CHEST), rot(HEAD));
+reset();
+const NECK_REST = headOnChest();
+const neck = { flex: 0, ext: 0, side: 0, turn: 0, whole: 0, where: '' };
+let neckWhere = null;
+function watchNeck() {
+  const N = mulT(NECK_REST, headOnChest()), deg = 180 / Math.PI;
+  const flex = Math.atan2(N[0][2], N[2][2]) * deg, side = Math.asin(Math.max(-1, Math.min(1, -N[1][2]))) * deg;
+  const turn = Math.atan2(N[1][0], N[1][1]) * deg;
+  const whole = Math.acos(Math.max(-1, Math.min(1, (N[0][0] + N[1][1] + N[2][2] - 1) / 2))) * deg;
+  neck.flex = Math.max(neck.flex, flex);
+  neck.ext = Math.max(neck.ext, -flex);
+  neck.side = Math.max(neck.side, Math.abs(side));
+  neck.turn = Math.max(neck.turn, Math.abs(turn));
+  if (whole > neck.whole) {
+    neck.whole = whole;
+    neck.where = `${neckWhere}: flexion ${fmt(flex, 0)}, side ${fmt(side, 0)}, turn ${fmt(turn, 0)}`;
+  }
+}
+
 // Steps for `seconds`, calling onStep(t) every step with the zombie snapshot; returns the trace.
 function run(seconds, onStep) {
   const trace = [];
@@ -27,6 +69,7 @@ function run(seconds, onStep) {
     const z = core.zombie(0);
     trace.push(z);
     onStep?.(z, i * DT);
+    if (neckWhere && i % 4 === 0) watchNeck();
   }
   return trace;
 }
@@ -91,7 +134,9 @@ for (const kind of ['pistol torso shot', 'shove']) {
   reset(4, 0);
   run(1.5);
   const hit = shootBody('torso', 0, SHOTGUN_IMPULSE) === core.bodyId('z0_torso');
+  neckWhere = 'shotgun knockdown';
   const trace = run(12);
+  neckWhere = null;
   const tFall = timeUntil(trace, (s) => s.brain === 'Fallen');
   const minH = Math.min(...trace.map((s) => s.height));
   const after = trace.slice(Math.round(2 / DT));
@@ -145,6 +190,7 @@ for (const kind of ['pistol torso shot', 'shove']) {
   const warn0 = core.warnings();
   const t0 = performance.now();
   for (let seed = 1; seed <= SEQUENCES; seed++) {
+    neckWhere = `gauntlet seed ${seed}`;
     const rnd = mulberry32(seed);
     const a = rnd() * 2 * Math.PI, r = 3 + rnd() * 5;
     reset(r * Math.cos(a), r * Math.sin(a));
@@ -191,6 +237,33 @@ for (const kind of ['pistol torso shot', 'shove']) {
   if (failures.length) console.log(`      not recovered: ${failures.slice(0, 8).join('; ')}${failures.length > 8 ? ' ...' : ''}`);
   check('brawl gauntlet', unstable === 0 && warnings === 0 && rate >= 0.9,
     `non-finite states ${unstable}, MuJoCo warnings ${warnings}, fit ones back to Walk or crawled >= 0.5 m closer in the last 9 s, too hurt ones still down: ${recovered}/${fellSeqs} sequences that fell = ${fmt(100 * rate, 1)}% (target >= 90%)`);
+}
+
+// Shotgun falls: one to three blasts to the chest or belly from where test/getup.mjs knocks bodies
+// down, and the body on the floor for 12 s after.
+{
+  const mulberry32 = (a) => () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let seed = 1; seed <= 12; seed++) {
+    const rnd = mulberry32(seed);
+    const a = rnd() * 2 * Math.PI, r = 3 + rnd() * 3, walk = 1 + rnd(), body = ['torso', 'waist_lower'][Math.floor(rnd() * 2)];
+    reset(r * Math.cos(a), r * Math.sin(a));
+    run(walk);
+    neckWhere = `shotgun fall seed ${seed}`;
+    for (let k = 0; k < 1 + (seed % 3); k++) {
+      shootBody(body, 0, SHOTGUN_IMPULSE);
+      run(0.4);
+    }
+    run(12);
+  }
+  neckWhere = null;
+  const L = NECK_LIMITS;
+  check('neck stays within an adult\'s range', neck.flex <= L.flex && neck.ext <= L.ext && neck.side <= L.side && neck.turn <= L.turn && neck.whole <= L.whole,
+    `over the shotgun knockdown, the brawl gauntlet and 12 shotgun falls the head reached ${fmt(neck.flex, 0)} deg of flexion, ${fmt(neck.ext, 0)} of extension, ${fmt(neck.side, 0)} of side bend and ${fmt(neck.turn, 0)} of turn (adult ${L.flex}/${L.ext}/${L.side}/${L.turn}); its whole turn on the chest reached ${fmt(neck.whole, 0)} deg (need <= ${L.whole}), at ${neck.where}`);
 }
 
 const failed = results.filter((ok) => !ok).length;

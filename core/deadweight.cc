@@ -3764,6 +3764,67 @@ void moveJointLast(mjSpec* spec, mjsBody* body, const char* name) {
   mjs_setName(el, name);
 }
 
+// The cervical spine as three hinges: the head's flexion (+) and extension, side bend and turn on
+// the chest, stopping at an adult's passive range in degrees (flexion 55, extension 65, side bend 40,
+// turn 78). Ligaments and capsules stiffen over the last kNeckRamp before each stop rather than at it,
+// so each limit acts from kNeckRamp short of its stop, its impedance rising from nothing there to full
+// at the stop. The motions are coupled: a neck turned to its end cannot also bend to its end. Fixed
+// tendons bound each pair of angles and all three together, each angle measured against its stop:
+// |a| + |b| <= kNeckPair and |a| + |b| + |c| <= kNeckAll, a polytope near the ellipsoid on which a
+// real neck's combined motion ends. Tissue damping (N*m*s/rad) keeps a limp head from rolling about
+// under a dying body's gasps; at a quarter of it the head turned up to 14 degrees a second.
+constexpr double kNeckStop[3][2] = {{-65, 55}, {-40, 40}, {-78, 78}};
+constexpr double kNeckRamp = 12 * mjPI / 180, kNeckPair = 1.3, kNeckAll = 1.5, kNeckRampShare = 0.15;
+constexpr double kNeckDamping = 2, kNeckStiffness = 1, kNeckArmature = 0.01;
+
+void addNeck(mjSpec* spec) {
+  mjsBody* head = mjs_findBody(spec, "head");
+  const double pivot[3] = {0, 0, -0.11};
+  const char* names[3] = {"neck_y", "neck_x", "neck_z"};
+  const double axes[3][3] = {{0, 1, 0}, {1, 0, 0}, {0, 0, 1}};
+  double scale[3];
+  for (int k = 0; k < 3; k++) {
+    mjsJoint* j = addHinge(spec, head, names[k], pivot, axes[k], kNeckStop[k][0], kNeckStop[k][1]);
+    j->margin = kNeckRamp;
+    j->solimp_limit[0] = 0;
+    j->solimp_limit[1] = 0.99;
+    j->solimp_limit[2] = kNeckRamp;
+    j->damping[0] = kNeckDamping;
+    j->stiffness[0] = kNeckStiffness;
+    j->armature = kNeckArmature;
+    scale[k] = 180 / mjPI / (0.5 * (kNeckStop[k][1] - kNeckStop[k][0]));
+  }
+  auto tendon = [&](const double sign[3], double bound) {
+    mjsTendon* t = mjs_addTendon(spec, nullptr);
+    for (int k = 0; k < 3; k++) {
+      if (sign[k] != 0) mjs_wrapJoint(t, names[k], sign[k] * scale[k]);
+    }
+    t->limited = mjLIMITED_TRUE;
+    t->range[0] = -bound;
+    t->range[1] = bound;
+    t->margin = kNeckRampShare;
+    t->solimp_limit[0] = 0;
+    t->solimp_limit[1] = 0.99;
+    t->solimp_limit[2] = kNeckRampShare;
+  };
+  for (int a = 0; a < 3; a++) {
+    for (int b = a + 1; b < 3; b++) {
+      for (double s : {1.0, -1.0}) {
+        double sign[3] = {0, 0, 0};
+        sign[a] = 1;
+        sign[b] = s;
+        tendon(sign, kNeckPair);
+      }
+    }
+  }
+  for (double sx : {1.0, -1.0}) {
+    for (double sz : {1.0, -1.0}) {
+      const double sign[3] = {1, sx, sz};
+      tendon(sign, kNeckAll);
+    }
+  }
+}
+
 // The humanoid has no neck and no shoulder girdle, and its elbow stops at 120 degrees of flexion
 // but hyperextends 30, so a hand cannot reach the middle of its own chest and the head cannot
 // duck. Its elbow sits at 70.5 degrees of flexion at zero; a human elbow goes from 10 degrees
@@ -3792,12 +3853,7 @@ void humanize(mjSpec* spec) {
     const double origin[3] = {0, 0, 0}, along[3] = {1, -s, -1};
     addHinge(spec, arm, side == 0 ? "shoulder3_right" : "shoulder3_left", origin, along, -70, 70);
   }
-  mjsBody* head = mjs_findBody(spec, "head");
-  const double neck[3] = {0, 0, -0.11};
-  const double y[3] = {0, 1, 0}, x[3] = {1, 0, 0}, z[3] = {0, 0, 1};
-  addHinge(spec, head, "neck_y", neck, y, -60, 50);
-  addHinge(spec, head, "neck_x", neck, x, -40, 40);
-  addHinge(spec, head, "neck_z", neck, z, -70, 70);
+  addNeck(spec);
   for (int a = kClavZR; a < kActCount; a++) {
     mjsActuator* act = mjs_addActuator(spec, nullptr);
     mjs_setName(act->element, kActuators[a].name);

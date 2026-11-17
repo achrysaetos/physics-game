@@ -3354,6 +3354,265 @@ int unstableCmd(int seed, int track) {
   return 0;
 }
 
+// Range of motion: every joint's extremes over the brawl gauntlet, shotgun falls, headshot falls and
+// light knockdowns, against an adult's passive range (deg, in the joint's own sign; AAOS norms and
+// cervical studies, see the r12 rows in progress.tsv). The neck is also judged as one coupled joint:
+// its three hinges are the head's flexion, side bend and turn on the chest (Euler y-x-z), and a
+// real neck reaches no more than one of them at its end at once, so the sum of squares of each over
+// its own limit must stay within 1 (the ellipsoid), and the head's whole turn on the chest within
+// the axial limit.
+struct HumanRange {
+  int act;
+  double lo, hi;
+  const char* what;
+};
+constexpr HumanRange kHumanRanges[] = {
+    {kNeckY, -70, 60, "neck extension / flexion"},     {kNeckX, -45, 45, "neck side bend"},
+    {kNeckZ, -80, 80, "neck turn"},                    {kAbdY, -85, 35, "trunk flexion / extension"},
+    {kAbdX, -40, 40, "trunk side bend"},               {kAbdZ, -45, 45, "trunk turn"},
+    {kHipYR, -130, 30, "hip flexion / extension R"},   {kHipYL, -130, 30, "hip flexion / extension L"},
+    {kHipXR, -45, 30, "hip abduction / adduction R"},  {kHipXL, -45, 30, "hip abduction / adduction L"},
+    {kHipZR, -50, 45, "hip external / internal R"},    {kHipZL, -50, 45, "hip external / internal L"},
+    {kKneeR, -155, 5, "knee flexion / hyperext R"},    {kKneeL, -155, 5, "knee flexion / hyperext L"},
+    {kAnkYR, -25, 50, "ankle dorsi / plantar R"},      {kAnkYL, -25, 50, "ankle dorsi / plantar L"},
+    {kAnkXR, -20, 35, "ankle eversion / inversion R"}, {kAnkXL, -20, 35, "ankle eversion / inversion L"},
+    {kElbR, -80, 80, "elbow hyperext / flexion R"},    {kElbL, -80, 80, "elbow hyperext / flexion L"},
+    {kSh3R, -90, 70, "shoulder twist R"},              {kSh3L, -90, 70, "shoulder twist L"},
+};
+constexpr double kNeckFlex = 60, kNeckExt = 70, kNeckSide = 45, kNeckTurn = 80;
+
+struct Rom {
+  double lo[kActCount], hi[kActCount];
+  double neckNorm = 0, neckTotal = 0;
+  std::string neckAt;
+  double past[kActCount] = {0};  // s spent more than 2 deg past the model's own range
+  double worstPast[kActCount] = {0};
+  std::string worstAt[kActCount];
+  Rom() {
+    for (int a = 0; a < kActCount; a++) lo[a] = 1e9, hi[a] = -1e9;
+  }
+};
+Rom rom;
+std::string romLabel;
+
+double neckNorm(const Zombie& z) {
+  const double f = jointPos(z, kNeckY) * 180 / mjPI, x = jointPos(z, kNeckX) * 180 / mjPI, t = jointPos(z, kNeckZ) * 180 / mjPI;
+  const double uf = f / (f > 0 ? kNeckFlex : kNeckExt), ux = x / kNeckSide, ut = t / kNeckTurn;
+  return std::sqrt(uf * uf + ux * ux + ut * ut);
+}
+double headOnChest(const Zombie& z) {
+  const int head = m->jnt_bodyid[z.jnt[kNeckY]];
+  double inv[4], rel[4];
+  mju_negQuat(inv, d->xquat + 4 * z.torso);
+  mju_mulQuat(rel, inv, d->xquat + 4 * head);
+  return 2 * std::acos(std::fmin(1, std::fabs(rel[0]))) * 180 / mjPI;
+}
+void romStep(int n) {
+  const Zombie& z = zombies[0];
+  for (int i = 0; i < n; i++) {
+    dw_step(1);
+    for (int a = 0; a < kActCount; a++) {
+      const double q = jointPos(z, a) * 180 / mjPI;
+      rom.lo[a] = std::fmin(rom.lo[a], q);
+      rom.hi[a] = std::fmax(rom.hi[a], q);
+      const int j = z.jnt[a];
+      const double out = std::fmax(m->jnt_range[2 * j] * 180 / mjPI - q, q - m->jnt_range[2 * j + 1] * 180 / mjPI);
+      if (out > 2) rom.past[a] += 0.005;
+      if (out > rom.worstPast[a]) {
+        rom.worstPast[a] = out;
+        char at[200];
+        std::snprintf(at, sizeof(at), "%s t %.3f brain %d down %d v %.1f", romLabel.c_str(), z.t, (int)z.brain, (int)z.down, d->qvel[z.jd[a]]);
+        rom.worstAt[a] = at;
+      }
+    }
+    const double nn = neckNorm(z), tot = headOnChest(z);
+    if (nn > rom.neckNorm) rom.neckNorm = nn;
+    if (tot > rom.neckTotal) {
+      rom.neckTotal = tot;
+      char at[160];
+      std::snprintf(at, sizeof(at), "%s, brain %d, flex %.0f side %.0f turn %.0f", romLabel.c_str(), (int)z.brain, jointPos(z, kNeckY) * 180 / mjPI,
+                    jointPos(z, kNeckX) * 180 / mjPI, jointPos(z, kNeckZ) * 180 / mjPI);
+      rom.neckAt = at;
+    }
+  }
+}
+void romRun(double sec) { romStep((int)std::lround(sec / 0.005)); }
+
+int romCmd(int seeds) {
+  initWorld(1);
+  const Zombie& z = zombies[0];
+  auto groupDone = [&](const char* name) {
+    std::printf("%-22s head on chest up to %5.1f deg, neck ellipsoid %.2f  (%s)\n", name, rom.neckTotal, rom.neckNorm, rom.neckAt.c_str());
+  };
+  Rom all;
+  auto merge = [&] {
+    for (int a = 0; a < kActCount; a++) {
+      all.lo[a] = std::fmin(all.lo[a], rom.lo[a]), all.hi[a] = std::fmax(all.hi[a], rom.hi[a]);
+      all.past[a] += rom.past[a];
+      if (rom.worstPast[a] > all.worstPast[a]) all.worstPast[a] = rom.worstPast[a], all.worstAt[a] = rom.worstAt[a];
+    }
+    if (rom.neckTotal > all.neckTotal) all.neckTotal = rom.neckTotal, all.neckAt = rom.neckAt;
+    all.neckNorm = std::fmax(all.neckNorm, rom.neckNorm);
+    rom = Rom();
+  };
+  for (int seed = 1; seed <= 10 * seeds; seed++) {
+    romLabel = "gauntlet " + std::to_string(seed);
+    uint32_t st = seed;
+    auto rnd = [&] { return mulberry(st) / 4294967296.0; };
+    const double a = rnd() * 2 * mjPI, r = 3 + rnd() * 5;
+    dw_set_player(0, 0, 0);
+    dw_respawn(0, r * std::cos(a), r * std::sin(a), std::atan2(-r * std::sin(a), -r * std::cos(a)));
+    romRun(0.5 + rnd());
+    const int nev = 1 + (int)(rnd() * 4);
+    for (int e = 0; e < nev; e++) {
+      const double zx = d->xpos[3 * z.torso], zy = d->xpos[3 * z.torso + 1];
+      if (rnd() < 0.6) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "z0_%s", kTargets[(int)(rnd() * 11)]);
+        const double* p = d->xpos + 3 * dw_body_id(name);
+        const double t[3] = {p[0], p[1], p[2]};
+        const double ang = rnd() * 2 * mjPI, dist = 2 + rnd() * 3;
+        const double o[3] = {t[0] + dist * std::cos(ang), t[1] + dist * std::sin(ang), 0.8 + rnd() * 1.2};
+        dw_set_player(o[0], o[1], ang + mjPI);
+        dw_shoot(o[0], o[1], o[2], t[0] - o[0], t[1] - o[1], t[2] - o[2], 2.88 * (0.5 + rnd()));
+      } else {
+        const double ang = rnd() * 2 * mjPI;
+        dw_set_player(zx + std::cos(ang), zy + std::sin(ang), ang + mjPI);
+        dw_shove(35 * (0.5 + rnd()), 1.6);
+      }
+      dw_set_player(0, 0, 0);
+      romRun(rnd() * 2.5);
+    }
+    romRun(9);
+  }
+  groupDone("brawl gauntlet");
+  merge();
+  for (int seed = 1; seed <= seeds; seed++) {
+    for (int blasts = 1; blasts <= 3; blasts += 2) {
+      romLabel = "shotgun x" + std::to_string(blasts) + " seed " + std::to_string(seed);
+      uint32_t a = seed;
+      auto rnd = [&] { return mulberry(a) / 4294967296.0; };
+      const double ang = rnd() * 2 * mjPI, r = 3 + rnd() * 3, walk = 1 + rnd();
+      const char* body = (const char*[]){"z0_torso", "z0_waist_lower", "z0_torso"}[(int)(rnd() * 3)];
+      dw_set_player(0, 0, 0);
+      dw_respawn(0, r * std::cos(ang), r * std::sin(ang), ang + mjPI);
+      romRun(walk);
+      for (int k = 0; k < blasts; k++) {
+        shootAt(body, kShotgun);
+        romRun(0.4);
+      }
+      romRun(12);
+    }
+  }
+  groupDone("shotgun falls");
+  merge();
+  for (int seed = 1; seed <= seeds; seed++) {
+    romLabel = "headshot seed " + std::to_string(seed);
+    uint32_t a = seed;
+    auto rnd = [&] { return mulberry(a) / 4294967296.0; };
+    const double ang = rnd() * 2 * mjPI, r = 3 + rnd() * 3, walk = 1 + rnd();
+    dw_set_player(0, 0, 0);
+    dw_respawn(0, r * std::cos(ang), r * std::sin(ang), ang + mjPI);
+    romRun(walk);
+    if (seed % 2) shootAt("z0_torso", kShotgun), romRun(0.3);
+    shootAt("z0_head", 2.88);
+    romRun(4);
+  }
+  groupDone("headshot falls");
+  merge();
+  for (int seed = 100000; seed < 100000 + seeds; seed++) {
+    romLabel = "light " + std::to_string(seed);
+    uint32_t a = seed;
+    auto rnd = [&] { return mulberry(a) / 4294967296.0; };
+    const double ang = rnd() * 2 * mjPI, r = 3 + rnd() * 3, walk = 1 + rnd();
+    rnd();
+    dw_set_player(0, 0, 0);
+    dw_respawn(0, r * std::cos(ang), r * std::sin(ang), ang + mjPI);
+    romRun(walk);
+    lightKnock(lightPlan(rnd));
+    romRun(10);
+  }
+  groupDone("light knockdowns");
+  merge();
+  std::printf("\n%-32s %16s %16s %16s\n", "joint", "model range", "reached", "adult range");
+  int over = 0;
+  for (const HumanRange& h : kHumanRanges) {
+    const int j = zombies[0].jnt[h.act];
+    const double lo = all.lo[h.act], hi = all.hi[h.act];
+    const bool bad = lo < h.lo - 2 || hi > h.hi + 2;
+    over += bad;
+    std::printf("%-32s %7.0f .. %4.0f %7.0f .. %4.0f %7.0f .. %4.0f %4s  past own range %.2f s, worst %.0f deg (%s)\n", h.what, m->jnt_range[2 * j] * 180 / mjPI,
+                m->jnt_range[2 * j + 1] * 180 / mjPI, lo, hi, h.lo, h.hi, bad ? "OVER" : "", all.past[h.act], all.worstPast[h.act], all.worstAt[h.act].c_str());
+  }
+  const bool neckBad = all.neckTotal > kNeckTurn + 2 || all.neckNorm > 1.05;
+  std::printf("%-32s %16s %10.0f deg %13.0f deg %s  (%s)\n", "head on chest, whole turn", "", all.neckTotal, kNeckTurn, all.neckTotal > kNeckTurn + 2 ? "OVER" : "", all.neckAt.c_str());
+  std::printf("%-32s %16s %14.2f %16.2f %s\n", "neck ellipsoid", "", all.neckNorm, 1.0, all.neckNorm > 1.05 ? "OVER" : "");
+  std::printf("%d joints past an adult's range%s; warnings %d\n", over, neckBad ? ", neck coupled limit exceeded" : "", dw_warnings());
+  return 0;
+}
+
+// test/reflexes.mjs' bleed-out from a start y0 m to the side: a shotgun blast to the chest, then
+// how far the head turns on the neck in any one second of the agony after its first.
+int agonyCmd(double y0) {
+  initWorld(1);
+  const Zombie& z = zombies[0];
+  dw_respawn(0, 3, y0, mjPI);
+  dw_step(300);
+  const double* a = d->xpos + 3 * z.torso;
+  const double* b = d->xpos + 3 * dw_body_id("z0_waist_lower");
+  dw_shoot(0, 0, kEye, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2 - kEye, kShotgun);
+  std::vector<double> turn;
+  for (int i = 0; i < 320 * 200 && z.brain != Brain::Dead; i++) {
+    dw_step(1);
+    if (z.brain == Brain::Fallen && z.down == Down::Agonal) turn.push_back(jointPos(z, kNeckZ) * 180 / mjPI);
+  }
+  double spread = 0;
+  for (size_t k = 200; k + 200 <= turn.size(); k += 200)
+    spread = std::fmax(spread, *std::max_element(turn.begin() + k, turn.begin() + k + 200) - *std::min_element(turn.begin() + k, turn.begin() + k + 200));
+  std::printf("agony %.0f s, neck turn spread in any second after the first %.1f deg\n", turn.size() * 0.005, spread);
+  return 0;
+}
+
+// test/reflexes.mjs' badly hurt on the floor, over seeds first..first+n-1 (the test runs 1..8):
+// how many rolled onto a side, lifted the chest >= 6 cm while straining, stood, or dragged >= 20 cm.
+int floorCmd(int first, int n) {
+  initWorld(1);
+  const Zombie& z = zombies[0];
+  int sides = 0, rises = 0, stands = 0, drags = 0;
+  for (int seed = first; seed < first + n; seed++) {
+    uint32_t a = seed;
+    auto rnd = [&] { return mulberry(a) / 4294967296.0; };
+    const double ang = rnd() * 2 * mjPI, r = 3 + rnd() * 3, walk = 1 + rnd();
+    const char* body = (const char*[]){"z0_torso", "z0_waist_lower", "z0_torso"}[(int)(rnd() * 3)];
+    dw_set_player(0, 0, 0);
+    dw_respawn(0, r * std::cos(ang), r * std::sin(ang), ang + mjPI);
+    dw_step((int)std::lround(walk / 0.005));
+    shootAt(body, kShotgun);
+    bool side = false, stood = false;
+    double rise = 0, floor = 1, dragFrom = -1, closed = 0;
+    Down last = Down::kCount;
+    auto toPlayer = [&] { return std::hypot(d->xpos[3 * z.torso], d->xpos[3 * z.torso + 1]); };
+    for (int i = 0; i < 60 * 200; i++) {
+      dw_step(1);
+      const Down now = z.brain == Brain::Fallen ? z.down : Down::kCount;
+      const double chest = d->xpos[3 * z.torso + 2];
+      stood |= z.brain == Brain::Walk && chest > 1.0;
+      if (now != last) {
+        if (last == Down::Drag && dragFrom >= 0) closed += dragFrom - toPlayer();
+        dragFrom = now == Down::Drag ? toPlayer() : -1;
+        if (now == Down::Strain) floor = chest;
+        last = now;
+      }
+      if (now == Down::Strain) rise = std::fmax(rise, chest - floor);
+      if (now == Down::Side && std::fabs(facing(z)) < 0.35) side = true;
+    }
+    if (last == Down::Drag && dragFrom >= 0) closed += dragFrom - toPlayer();
+    sides += side, rises += rise >= 0.06, stands += stood, drags += closed >= 0.2;
+  }
+  std::printf("floor seeds %d..%d: on a side %d, chest lifted >= 6 cm %d, stood %d, dragged >= 20 cm %d of %d\n", first, first + n - 1, sides, rises, stands, drags, n);
+  return 0;
+}
+
 // Reference poses for the trainer's motion prior, one line each: source, mirrored, time, then qpos
 // of the zombie placed on the floor. The baked clips (core/getup.h) at their own rate and the CMU
 // subject 140 get-ups (optimize/data) at half theirs, each also mirrored.
@@ -3484,6 +3743,9 @@ int bench() {
 int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "parity") return parity();
+  if (cmd == "floor" && argc > 3) return floorCmd(std::atoi(argv[2]), std::atoi(argv[3]));
+  if (cmd == "agony") return agonyCmd(argc > 2 ? std::atof(argv[2]) : 0.3);
+  if (cmd == "rom") return romCmd(argc > 2 ? std::atoi(argv[2]) : 20);
   if (cmd == "unstable" && argc > 3) return unstableCmd(std::atoi(argv[2]), std::atoi(argv[3]));
   if (cmd == "exportmodel" && argc > 2) return exportModelCmd(argv[2]);
   if (cmd == "harvestlight" && argc > 4) return harvestLightCmd(std::atoi(argv[2]), std::atoi(argv[3]), argv[4]);
