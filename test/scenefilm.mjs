@@ -4,6 +4,8 @@
 import { createRequire } from 'module';
 import { spawn } from 'child_process';
 import { PISTOL_IMPULSE, SHOTGUN_IMPULSE, SHOVE_IMPULSE } from '../src/core.js';
+import { tuneOverrides } from './tune.mjs';
+import { knockdownPlan } from './getup.mjs';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
@@ -32,6 +34,11 @@ const SCENES = {
     events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: 4, y: 0.3, yaw: Math.PI }, ...[1, 1.1, 1.2, 1.3].map((t) => ({ t, type: 'shoot', body: 'torso', impulse: SHOTGUN_IMPULSE }))],
     frames: range(3, 0.25, 12), title: 'four shotgun blasts to the upper chest from 1 s; roll attempts 0.25 s apart', eye: [0.9, -1.4, 1.6], lookZ: 0.15,
   },
+  getup: {
+    ...side, eye: [0.6, -2.6, 1.2], lookZ: 0.45,
+    events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: 4, y: 0.3, yaw: Math.PI }, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }],
+    frames: range(4, 0.6, 12), title: `shotgun ${SHOTGUN_IMPULSE} N*s to the chest at 1.50 s; getting up, 0.6 s apart`,
+  },
   'legs-down': {
     ...side,
     events: [...start, ...['shin_left', 'shin_right', 'thigh_left'].map((body) => ({ t: 1, type: 'shoot', body, impulse: PISTOL_IMPULSE }))],
@@ -39,9 +46,21 @@ const SCENES = {
   },
 };
 
-const [name = 'walk', out = `docs/realism/${name}.png`] = process.argv.slice(2);
+{
+  const k = knockdownPlan(Number(process.env.SEED ?? 1));
+  SCENES.lab = {
+    ...side, eye: [0.6, -2.6, 1.2], lookZ: 0.45,
+    events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: k.x, y: k.y, yaw: k.yaw }, { t: k.walk, type: 'shoot', body: k.body, impulse: SHOTGUN_IMPULSE }],
+    frames: range(k.walk + 3, 0.5, 12), title: `get-up lab seed ${process.env.SEED ?? 1}: shotgun to the ${k.body} at ${k.walk.toFixed(2)} s`,
+  };
+}
+
+const [name = 'walk', out = `docs/realism/${name}.png`, from, step, count] = process.argv.slice(2);
 const scene = SCENES[name];
 if (!scene) throw new Error(`unknown scene ${name}; known: ${Object.keys(SCENES).join(' ')}`);
+if (process.env.EYE) scene.eye = process.env.EYE.split(',').map(Number);
+if (from) scene.frames = range(Number(from), Number(step ?? 0.5), Number(count ?? 12));
+scene.events = [...tuneOverrides().map(({ i, v }) => ({ t: -2, type: 'tune', i, v })), ...scene.events];
 
 const port = 20000 + Math.floor(Math.random() * 20000);
 const server = spawn(process.execPath, ['server.mjs'], { env: { ...process.env, PORT: String(port) }, stdio: 'ignore' });
