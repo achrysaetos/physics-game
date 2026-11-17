@@ -66,6 +66,11 @@ window.film = async (script) => {
     shoot: (e) => {
       const a = zpos(e.body), b = e.child ? zpos(e.child) : a;
       const t = a.map((v, k) => (v + b[k]) / 2);
+      if (e.across) {
+        const l = zpos('upper_arm_left').map((v, k) => v - zpos('upper_arm_right')[k]);
+        const n = Math.hypot(...l);
+        for (let k = 0; k < 3; k++) t[k] += (e.across * l[k]) / n;
+      }
       const o = e.origin ?? [0, 0, EYE_HEIGHT];
       core.shoot(o, t.map((v, k) => v - o[k]), e.impulse);
     },

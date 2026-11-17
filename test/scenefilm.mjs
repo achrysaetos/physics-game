@@ -39,6 +39,27 @@ const SCENES = {
     events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: 4, y: 0.3, yaw: Math.PI }, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: SHOTGUN_IMPULSE }],
     frames: range(4, 0.6, 12), title: `shotgun ${SHOTGUN_IMPULSE} N*s to the chest at 1.50 s; getting up, 0.6 s apart`,
   },
+  kneel: {
+    ...side, eye: [0.6, -2.6, 1.0], lookZ: 0.5,
+    events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: 6, y: 0.3, yaw: Math.PI },
+      ...[1.5, 1.8].map((t) => ({ t, type: 'shoot', body: 'thigh_left', child: 'shin_left', impulse: PISTOL_IMPULSE }))],
+    frames: range(1.9, 0.25, 12), title: 'two pistol rounds to the left thigh at 1.5 and 1.8 s; 0.25 s apart',
+  },
+  'neck-duck': {
+    ...side, eye: [0.2, -1.3, 1.6], lookZ: 1.4,
+    events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: PISTOL_IMPULSE }],
+    frames: range(1.47, 0.03, 12), title: `pistol ${PISTOL_IMPULSE} N*s to the chest at 1.50 s; the neck ducks the head, 30 ms apart`,
+  },
+  ...Object.fromEntries([['left', 0.08], ['right', -0.08]].map(([sideName, across]) => [`twist-${sideName}`, {
+    follow: true, eye: [-1.6, 0.0, 2.6], lookZ: 1.1,
+    events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', across, impulse: PISTOL_IMPULSE }],
+    frames: range(1.45, 0.05, 12), title: `pistol to the ${sideName} side of the chest at 1.50 s, seen from behind and above; 50 ms apart`,
+  }])),
+  limp: {
+    ...side,
+    events: [...start, { t: 1.5, type: 'shoot', body: 'shin_left', impulse: PISTOL_IMPULSE }],
+    frames: range(3.5, 0.15, 12), title: `pistol ${PISTOL_IMPULSE} N*s to the left shin at 1.50 s; limping from 3.5 s, 0.15 s apart`,
+  },
   'legs-down': {
     ...side,
     events: [...start, ...['shin_left', 'shin_right', 'thigh_left'].map((body) => ({ t: 1, type: 'shoot', body, impulse: PISTOL_IMPULSE }))],
