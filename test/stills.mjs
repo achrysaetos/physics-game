@@ -1,0 +1,100 @@
+// Stills of zombie 0 from named cameras at chosen moments of a scripted scene, as one grid.
+// The script is a ;-separated list of steps:
+//   film:<ms>                 step physics and effects by exactly ms of sim time
+//   shoot:<body>:<weapon>     fire at a body ('chest' is mid-sternum); repeatable
+//   snap:<view>,<view>,...    a still from each named camera, at this sim time
+//   aim:<pitch>               the player's pitch, for player-view stills
+// usage: NODE_PATH=$(npm root -g) node test/stills.mjs <out.png> <script> [zombie distance m] [columns]
+// e.g. node test/stills.mjs head.png 'film:1500;snap:face,top,side'
+import { createRequire } from 'module';
+import { spawn } from 'child_process';
+
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+const [out = 'stills.png', script = 'film:1500;snap:face', dist = '4', columns = '4'] = process.argv.slice(2);
+
+// Cameras follow the zombie's pelvis. It is spawned facing the player at the origin, so its
+// front faces -x.
+const VIEWS = {
+  player: { eye: null },
+  face: { eye: [-0.55, -0.12, 1.5], look: [0, 0, 1.45] },
+  face3q: { eye: [-0.45, -0.38, 1.5], look: [0, 0, 1.45] },
+  profile: { eye: [-0.05, -0.6, 1.5], look: [0, 0, 1.45] },
+  top: { eye: [-0.35, -0.15, 2.25], look: [0, 0, 1.4] },
+  chest: { eye: [-0.75, -0.3, 1.35], look: [0, 0, 1.2] },
+  arm: { eye: [-0.35, -0.85, 1.25], look: [0, -0.1, 1.15] },
+  armfront: { eye: [-0.8, -0.35, 1.2], look: [0, -0.15, 1.1] },
+  armclose: { eye: [-0.15, -0.65, 1.3], look: [-0.15, -0.15, 1.22] },
+  elbow: { eye: [0.1, -0.55, 1.15], look: [-0.15, -0.2, 1.2] },
+  handclose: { eye: [-0.65, -0.35, 1.15], look: [-0.45, -0.18, 1.15] },
+  hands: { eye: [-0.6, -0.2, 1.25], look: [-0.15, 0, 1.15] },
+  side: { eye: [0.5, -1.6, 1.3], look: [0.25, 0, 0.8] },
+  back: { eye: [1.3, -0.5, 1.5], look: [0, 0, 0.9] },
+  full: { eye: [-1.8, -0.6, 1.2], look: [0, 0, 0.9] },
+  down: { eye: [0.9, -1.5, 1.4], look: [0, 0, 0.25] },
+  downclose: { eye: [0.3, -0.9, 0.9], look: [0, 0, 0.15] },
+  ground: { eye: [-0.9, -1.2, 1.1], look: [0.4, 0.3, 0] },
+};
+
+async function capture(page, opts = { type: 'jpeg', quality: 88 }) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await page.screenshot(opts);
+    } catch (e) {
+      if (attempt === 6) throw e;
+      await page.waitForTimeout(400);
+    }
+  }
+}
+
+const port = 20000 + Math.floor(Math.random() * 20000);
+const server = spawn(process.execPath, ['server.mjs'], { env: { ...process.env, PORT: String(port) }, stdio: 'ignore' });
+await new Promise((r) => setTimeout(r, 400));
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage({ viewport: { width: 640, height: 480 }, deviceScaleFactor: 1 });
+  page.on('pageerror', (e) => console.log('page error:', e.message));
+  page.on('console', (m) => m.type() === 'error' && console.log('console:', m.text()));
+  await page.goto(`http://localhost:${port}/`);
+  await page.waitForFunction(() => window.__dw?.ready && window.__dw.stats, null, { timeout: 60000 });
+  await page.evaluate(() => { document.getElementById('hud').style.display = 'none'; document.getElementById('help').style.display = 'none'; });
+  await page.evaluate((d) => { window.__dw.player.pitch = -0.2; window.__dw.respawn(d, 0.3, Math.PI); }, Number(dist));
+  const film = (ms) => page.evaluate((m) => window.__dw.film(m), ms);
+  const cells = [];
+  let t = 0, shotAt = null;
+  for (const step of script.split(';').map((s) => s.trim()).filter(Boolean)) {
+    const [op, a, b] = step.split(':');
+    if (op === 'film') {
+      await film(Number(a));
+      t += Number(a);
+    } else if (op === 'aim') {
+      await page.evaluate((p) => { window.__dw.player.pitch = p; }, Number(a));
+    } else if (op === 'shoot') {
+      await page.evaluate(({ n, w }) => (n === 'chest'
+        ? window.__dw.shootBody('torso', w, 0, [0, 0, -0.1])
+        : window.__dw.shootBody(n, w)), { n: a, w: b ?? 'pistol' });
+      shotAt = t;
+    } else if (op === 'snap') {
+      for (const name of a.split(',')) {
+        const v = VIEWS[name];
+        if (!v) throw new Error(`unknown view ${name}`);
+        await page.evaluate((view) => { window.__dw.view = view.eye ? { follow: true, ...view } : null; }, v);
+        await film(0);
+        const label = `${name}, ${shotAt == null ? `${t} ms` : `${t - shotAt} ms after the shot`}`;
+        cells.push(`<figure><img src="data:image/jpeg;base64,${(await capture(page)).toString('base64')}"><figcaption>${label}</figcaption></figure>`);
+      }
+    } else {
+      throw new Error(`unknown step ${step}`);
+    }
+  }
+  await page.close();
+  const cols = Number(columns);
+  const grid = await browser.newPage({ viewport: { width: cols * 480, height: 100 }, deviceScaleFactor: 1 });
+  await grid.setContent(`<style>body{margin:0;background:#111;color:#ddd;font:12px monospace}main{display:grid;grid-template-columns:repeat(${cols},480px)}
+    figure{margin:0}img{width:480px;height:360px;display:block;object-fit:cover}figcaption{height:18px}</style><main>${cells.join('')}</main>`);
+  await capture(grid, { path: out, fullPage: true });
+  console.log(`stills ${out}`);
+} finally {
+  await browser.close();
+  server.kill();
+}
