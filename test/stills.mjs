@@ -6,6 +6,7 @@
 //   aim:<pitch>               the player's pitch, for player-view stills
 //   log                       print the live wounds
 //   layer                     zombie 0's blood layer over the UV atlas, on white
+//   hide:<hair|body>, show:.. hide or show zombie 0's hair or body, to see what each draws
 // usage: NODE_PATH=$(npm root -g) node test/stills.mjs <out.png> <script> [zombie distance m] [columns]
 // e.g. node test/stills.mjs head.png 'film:1500;snap:face,top,side'
 // SCREEN=1920x1080 renders at that size and keeps the middle 640x480 at one pixel per pixel, to
@@ -48,6 +49,9 @@ const VIEWS = {
   shoulderback: { eye: [0.45, -0.45, 1.6], look: [0, -0.15, 1.3] },
   neck: { bone: 'torso', eye: [0.05, -0.6, 0.2] },
   headabove: { bone: 'head', eye: [0.1, -0.25, 0.35] },
+  // The head from 1 m and from half a meter, in front and a little to the side.
+  head1m: { bone: 'head', eye: [-0.95, -0.3, 0.05] },
+  headclose: { bone: 'head', eye: [-0.47, -0.15, 0.03] },
   bodyabove: { bone: 'waist_lower', eye: [0.6, -1.2, 1.6] },
   ground: { eye: [-0.9, -1.2, 1.1], look: [0.4, 0.3, 0] },
   // Cameras on zombie 0's pool, wherever it spread.
@@ -97,6 +101,8 @@ try {
         : window.__dw.shootBody(n, w)), { n: a, w: b ?? 'pistol' });
       shotAt = t;
       mark = await page.evaluate(() => [window.__dw.zombies[0].x, window.__dw.zombies[0].y, 0]);
+    } else if (op === 'hide' || op === 'show') {
+      await page.evaluate(({ n, on }) => { const z = window.__dw.bodies().zombies[0]; (n === 'hair' ? [z.hair] : z.meshes).forEach((m) => { m.material.visible = on; }); }, { n: a, on: op === 'show' });
     } else if (op === 'log') {
       console.log(t, JSON.stringify(await page.evaluate(() => window.__dw.wounds().wounds.filter((w) => w.active)
         .map((w) => ({ kind: w.kind, cloth: w.cloth, soak: +w.soak.toFixed(3), bleed: +w.bleed.toFixed(2), seg: window.__dw.bodies().segments[w.seg] })))),

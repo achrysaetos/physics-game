@@ -61,7 +61,7 @@ export function hairGeometry(asset, fitted) {
   const P = fitted.position, N = fitted.normal;
   const tris = [];
   for (let t = 0; t < index.length; t += 3) {
-    if (hair[index[t]] > 12 && hair[index[t + 1]] > 12 && hair[index[t + 2]] > 12) tris.push(index[t], index[t + 1], index[t + 2]);
+    if (hair[index[t]] > 12 || hair[index[t + 1]] > 12 || hair[index[t + 2]] > 12) tris.push(index[t], index[t + 1], index[t + 2]);
   }
   const verts = [...new Set(tris)], local = new Map(verts.map((v, k) => [v, k]));
   let crown = verts[0];
@@ -137,8 +137,13 @@ export function hairMaterial(bloodLayer) {
   const reach = cover.mul(cover).mul(clump.mul(0.6).add(0.55)).add(map.a.mul(0.25).mul(thick));
   const facing = abs(normalView.dot(positionView.normalize().negate()));
   const edgeOn = mix(float(1), smoothstep(float(0.05), float(0.45), facing), f);
-  const radius = mix(float(0.55), float(0.12), f).mul(smoothstep(f.sub(0.15), f.add(0.15), reach)).mul(mix(float(0.55), float(1), thick)).mul(edgeOn);
-  m.opacityNode = smoothstep(radius, radius.mul(0.7), cell);
+  // Toward the hairline fewer strands grow at all, so the crop thins out in density rather than
+  // ending where the inner shells stop being opaque.
+  const grows = map.a.lessThan(smoothstep(float(0.02), float(0.7), cover)).toFloat();
+  const radius = mix(float(0.55), float(0.12), f).mul(smoothstep(f.sub(0.15), f.add(0.15), reach)).mul(mix(float(0.4), float(1), thick)).mul(edgeOn).mul(grows);
+  // The edges stay apart where a strand has no radius: smoothstep with equal edges is undefined,
+  // and GPUs draw it opaque, which ended the crop in a hard rim.
+  m.opacityNode = smoothstep(radius.add(0.002), radius.mul(0.7), cell);
   m.alphaTest = 0.5;
   // Each strand its own shade of dark brown going gray, lighter toward the tip.
   const tone = texture(strands, su.mul(0.37)).b, shade = map.a;

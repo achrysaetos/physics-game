@@ -136,8 +136,10 @@ export function makeHair(J) {
     while (k < LINE.length - 2 && phi > LINE[k + 1][0]) k++;
     const [a0, h0] = LINE[k], [a1, h1] = LINE[k + 1];
     const u = smooth(0, 1, (phi - a0) / (a1 - a0));
-    const line = eyeZ + h0 + (h1 - h0) * u + 0.004 * noise(p[0] * 90, p[1] * 90, p[2] * 90);
-    const cover = smooth(-0.003, 0.009, p[2] - line);
+    // A real hairline is no line: the crop thins over a couple of centimeters into fine, sparse
+    // hairs, and wanders in and out along its length.
+    const line = eyeZ + h0 + (h1 - h0) * u + 0.006 * fbm(p, 40, 2) + 0.003 * noise(p[0] * 150, p[1] * 150, p[2] * 150);
+    const cover = smooth(-0.012, 0.016, p[2] - line);
     const patch = smooth(0.22, 0.42, fbm(p, 13, 2)) * smooth(top - 0.09, top - 0.03, p[2]);
     return cover * (1 - 0.75 * patch);
   };
@@ -306,7 +308,7 @@ export function makeShader(J, S) {
       }
       // Under the hair the scalp is dark with stubble, so gaps between the strands read as hair.
       const cover = hair(p);
-      col = mix3(col, mix3([62, 56, 50], [44, 40, 36], 0.5 + 0.5 * noise(p[0] * 700, p[1] * 700, p[2] * 700)), 0.85 * cover);
+      col = mix3(col, mix3([62, 56, 50], [44, 40, 36], 0.5 + 0.5 * noise(p[0] * 700, p[1] * 700, p[2] * 700)), 0.85 * cover * cover);
       rough = lerp(rough, 0.85, cover);
       hgt += 0.15 * cover * noise(p[0] * 600, p[1] * 600, p[2] * 200);
       for (const e of [J['r-eye'], J['l-eye']]) {
