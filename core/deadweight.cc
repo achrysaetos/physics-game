@@ -166,6 +166,8 @@ enum Tune : int {
   kSpareDrag,     // share of the swing clearance lost on a spared leg
   kSpareCatch,    // m further ahead the good foot lands while a spared leg is loaded
   kSpareDamage,   // how much a leg is spared per unit of strength it has lost
+  kStartleNod,    // rad the neck ducks the head on a startle
+  kStumbleSpin,   // rad the chest turns per m a trunk round lands off the spine
   kSpareSlow,     // share of walking speed given up per unit of strength a leg has lost
   kGetUpKp,       // virtual COM spring per kg while getting up
   kGetUpTrunk,    // pelvis orientation gain while getting up, relative to the walk's
@@ -233,6 +235,8 @@ double tune[kTuneCount] = {
     0.7,   // kSpareDrag
     0.3,   // kSpareCatch
     0.25,  // kSpareDamage
+    0.6,   // kStartleNod
+    10.0,  // kStumbleSpin
     0.8,   // kSpareSlow
     20,    // kGetUpKp
     0.5,   // kGetUpTrunk
@@ -296,6 +300,9 @@ struct Zombie {
   double trauma;      // all pain ever inflicted; it drains the muscles
   double stumble;     // s left of backing away from the shot
   double away[2];     // horizontal direction the last trunk shot travelled
+  double spin;        // rad the chest turns, struck side back, while it stumbles
+  double thrash[4];   // slow random drives of the writhing: trunk rock, right leg, left leg, curl
+  uint32_t noise;     // state of the zombie's own random sequence
   int clutch[2];      // wound slot each hand presses on, -1 none
   Arm arm[2];         // what each arm did last step
   double mass;
@@ -344,6 +351,8 @@ struct Intent {
   Arm arm[2];
   double hand[2][3]; // world target for a Guard, Clutch or Brace hand
   double writhe;     // 0 still to 1 thrashing, on the ground
+  double nod;        // neck flexion, rad
+  double twist;      // chest turned on the hips, rad, counterclockwise from above
 };
 
 constexpr int kZombieNv = 6 + kActCount;
@@ -463,6 +472,8 @@ void posture(const Intent& in, Muscle cmd[kActCount]) {
   double q[kActCount];
   standPose(q);
   q[kAbdY] = -in.hunch;
+  q[kAbdZ] = -in.twist;
+  q[kNeckY] = in.nod;
   for (int a = 0; a < kActCount; a++) cmd[a].target = q[a];
 }
 
@@ -779,10 +790,12 @@ void fromShoulder(const Zombie& z, int side, const double rel[3], double local[3
 }
 
 // Hand and elbow positions in the torso frame for arm joint angles q (kArmActs order): each hinge
-// turns everything outboard of it about its own anchor.
-void armReach(const Zombie& z, int side, const double q[kArmDof], double hand[3], double elbow[3]) {
-  double pos[3], rot[4];
-  int body = z.shoulder[side];
+// turns everything outboard of it about its own anchor. With Jh and Je, also their Jacobians
+// (3 x kArmDof, row-major): a hinge moves a point at axis x (point - anchor).
+void armReach(const Zombie& z, int side, const double q[kArmDof], double hand[3], double elbow[3], double* Jh = nullptr,
+              double* Je = nullptr) {
+  double pos[3], rot[4], axis[kArmDof][3], anchor[kArmDof][3];
+  int body = z.shoulder[side], beforeElbow = 0;
   mju_copy3(pos, m->body_pos + 3 * body);
   mju_copy4(rot, m->body_quat + 4 * body);
   for (int k = 0; k < kArmDof; k++) {
@@ -795,18 +808,33 @@ void armReach(const Zombie& z, int side, const double q[kArmDof], double hand[3]
       mju_mulQuat(tmp, rot, m->body_quat + 4 * body);
       mju_copy4(rot, tmp);
       mju_copy3(elbow, pos);
+      beforeElbow = k;
     }
-    double anchor[3], step[4], tmp[4], back[3];
-    mju_rotVecQuat(anchor, m->jnt_pos + 3 * j, rot);
-    mju_addTo3(anchor, pos);
+    double step[4], tmp[4], back[3];
+    mju_rotVecQuat(anchor[k], m->jnt_pos + 3 * j, rot);
+    mju_addTo3(anchor[k], pos);
+    mju_rotVecQuat(axis[k], m->jnt_axis + 3 * j, rot);
     mju_axisAngle2Quat(step, m->jnt_axis + 3 * j, q[k]);
     mju_mulQuat(tmp, rot, step);
     mju_copy4(rot, tmp);
     mju_rotVecQuat(back, m->jnt_pos + 3 * j, rot);
-    mju_sub3(pos, anchor, back);
+    mju_sub3(pos, anchor[k], back);
   }
   mju_rotVecQuat(hand, m->body_pos + 3 * z.hand[side], rot);
   mju_addTo3(hand, pos);
+  if (!Jh) return;
+  for (int k = 0; k < kArmDof; k++) {
+    double r[3], c[3];
+    mju_sub3(r, hand, anchor[k]);
+    mju_cross(c, axis[k], r);
+    for (int i = 0; i < 3; i++) Jh[kArmDof * i + k] = c[i];
+    mju_zero3(c);
+    if (k < beforeElbow) {
+      mju_sub3(r, elbow, anchor[k]);
+      mju_cross(c, axis[k], r);
+    }
+    for (int i = 0; i < 3; i++) Je[kArmDof * i + k] = c[i];
+  }
 }
 
 // Two steps toward putting the hand at `target` (torso frame), warm-started from last step's
@@ -824,19 +852,9 @@ void armIK(Zombie& z, int side, const double target[3], const double* elbowAt = 
   double* q = z.armQ[side];
   for (int it = 0; it < 2; it++) {
     double f[3], e[3], J[3 * n], Je[3 * n];
-    armReach(z, side, q, f, e);
+    armReach(z, side, q, f, e, J, Je);
     mju_subFrom3(f, target);
     mju_subFrom3(e, elbowRest);
-    for (int k = 0; k < n; k++) {
-      double qh[n], h[3], eh[3];
-      mju_copy(qh, q, n);
-      qh[k] += 1e-4;
-      armReach(z, side, qh, h, eh);
-      for (int i = 0; i < 3; i++) {
-        J[n * i + k] = (h[i] - f[i] - target[i]) / 1e-4;
-        Je[n * i + k] = (eh[i] - e[i] - elbowRest[i]) / 1e-4;
-      }
-    }
     // Secondary motion: elbow toward its rest spot, girdle toward neutral.
     double s[n];
     mju_mulMatTVec(s, Je, e, 3, n);
@@ -1364,6 +1382,7 @@ void torsoPoint(const Zombie& z, const double local[3], double p[3]) {
 void startle(Zombie& z, const Sense&, Intent& in) {
   const double k = z.startle;
   in.hunch += 0.3 * k;
+  in.nod += tune[kStartleNod] * k;
   in.height -= 0.08 * k;
   if (k < 0.35) return;
   for (int side = 0; side < 2; side++) {
@@ -1379,6 +1398,7 @@ void doubleOver(Zombie& z, const Sense&, Intent& in) {
   const double curl = p / (0.6 + p);
   in.hunch += tune[kCurlHunch] * curl;
   in.lean += tune[kCurlLean] * curl;
+  in.nod += 0.4 * curl;
   in.height -= 0.06 * curl;
   in.speed /= 1 + 0.8 * p;
 }
@@ -1395,6 +1415,7 @@ void stumble(Zombie& z, const Sense&, Intent& in) {
   const double k = tune[kStumbleSpeed] * z.stumble / kStumbleTime;
   in.drift[0] += k * z.away[0];
   in.drift[1] += k * z.away[1];
+  in.twist += z.spin * z.stumble / kStumbleTime;
 }
 
 // A leg hit buckles the knee at once, and the leg is spared while it hurts and for as long as it is
@@ -1515,7 +1536,19 @@ void arms(Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
 
 // Down and hurting: legs drawn up, trunk curled, rocking side to side. The rest of the body is slack,
 // slumped rather than straight, so the knees fold as it goes down.
-void fallen(const Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
+// A standard normal sample from the zombie's own sequence (xorshift, four uniforms summed).
+double gauss(Zombie& z) {
+  double sum = 0;
+  for (int k = 0; k < 4; k++) {
+    z.noise ^= z.noise << 13;
+    z.noise ^= z.noise >> 17;
+    z.noise ^= z.noise << 5;
+    sum += z.noise / 4294967296.0;
+  }
+  return (sum - 2) * std::sqrt(3.0);
+}
+
+void fallen(Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
   constexpr double kSlack = 0.15;
   for (int a = 0; a < kActCount; a++) {
     cmd[a].kp *= kSlack;
@@ -1527,18 +1560,24 @@ void fallen(const Zombie& z, const Intent& in, Muscle cmd[kActCount]) {
   }
   const double w = in.writhe;
   if (w <= 0) return;
-  const double phase = 2 * mjPI * z.t / 1.7;
-  const double rock = std::sin(phase), kick = std::sin(1.6 * phase);
+  // People in pain thrash without a beat: each drive wanders on its own, so the legs kick and
+  // the trunk rocks at no steady rhythm and rarely together.
+  constexpr double kWander[4] = {0.35, 0.25, 0.25, 0.8};
+  const double dt = m->opt.timestep;
+  for (int k = 0; k < 4; k++) {
+    z.thrash[k] += -z.thrash[k] * dt / kWander[k] + std::sqrt(2 * dt / kWander[k]) * gauss(z);
+  }
+  const double rock = clamp(z.thrash[0], -1.5, 1.5);
   const double gain = kSlack + 0.6 * w;
   const auto set = [&](int a, double target) {
     cmd[a] = {target, gain * kActuators[a].kp, gain * kActuators[a].kd, 0};
   };
-  set(kAbdY, -0.7 * w);
+  set(kAbdY, -0.7 * w * clamp(1 + 0.3 * z.thrash[3], 0.4, 1.4));
   set(kAbdX, 0.35 * w * rock);
   set(kAbdZ, 0.4 * w * rock);
   for (int side = 0; side < 2; side++) {
     const int o = side * kLegStride;
-    const double draw = 0.5 + 0.5 * (side == 0 ? kick : -kick);
+    const double draw = clamp(0.5 + 0.5 * z.thrash[1 + side], 0, 1);
     set(kHipYR + o, -1.3 * w * draw);
     set(kKneeR + o, -1.6 * w * draw);
   }
@@ -1761,6 +1800,11 @@ void wound(Zombie& z, int body, const double point[3], const double normal[3], c
     z.stumble = kStumbleTime;
     z.away[0] = dir[0] / flat;
     z.away[1] = dir[1] / flat;
+    // Off the midline the round turns the chest about the spine, struck side back, and the trunk
+    // goes with it rather than fighting it.
+    const double* c = d->xpos + 3 * z.torso;
+    const double turn = ((point[0] - c[0]) * dir[1] - (point[1] - c[1]) * dir[0]) / mju_norm3(dir);
+    z.spin = clamp(tune[kStumbleSpin] * turn, -0.7, 0.7);
   }
 }
 
@@ -1809,6 +1853,11 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   z.buckle[0] = z.buckle[1] = 0;
   z.trauma = 0;
   z.stumble = 0;
+  z.spin = 0;
+  for (double& v : z.thrash) v = 0;
+  // Seeded from where it was put, so every zombie, and every life of one, writhes its own way.
+  z.noise = 0x9e3779b9u * (uint32_t)(&z - zombies.data() + 1) ^ (uint32_t)(int32_t)(1000 * x) * 0x85ebca6bu ^ (uint32_t)(int32_t)(1000 * y) * 0xc2b2ae35u;
+  if (z.noise == 0) z.noise = 1;
   z.clutch[0] = z.clutch[1] = -1;
   z.arm[0] = z.arm[1] = Arm::Reach;
   z.brain = Brain::Walk;
