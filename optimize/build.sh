@@ -10,6 +10,6 @@ if [[ ! -f "$MUJOCO_NATIVE/lib/libmujoco.so" ]]; then
     -DMUJOCO_BUILD_TESTS=OFF -DMUJOCO_BUILD_SIMULATE=OFF
   cmake --build "$MUJOCO_NATIVE" --target mujoco -j"$(nproc)"
 fi
-g++ -std=c++17 -O2 -pthread -I"$root/train/native" -I"$MUJOCO_SRC/include" -I"$root/core" \
+g++ -std=c++17 -O2 ${DWFLAGS:-} -pthread -I"$root/train/native" -I"$MUJOCO_SRC/include" -I"$root/core" \
   "$root/optimize/dwopt.cc" -o "$root/optimize/dwopt" \
   -L"$MUJOCO_NATIVE/lib" -lmujoco -Wl,-rpath,"$MUJOCO_NATIVE/lib"

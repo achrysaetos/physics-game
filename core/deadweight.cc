@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "clips.h"
+#include "getup.h"
 
 namespace {
 
@@ -98,6 +99,8 @@ constexpr BodyLimb kBodyLimbs[] = {
     {"hand_right", kArmR, 0.0061, 0.3, 120, 1.0},      {"upper_arm_left", kArmL, 0.0271, 1.0, 240, 0.45},
     {"lower_arm_left", kArmL, 0.0162, 0.5, 180, 0.8},  {"hand_left", kArmL, 0.0061, 0.3, 120, 1.0},
 };
+
+constexpr int kSites = sizeof(kBodyLimbs) / sizeof(kBodyLimbs[0]);
 
 // Blood volume of a 75 kg man, about 70 ml/kg. Thresholds on the share lost follow the ATLS
 // hemorrhage classes: past 15% the muscles start to fail, past 30% the mind clouds, by 40% it is
@@ -262,6 +265,32 @@ enum Tune : int {
   kDragHipY,      // hip flexion with the knee drawn up
   kDragHipZ,      // hip rotation with the knee drawn up
   kDragKnee,      // knee flexion with the knee drawn up
+  kWbcContactW,   // whole-body QP: weight that holds loaded contacts still
+  kWbcContactKd,  // 1/s, how fast a sliding contact is braked
+  kWbcPointKp,    // 1/s^2, stiffness of point tasks
+  kWbcTorqueReg,  // cost of a torque at its joint's cap
+  kWbcForceReg,   // cost of a contact force of the body's weight
+  kWbcDamp,       // share of each muscle's damping kept as implicit damping under the QP
+  kWbcSlideReg,   // how much more a force on a part that is not planted costs
+  kWbcLiftReg,    // x the force cost on a hand, knee or foot the motion lifts
+  kTrackComW,     // tracked get-up: weight of the COM goal
+  kTrackComKp,    // 1/s^2
+  kTrackRotW,     // weight of the chest's orientation
+  kTrackRotKp,    // 1/s^2
+  kTrackPostureW, // weight of the joint posture
+  kTrackPostureKp,
+  kTrackPointW,   // weight of hands, knees and feet not yet planted
+  kTrackSlow,     // the reference plays this many times slower than the person moved
+  kTrackComLag,   // m of COM lag at which the reference's clock starts to slow
+  kTrackRotLag,   // rad of chest lag likewise
+  kTrackGiveUp,   // s stalled before it gives the attempt up
+  kTrackAhead,    // s ahead at which a part still holding the body counts as support
+  kTrackMargin,   // m the COM goal keeps inside the support
+  kTrackEase,     // s over which the COM goal eases to a new spot over the floor
+  kTrackRiseLag,  // m the COM may hang below the reference's before the reference waits
+  kTrackPlaced,   // m from its spot within which a hand, knee or foot on the floor counts as placed
+  kTrackStepUp,   // m a hand, knee or foot down in the wrong spot lifts to move
+  kTrackSwingLag, // m off its path at which a lifted hand, knee or foot stops the reference
   kTuneCount
 };
 
@@ -370,6 +399,32 @@ double tune[kTuneCount] = {
     1.759,   // kDragHipY
     -1,  // kDragHipZ
     1.68,   // kDragKnee
+    100,    // kWbcContactW
+    20,     // kWbcContactKd
+    100,    // kWbcPointKp
+    1e-2,   // kWbcTorqueReg
+    1e-3,   // kWbcForceReg
+    0.3,    // kWbcDamp
+    30,     // kWbcSlideReg
+    100,    // kWbcLiftReg
+    10,     // kTrackComW
+    25,     // kTrackComKp
+    3,      // kTrackRotW
+    40,     // kTrackRotKp
+    0.3,    // kTrackPostureW
+    40,     // kTrackPostureKp
+    3,      // kTrackPointW
+    1.5,    // kTrackSlow
+    0.3,    // kTrackComLag
+    0.5,    // kTrackRotLag
+    2.0,    // kTrackGiveUp
+    0.3,    // kTrackAhead
+    0.04,   // kTrackMargin
+    0.2,    // kTrackEase
+    0.05,   // kTrackRiseLag
+    0.2,    // kTrackPlaced
+    0.08,   // kTrackStepUp
+    0.2,    // kTrackSwingLag
 };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
@@ -399,6 +454,7 @@ struct Gait {
 
 struct Zombie {
   int torso, pelvis, foot[2], shin[2], shoulder[2], hand[2];
+  int site[kSites];  // body id of each kBodyLimbs entry
   int qpos, dof;
   int jnt[kActCount], jq[kActCount], jd[kActCount], act[kActCount];
   double strength[kActCount];
@@ -449,6 +505,13 @@ struct Zombie {
   double subAt;    // stageT when that step began
   double riseT;    // s since it came up off its hands into the walk's balance
   double riseFrom; // COM height then
+  double wbcTau[kActCount];  // last whole-body torques, warm start for the next solve
+  int refClip;      // get-up reference it tracks (kRefClips), mirrored left for right
+  bool refMirror;
+  double refT;      // s into the reference
+  double refStall;  // s it has been held back to a crawl of the reference's pace
+  unsigned refPlaced;  // kBodyLimbs bits down where the reference puts them
+  double refGoal[2];  // COM goal over the floor, eased toward where the reference puts it
 };
 
 // One muscle's command for this step: PD toward target plus a feedforward torque (N*m).
@@ -1319,6 +1382,297 @@ void comForce(const Zombie& z, const double goal[3], double kp, double F[3]) {
   for (int i = 0; i < 3; i++) F[i] = z.mass * (kp * (goal[i] - z.com[i]) - kd * z.vel[i]);
 }
 
+// ---- Whole-body control ----
+// Inverse dynamics as one small dense QP per step, in the line of Feng et al. 2015 and Kuindersma
+// et al. 2016. The unknowns are the joint torques and the floor's force at each contact, written
+// as nonnegative weights on the edges of the contact's friction pyramid, so every bound is a box
+// and mju_boxQP solves it. The body's acceleration follows from them through its own dynamics,
+// qacc = M^-1 (S' tau + Jc' f - bias), so the root moves only as the floor pushes it. The cost
+// tracks the accelerations the tasks ask for (COM, chest and pelvis orientation, joint posture,
+// points on the body) and keeps loaded contacts from sliding. The torques go out through the
+// muscles, each within its cap at the zombie's tone and strength.
+constexpr int kWbcContacts = 14, kWbcEdges = 4, kWbcVars = kActCount + kWbcContacts * kWbcEdges;
+constexpr int kWbcPoints = 6;
+
+// A point fixed on a body, to be brought to p moving at v.
+struct WbcPoint {
+  int site;          // index in kBodyLimbs
+  double local[3];   // in the body's frame
+  double p[3], v[3];
+  double w;
+};
+
+struct WbcGoal {
+  double com[3], comVel[3], comW[3], comKp;
+  double torso[4], torsoW, pelvis[4], pelvisW, rotKp;  // world orientations
+  double q[kActCount], qd[kActCount], postureW[kActCount], postureKp;
+  unsigned load;    // bit per kBodyLimbs index: sites the floor may push on
+  unsigned stance;  // of those, the ones planted: friction holds them and they must not slide
+  unsigned lift;    // of those, the ones on their way up: the floor pushes on them only as a last resort
+  WbcPoint pts[kWbcPoints];
+  int npts;
+};
+
+struct WbcContact {
+  int body;
+  double p[3], n[3], t[2][3], mu;
+  bool stance, lift;
+};
+
+// Where the floor can push on the zombie's loadable sites: the lower end of each capsule and the
+// bottom of each sphere within kWbcNear of the floor plane. Capsule ends rather than the contacts
+// MuJoCo found this step, since a flat foot or forearm touches along its length and the support it
+// gives spans both ends. Nearby points on one body merge until they fit.
+constexpr double kWbcNear = 0.006;
+int wbcContacts(const Zombie& z, unsigned load, unsigned stance, WbcContact* out, double near = kWbcNear, unsigned lift = 0) {
+  constexpr int kRaw = 64;
+  WbcContact c[kRaw];
+  int count[kRaw], n = 0;
+  for (int s = 0; s < kSites; s++) {
+    if (!(load >> s & 1)) continue;
+    const int b = z.site[s];
+    for (int gi = m->body_geomadr[b]; gi < m->body_geomadr[b] + m->body_geomnum[b] && n < kRaw - 1; gi++) {
+      const double* p = d->geom_xpos + 3 * gi;
+      const double r = m->geom_size[3 * gi];
+      double ends[2][3];
+      int ne = 1;
+      mju_copy3(ends[0], p);
+      if (m->geom_type[gi] == mjGEOM_CAPSULE) {
+        const double* R = d->geom_xmat + 9 * gi;
+        const double half = m->geom_size[3 * gi + 1];
+        for (int i = 0; i < 3; i++) {
+          ends[0][i] = p[i] + half * R[3 * i + 2];
+          ends[1][i] = p[i] - half * R[3 * i + 2];
+        }
+        ne = 2;
+      } else if (m->geom_type[gi] != mjGEOM_SPHERE) {
+        continue;
+      }
+      for (int e = 0; e < ne; e++) {
+        if (ends[e][2] - r > near) continue;
+        WbcContact& k = c[n];
+        k.body = b;
+        k.p[0] = ends[e][0];
+        k.p[1] = ends[e][1];
+        k.p[2] = ends[e][2] - r;
+        const double nrm[3] = {0, 0, 1}, t0[3] = {1, 0, 0}, t1[3] = {0, 1, 0};
+        mju_copy3(k.n, nrm);
+        mju_copy3(k.t[0], t0);
+        mju_copy3(k.t[1], t1);
+        k.mu = std::fmax(m->geom_friction[3 * gi], kFloorFriction);
+        k.stance = stance >> s & 1;
+        k.lift = lift >> s & 1;
+        count[n++] = 1;
+      }
+    }
+  }
+  while (n > kWbcContacts) {
+    int bi = 0, bj = 1;
+    double best = 1e9;
+    for (int i = 0; i < n; i++)
+      for (int j = i + 1; j < n; j++) {
+        const double dd = mju_dist3(c[i].p, c[j].p) + (c[i].body == c[j].body ? 0 : 10);
+        if (dd < best) best = dd, bi = i, bj = j;
+      }
+    const double wi = count[bi], wj = count[bj];
+    for (int k = 0; k < 3; k++) c[bi].p[k] = (wi * c[bi].p[k] + wj * c[bj].p[k]) / (wi + wj);
+    count[bi] += count[bj];
+    c[bj] = c[n - 1];
+    count[bj] = count[n - 1];
+    n--;
+  }
+  for (int i = 0; i < n; i++) out[i] = c[i];
+  return n;
+}
+
+void quatError(const double want[4], const double have[4], double err[3]) {
+  double inv[4], q[4];
+  mju_negQuat(inv, have);
+  mju_mulQuat(q, want, inv);
+  if (q[0] < 0) mju_scl(q, q, -1, 4);
+  mju_quat2Vel(err, q, 1);
+}
+
+// Solves the goal's QP and writes the torques into cmd as feedforward. Returns the contacts used.
+int wbc(Zombie& z, const WbcGoal& g, Muscle cmd[kActCount]) {
+  constexpr int nz = kZombieNv;
+  WbcContact con[kWbcContacts];
+  const int nc = wbcContacts(z, g.load, g.stance, con, kWbcNear, g.lift);
+  const int n = kActCount + kWbcEdges * nc;
+  mj_markStack(d);
+  mjtNum* M = mj_stackAllocNum(d, nz * nz);
+  mjtNum* B = mj_stackAllocNum(d, nz * kWbcVars);    // B' row-major: column k of B is B[k*nz..]
+  mjtNum* G = mj_stackAllocNum(d, kWbcVars * nz);    // (M^-1 B)' likewise
+  mjtNum* Q = mj_stackAllocNum(d, nz * nz);
+  mjtNum* QG = mj_stackAllocNum(d, kWbcVars * nz);
+  mjtNum* H = mj_stackAllocNum(d, kWbcVars * kWbcVars);
+  mjtNum* R = mj_stackAllocNum(d, kWbcVars * (kWbcVars + 7));
+  mjtNum* jac = mj_stackAllocNum(d, 3 * m->nv);
+  mjtNum* jacr = mj_stackAllocNum(d, 3 * m->nv);
+  double h[nz], g0[nz], r[nz], qv[nz];
+  mju_zero(M, nz * nz);
+  for (int i = 0; i < nz; i++) {
+    const int row = z.dof + i;
+    for (int k = m->M_rowadr[row]; k < m->M_rowadr[row] + m->M_rownnz[row]; k++) {
+      const int j = m->M_colind[k] - z.dof;
+      M[i * nz + j] = M[j * nz + i] = d->M[k];
+    }
+    h[i] = d->qfrc_bias[row] - d->qfrc_passive[row];
+    qv[i] = d->qvel[row];
+  }
+  mju_cholFactor(M, nz, 0);
+
+  mju_zero(B, n * nz);
+  for (int a = 0; a < kActCount; a++) B[a * nz + z.jd[a] - z.dof] = 1;
+  for (int k = 0; k < nc; k++) {
+    mj_jac(m, d, jac, nullptr, con[k].p, con[k].body);
+    for (int e = 0; e < kWbcEdges; e++) {
+      double dir[3];
+      const double s = e % 2 ? -1 : 1, mu = con[k].stance ? 0.8 * con[k].mu : 0;
+      for (int i = 0; i < 3; i++) dir[i] = con[k].n[i] + s * mu * con[k].t[e / 2][i];
+      mjtNum* col = B + (kActCount + kWbcEdges * k + e) * nz;
+      for (int j = 0; j < nz; j++) col[j] = jac[j + z.dof] * dir[0] + jac[m->nv + j + z.dof] * dir[1] + jac[2 * m->nv + j + z.dof] * dir[2];
+    }
+  }
+  for (int k = 0; k < n; k++) mju_cholSolve(G + k * nz, M, B + k * nz, nz);
+  mju_cholSolve(g0, M, h, nz);
+  mju_scl(g0, g0, -1, nz);
+
+  // Q and r accumulate the tasks, sum of w (J qacc - a)^2 = qacc' Q qacc - 2 r' qacc + const.
+  mju_zero(Q, nz * nz);
+  mju_zero(r, nz);
+  auto task = [&](const mjtNum* J, int stride, const double a[3], const double w[3], int rows) {
+    for (int i = 0; i < rows; i++) {
+      if (w[i] <= 0) continue;
+      const mjtNum* Ji = J + i * stride;
+      for (int p = 0; p < nz; p++) {
+        if (Ji[p] == 0) continue;
+        r[p] += w[i] * Ji[p] * a[i];
+        for (int q = 0; q < nz; q++) Q[p * nz + q] += w[i] * Ji[p] * Ji[q];
+      }
+    }
+  };
+  double Jz[3 * nz];
+  auto local = [&](const mjtNum* J) {
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < nz; j++) Jz[i * nz + j] = J[i * m->nv + z.dof + j];
+  };
+  auto rate = [&](double* v) {
+    for (int i = 0; i < 3; i++) v[i] = mju_dot(Jz + i * nz, qv, nz);
+  };
+  // Planted contacts stay put; others may slide or lift, the floor only holding them up.
+  for (int k = 0; k < nc; k++) {
+    if (!con[k].stance) continue;
+    mj_jac(m, d, jac, nullptr, con[k].p, con[k].body);
+    local(jac);
+    double v[3], a[3];
+    rate(v);
+    for (int i = 0; i < 3; i++) a[i] = -tune[kWbcContactKd] * v[i];
+    const double w[3] = {tune[kWbcContactW], tune[kWbcContactW], tune[kWbcContactW]};
+    task(Jz, nz, a, w, 3);
+  }
+  {
+    mj_jacSubtreeCom(m, d, jac, z.torso);
+    local(jac);
+    double v[3], a[3];
+    rate(v);
+    const double kd = 2 * std::sqrt(g.comKp);
+    for (int i = 0; i < 3; i++) a[i] = g.comKp * (g.com[i] - z.com[i]) + kd * (g.comVel[i] - v[i]);
+    task(Jz, nz, a, g.comW, 3);
+  }
+  const int bodies[2] = {z.torso, z.pelvis};
+  const double* want[2] = {g.torso, g.pelvis};
+  const double wRot[2] = {g.torsoW, g.pelvisW};
+  for (int b = 0; b < 2; b++) {
+    if (wRot[b] <= 0) continue;
+    mj_jacBody(m, d, nullptr, jacr, bodies[b]);
+    local(jacr);
+    double e[3], v[3], a[3];
+    quatError(want[b], d->xquat + 4 * bodies[b], e);
+    rate(v);
+    const double kd = 2 * std::sqrt(g.rotKp);
+    for (int i = 0; i < 3; i++) a[i] = g.rotKp * e[i] - kd * v[i];
+    const double w[3] = {wRot[b], wRot[b], wRot[b]};
+    task(Jz, nz, a, w, 3);
+  }
+  for (int k = 0; k < g.npts; k++) {
+    const WbcPoint& pt = g.pts[k];
+    const int body = z.site[pt.site];
+    double p[3];
+    mju_mulMatVec3(p, d->xmat + 9 * body, pt.local);
+    mju_addTo3(p, d->xpos + 3 * body);
+    mj_jac(m, d, jac, nullptr, p, body);
+    local(jac);
+    double v[3], a[3];
+    rate(v);
+    const double kd = 2 * std::sqrt(tune[kWbcPointKp]);
+    for (int i = 0; i < 3; i++) a[i] = tune[kWbcPointKp] * (pt.p[i] - p[i]) + kd * (pt.v[i] - v[i]);
+    const double w[3] = {pt.w, pt.w, pt.w};
+    task(Jz, nz, a, w, 3);
+  }
+  {
+    const double kd = 2 * std::sqrt(g.postureKp);
+    for (int a = 0; a < kActCount; a++) {
+      const int j = z.jd[a] - z.dof;
+      const double acc = g.postureKp * (g.q[a] - jointPos(z, a)) + kd * (g.qd[a] - qv[j]);
+      Q[j * nz + j] += g.postureW[a];
+      r[j] += g.postureW[a] * acc;
+    }
+  }
+
+  // With qacc = G' x + g0: H = G Q G' + reg, and the linear term G (Q g0 - r).
+  double Qg[nz], lin[nz];
+  mju_mulMatVec(Qg, Q, g0, nz, nz);
+  mju_sub(lin, Qg, r, nz);
+  for (int k = 0; k < n; k++) mju_mulMatVec(QG + k * nz, Q, G + k * nz, nz, nz);
+  double c[kWbcVars], lo[kWbcVars], hi[kWbcVars], x[kWbcVars];
+  for (int i = 0; i < n; i++) {
+    for (int j = 0; j <= i; j++) H[i * n + j] = H[j * n + i] = mju_dot(G + i * nz, QG + j * nz, nz);
+    c[i] = mju_dot(G + i * nz, lin, nz);
+  }
+  for (int a = 0; a < kActCount; a++) {
+    const double cap = z.tone * z.strength[a] * kActuators[a].maxTorque;
+    H[a * n + a] += tune[kWbcTorqueReg] / (kActuators[a].maxTorque * kActuators[a].maxTorque);
+    lo[a] = -cap;
+    hi[a] = cap;
+    x[a] = clamp(z.wbcTau[a], lo[a], hi[a]);
+  }
+  for (int i = kActCount; i < n; i++) {
+    const WbcContact& k = con[(i - kActCount) / kWbcEdges];
+    H[i * n + i] += (k.stance ? 1 : tune[kWbcSlideReg]) * (k.lift ? tune[kWbcLiftReg] : 1) * tune[kWbcForceReg] / (z.mass * z.mass * kGravity * kGravity);
+    lo[i] = 0;
+    hi[i] = 2 * z.mass * kGravity;
+    x[i] = 0;
+  }
+  const int ok = mju_boxQP(x, R, nullptr, H, c, n, lo, hi);
+#ifdef WBC_DEBUG_QP
+  {
+    double qa[nz], fz = 0, fsum[3] = {0, 0, 0};
+    mju_copy(qa, g0, nz);
+    for (int k = 0; k < n; k++) mju_addToScl(qa, G + k * nz, x[k], nz);
+    for (int k = 0; k < nc; k++)
+      for (int e = 0; e < kWbcEdges; e++) {
+        const double s = e % 2 ? -1 : 1, mu = con[k].stance ? 0.8 * con[k].mu : 0;
+        for (int i = 0; i < 3; i++) fsum[i] += x[kActCount + kWbcEdges * k + e] * (con[k].n[i] + s * mu * con[k].t[e / 2][i]);
+      }
+    fz = fsum[2];
+    mj_jacSubtreeCom(m, d, jac, z.torso);
+    double ca[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) for (int j = 0; j < nz; j++) ca[i] += jac[i * m->nv + z.dof + j] * qa[j];
+    std::printf("  qp ok %d nc %d floor force %.0f %.0f %.0f (mg %.0f) com acc %.2f %.2f %.2f root acc %.2f %.2f %.2f\n", ok, nc, fsum[0], fsum[1], fz, z.mass * kGravity, ca[0], ca[1], ca[2], qa[0], qa[1], qa[2]);
+  }
+#endif
+  mj_freeStack(d);
+  if (ok < 0) return -1;
+  for (int a = 0; a < kActCount; a++) {
+    z.wbcTau[a] = x[a];
+    const double scale = std::fmax(1e-3, z.tone * z.strength[a]);
+    const double kd = tune[kWbcDamp] * kActuators[a].kd;
+    cmd[a] = {jointPos(z, a), 0, kd, x[a] / scale + kd * d->qvel[z.jd[a]]};
+  }
+  return nc;
+}
+
 // Direction the body faces along the floor: from the hips toward the chest while the trunk is low,
 // the chest's front once it is upright.
 double bodyYaw(const Zombie& z) {
@@ -1880,6 +2234,370 @@ bool keyStep(const Zombie& z, KeyPlay& kp, Muscle cmd[kActCount], double tau[kAc
 }
 
 // The stage that matches the pose the body is in now.
+// ---- Get-up by tracking a human reference ----
+// The reference (core/getup.h, baked by `dwopt bake` from keys authored against CMU motion capture) gives at each moment a
+// whole-body pose: joints, chest orientation, COM and where each body part is. The whole-body QP
+// tracks it: the COM and the trunk's orientation as tasks, the hands, feet and knees as points,
+// the joints as posture. Horizontal goals are carried over from the reference relative to the
+// body parts that bear weight in both, and the reference's heading turns to match the body's, so
+// a start that lies elsewhere or faces another way follows the same motion. The reference's clock
+// runs only as fast as the body keeps up with it: a body that lags slows it, as a hurt person
+// pauses and gathers before the next push, and a body that cannot follow gives the attempt up.
+
+// Left-right mirror of a pose: sides swap, and the joints whose axes lie in the mirror plane turn
+// the other way.
+void mirrorPose(const double q[kActCount], const double torso[4], double mq[kActCount], double mt[4]) {
+  for (int a = 0; a < kActCount; a++) mq[a] = q[a];
+  for (int a = kHipXR; a < kHipXL; a++) std::swap(mq[a], mq[a + kLegStride]);
+  for (int k = 0; k < kArmDof; k++) std::swap(mq[kArmActs[0][k]], mq[kArmActs[1][k]]);
+  for (int a : {kAbdZ, kAbdX, kSh3R, kSh3L, kNeckX, kNeckZ}) mq[a] = -mq[a];
+  mt[0] = torso[0];
+  mt[1] = -torso[1];
+  mt[2] = torso[2];
+  mt[3] = -torso[3];
+}
+
+int siteMirror(int s) {
+  const std::string name = kBodyLimbs[s].body;
+  std::string other = name;
+  if (name.find("right") != std::string::npos) other.replace(name.find("right"), 5, "left");
+  else if (name.find("left") != std::string::npos) other.replace(name.find("left"), 4, "right");
+  for (int k = 0; k < kSites; k++)
+    if (other == kBodyLimbs[k].body) return k;
+  return s;
+}
+
+struct RefPose {
+  double q[kActCount], qd[kActCount], torso[4], com[3], site[kSites][3];
+  unsigned touch;
+};
+
+double refDuration(int clip) { return (kRefClips[clip].n - 1) / (double)kRefRate; }
+
+// The reference at t s, mirrored if asked; qd is the joints' rate at the reference's own pace.
+void refSample(int clip, bool mirror, double t, RefPose& out) {
+  const RefClip& c = kRefClips[clip];
+  const double f = clamp(t * kRefRate, 0, c.n - 1);
+  const int i = std::min((int)f, c.n - 2 < 0 ? 0 : c.n - 2), j = std::min(i + 1, c.n - 1);
+  const double u = f - i;
+  const RefFrame &A = c.f[i], &B = c.f[j];
+  double q[kActCount], ta[4], tb[4], torso[4];
+  for (int a = 0; a < kActCount; a++) {
+    q[a] = A.q[a] + u * (B.q[a] - A.q[a]);
+    out.qd[a] = (B.q[a] - A.q[a]) * kRefRate;
+  }
+  for (int k = 0; k < 4; k++) ta[k] = A.torso[k], tb[k] = B.torso[k];
+  slerp(ta, tb, u, torso);
+  for (int k = 0; k < 3; k++) out.com[k] = A.com[k] + u * (B.com[k] - A.com[k]);
+  for (int s = 0; s < kSites; s++)
+    for (int k = 0; k < 3; k++) out.site[s][k] = A.site[s][k] + u * (B.site[s][k] - A.site[s][k]);
+  out.touch = u > 0 ? A.touch & B.touch : A.touch;
+  if (!mirror) {
+    mju_copy(out.q, q, kActCount);
+    mju_copy4(out.torso, torso);
+    return;
+  }
+  double qd[kActCount], unused[4];
+  mirrorPose(q, torso, out.q, out.torso);
+  mirrorPose(out.qd, torso, qd, unused);
+  mju_copy(out.qd, qd, kActCount);
+  out.com[1] = -out.com[1];
+  double site[kSites][3];
+  unsigned touch = 0;
+  for (int s = 0; s < kSites; s++) {
+    const int o = siteMirror(s);
+    site[o][0] = out.site[s][0];
+    site[o][1] = -out.site[s][1];
+    site[o][2] = out.site[s][2];
+    if (out.touch >> s & 1) touch |= 1u << o;
+  }
+  std::memcpy(out.site, site, sizeof(site));
+  out.touch = touch;
+}
+
+// Turn about the vertical that best lays the reference's trunk onto the body's.
+double refHeading(const Zombie& z, const RefPose& ref) {
+  double Rt[9], Rp[9], N[4] = {0, 0, 0, 0};
+  mju_quat2Mat(Rt, ref.torso);
+  // The pelvis follows the chest through the abdomen; the chest alone sets the heading.
+  (void)Rp;
+  const double* A = d->xmat + 9 * z.torso;
+  // N = R_ref R_act' restricted to the xy block.
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) {
+      double v = 0;
+      for (int k = 0; k < 3; k++) v += Rt[3 * i + k] * A[3 * j + k];
+      N[2 * i + j] = v;
+    }
+  return std::atan2(N[1] - N[2], N[0] + N[3]);
+}
+
+void rotateZ(double yaw, const double v[3], double out[3]) {
+  const double c = std::cos(yaw), s = std::sin(yaw);
+  const double x = c * v[0] - s * v[1], y = s * v[0] + c * v[1];
+  out[0] = x;
+  out[1] = y;
+  out[2] = v[2];
+}
+
+double siteLowNow(int body) {
+  double low = 1e9;
+  for (int g = m->body_geomadr[body]; g < m->body_geomadr[body] + m->body_geomnum[body]; g++) {
+    double bottom = d->geom_xpos[3 * g + 2] - m->geom_size[3 * g];
+    if (m->geom_type[g] == mjGEOM_CAPSULE) bottom -= m->geom_size[3 * g + 1] * std::fabs(d->geom_xmat[9 * g + 8]);
+    low = std::fmin(low, bottom);
+  }
+  return low;
+}
+
+// Pulls a point (xy) into the convex hull of the support points, then `margin` further toward their
+// middle, so a COM goal never asks the body to balance outside what holds it.
+void intoSupport(const double (*pts)[2], int n, double margin, double p[2]) {
+  if (n == 0) return;
+  double c[2] = {0, 0};
+  for (int i = 0; i < n; i++) c[0] += pts[i][0] / n, c[1] += pts[i][1] / n;
+  // Gift-wrapped hull, counterclockwise.
+  int hull[64], h = 0, start = 0;
+  for (int i = 1; i < n; i++)
+    if (pts[i][0] < pts[start][0] || (pts[i][0] == pts[start][0] && pts[i][1] < pts[start][1])) start = i;
+  int cur = start;
+  do {
+    hull[h++] = cur;
+    int next = (cur + 1) % n;
+    for (int i = 0; i < n; i++) {
+      const double cross = (pts[next][0] - pts[cur][0]) * (pts[i][1] - pts[cur][1]) - (pts[next][1] - pts[cur][1]) * (pts[i][0] - pts[cur][0]);
+      if (cross < 0) next = i;
+    }
+    cur = next;
+  } while (cur != start && h < 64);
+  bool inside = h >= 3;
+  for (int k = 0; k < h && inside; k++) {
+    const double* a = pts[hull[k]];
+    const double* b = pts[hull[(k + 1) % h]];
+    if ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) < 0) inside = false;
+  }
+  if (!inside) {
+    double best = 1e9, q[2] = {p[0], p[1]};
+    for (int k = 0; k < h; k++) {
+      const double* a = pts[hull[k]];
+      const double* b = pts[hull[(k + 1) % h]];
+      const double ab[2] = {b[0] - a[0], b[1] - a[1]}, len = ab[0] * ab[0] + ab[1] * ab[1];
+      const double u = len > 0 ? clamp(((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len, 0, 1) : 0;
+      const double x = a[0] + u * ab[0], y = a[1] + u * ab[1], dd = std::hypot(p[0] - x, p[1] - y);
+      if (dd < best) best = dd, q[0] = x, q[1] = y;
+    }
+    p[0] = q[0];
+    p[1] = q[1];
+  }
+  double edge = 0;
+  if (inside) {
+    edge = 1e9;
+    for (int k = 0; k < h; k++) {
+      const double* a = pts[hull[k]];
+      const double* b = pts[hull[(k + 1) % h]];
+      const double len = std::hypot(b[0] - a[0], b[1] - a[1]);
+      if (len > 0) edge = std::fmin(edge, ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) / len);
+    }
+  }
+  const double toward = std::hypot(c[0] - p[0], c[1] - p[1]);
+  if (edge < margin && toward > 0) {
+    const double k = std::fmin(margin - edge, toward) / toward;
+    p[0] += k * (c[0] - p[0]);
+    p[1] += k * (c[1] - p[1]);
+  }
+}
+
+constexpr double kRefContact = 0.05;  // a body part this near the floor can bear weight
+constexpr int kRefPointSites[kWbcPoints] = {12, 15, 5, 8, 6, 9};  // hands, shins (knees), feet
+
+void trackBegin(Zombie& z, int clip, bool mirror, double t0) {
+  z.refClip = clip;
+  z.refMirror = mirror;
+  z.refT = t0;
+  z.refStall = 0;
+  z.refPlaced = ~0u;
+  z.refGoal[0] = z.com[0];
+  z.refGoal[1] = z.com[1];
+  for (double& t : z.wbcTau) t = 0;
+}
+
+// One step of the tracked get-up; false when the attempt is given up.
+bool trackStep(Zombie& z, Muscle cmd[kActCount]) {
+  const double dt = m->opt.timestep;
+  RefPose ref;
+  refSample(z.refClip, z.refMirror, z.refT, ref);
+  const double yaw = refHeading(z, ref);
+  double com[3], site[kSites][3];
+  rotateZ(yaw, ref.com, com);
+  for (int s = 0; s < kSites; s++) rotateZ(yaw, ref.site[s], site[s]);
+  // Body parts that bear weight in the reference and touch the floor now carry the goals over;
+  // one that touches far from where the others put it is still on its way there, and does not.
+  double shift[2] = {0, 0}, low[kSites];
+  bool placed[kSites];
+  for (int s = 0; s < kSites; s++) {
+    low[s] = siteLowNow(z.site[s]);
+    placed[s] = (ref.touch >> s & 1) && low[s] < kRefContact;
+  }
+  RefPose soon;
+  refSample(z.refClip, z.refMirror, z.refT + tune[kTrackAhead], soon);
+  // Measured from what already holds it: a part just landed has yet to show it landed where it should.
+  unsigned held = 0;
+  for (int s = 0; s < kSites; s++)
+    if (placed[s] && z.refPlaced >> s & 1) held |= 1u << s;
+  {
+    double sum[2] = {0, 0}, n = 0;
+    for (int s = 0; s < kSites; s++) {
+      if (!(held >> s & 1)) continue;
+      const double* p = d->xpos + 3 * z.site[s];
+      for (int i = 0; i < 2; i++) sum[i] += p[i] - site[s][i];
+      n++;
+    }
+    for (int i = 0; i < 2; i++) shift[i] = n > 0 ? sum[i] / n : z.com[i] - com[i];
+  }
+  z.refPlaced = 0;
+  for (int s = 0; s < kSites; s++) {
+    const double* p = d->xpos + 3 * z.site[s];
+    if (placed[s] && !(held >> s & 1) && std::hypot(p[0] - site[s][0] - shift[0], p[1] - site[s][1] - shift[1]) > tune[kTrackPlaced])
+      placed[s] = false;
+    if (placed[s]) z.refPlaced |= 1u << s;
+  }
+
+  WbcGoal g{};
+  for (int i = 0; i < 3; i++) g.com[i] = com[i] + (i < 2 ? shift[i] : 0);
+  // Where the COM sits between the parts that hold it, not how far it is from their average:
+  // a shorter step than the reference's puts the weight between the feet where they did land.
+  {
+    double P[3][3] = {}, rhs[3] = {com[0], com[1], 1}, y[3];
+    int ids[kSites], n = 0;
+    for (int s = 0; s < kSites; s++)
+      if (held >> s & 1) ids[n++] = s;
+    for (int a = 0; a < n; a++) {
+      const double v[3] = {site[ids[a]][0], site[ids[a]][1], 1};
+      for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) P[i][j] += v[i] * v[j];
+    }
+    double A[9];
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++) A[3 * i + j] = P[i][j] + (i == j ? 1e-3 : 0);
+    if (n >= 3 && mju_cholFactor(A, 3, 0) == 3) {
+      mju_cholSolve(y, A, rhs, 3);
+      double at[2] = {0, 0}, ref2[2] = {0, 0};
+      for (int a = 0; a < n; a++) {
+        const double w = y[0] * site[ids[a]][0] + y[1] * site[ids[a]][1] + y[2];
+        const double* p = d->xpos + 3 * z.site[ids[a]];
+        for (int i = 0; i < 2; i++) at[i] += w * p[i], ref2[i] += w * site[ids[a]][i];
+      }
+      for (int i = 0; i < 2; i++) g.com[i] = at[i] + com[i] - ref2[i];
+    }
+  }
+  // Over what will still hold it a moment from now: weight comes off a hand or knee before it lifts.
+  {
+    unsigned down = 0;
+    for (int s = 0; s < kSites; s++)
+      if (low[s] < kRefContact) down |= 1u << s;
+    // ...but not before what takes the weight next is down.
+    const unsigned keep = soon.touch & ~down ? ref.touch & down : ref.touch & soon.touch & down;
+    WbcContact sup[kWbcContacts];
+    double pts[kWbcContacts][2];
+    const int ns = wbcContacts(z, keep, keep, sup, kRefContact);
+    for (int k = 0; k < ns; k++) pts[k][0] = sup[k].p[0], pts[k][1] = sup[k].p[1];
+#ifdef WBC_DEBUG
+    static int tk = 0;
+    if (++tk % 25 == 0) {
+      std::printf("    support %x: ref %x soon %x |", keep, ref.touch, soon.touch);
+      for (int k = 0; k < ns; k++) std::printf(" %s(%.2f,%.2f)", kBodyLimbs[bodySite[sup[k].body]].body, pts[k][0], pts[k][1]);
+      std::printf("\n");
+    }
+#endif
+    intoSupport(pts, ns, tune[kTrackMargin], g.com);
+    // A new support set moves the goal at once; the body follows a goal that eases there.
+    const double ease = clamp(dt / tune[kTrackEase], 0, 1);
+    for (int i = 0; i < 2; i++) g.com[i] = z.refGoal[i] += ease * (g.com[i] - z.refGoal[i]);
+  }
+  g.comW[0] = g.comW[1] = tune[kTrackComW];
+  g.comW[2] = tune[kTrackComW];
+  g.comKp = tune[kTrackComKp];
+  double qy[4], qt[4];
+  yawQuat(qy, yaw);
+  mju_mulQuat(qt, qy, ref.torso);
+  mju_copy4(g.torso, qt);
+  g.torsoW = tune[kTrackRotW];
+  g.rotKp = tune[kTrackRotKp];
+  const double pace = 1 / tune[kTrackSlow];
+  for (int a = 0; a < kActCount; a++) {
+    g.q[a] = ref.q[a];
+    g.qd[a] = 0;
+    g.postureW[a] = tune[kTrackPostureW];
+  }
+  g.postureKp = tune[kTrackPostureKp];
+  g.load = g.stance = g.lift = 0;
+  for (int s = 0; s < kSites; s++) {
+    if (low[s] < kWbcNear) g.load |= 1u << s;
+    if (placed[s]) g.stance |= 1u << s;
+  }
+  // A hand, knee or foot the motion lifts: the plan takes its weight off before it goes.
+  for (int s : kRefPointSites)
+    if (!(ref.touch >> s & 1)) g.lift |= 1u << s;
+  for (int k = 0; k < kWbcPoints; k++) {
+    const int s = kRefPointSites[k];
+    if (placed[s]) continue;
+    WbcPoint& pt = g.pts[g.npts++];
+    pt.site = s;
+    mju_zero3(pt.local);
+    for (int i = 0; i < 3; i++) pt.p[i] = site[s][i] + (i < 2 ? shift[i] : 0);
+    mju_zero3(pt.v);
+    pt.w = tune[kTrackPointW];
+    // Down in the wrong spot: lift it clear and set it down again rather than drag it.
+    const double* p = d->xpos + 3 * z.site[s];
+    const double off = std::hypot(p[0] - pt.p[0], p[1] - pt.p[1]);
+    if (ref.touch >> s & 1 && off > 0.5 * tune[kTrackPlaced]) {
+      pt.p[2] += tune[kTrackStepUp] * std::fmin(1, off / tune[kTrackPlaced]);
+      g.lift |= 1u << s;
+    }
+  }
+  if (wbc(z, g, cmd) < 0) return false;
+
+  // The clock: full pace while the body keeps within reach of the reference, stopped when it lags.
+  double e[3];
+  quatError(g.torso, d->xquat + 4 * z.torso, e);
+  double lag = std::fmax(std::hypot(g.com[0] - z.com[0], g.com[1] - z.com[1]) / tune[kTrackComLag], mju_norm3(e) / tune[kTrackRotLag]);
+  lag = std::fmax(lag, (g.com[2] - z.com[2]) / tune[kTrackRiseLag]);
+  // A hand, knee or foot the reference has down must be down where it belongs before the motion
+  // goes on: people plant the foot before they take the hands off the floor.
+  for (int k = 0; k < g.npts; k++) {
+    const WbcPoint& pt = g.pts[k];
+    const double* p = d->xpos + 3 * z.site[pt.site];
+    if (ref.touch >> pt.site & 1)
+      lag = std::fmax(lag, std::hypot(std::hypot(p[0] - pt.p[0], p[1] - pt.p[1]), std::fmax(0, low[pt.site])) / tune[kTrackPlaced]);
+    else
+      lag = std::fmax(lag, mju_dist3(p, pt.p) / tune[kTrackSwingLag]);
+  }
+  const double rate = clamp(1.5 - lag, 0, 1);
+#ifdef WBC_DEBUG
+  static int tick = 0;
+  if (++tick % 25 == 0) {
+    std::printf("    sat:");
+    for (int a = 0; a < kActCount; a++)
+      if (std::fabs(z.wbcTau[a]) > 0.9 * z.tone * z.strength[a] * kActuators[a].maxTorque) std::printf(" %s", kActuators[a].name);
+    std::printf("  at limit:");
+    for (int a = 0; a < kActCount; a++) {
+      const double* r = m->jnt_range + 2 * z.jnt[a];
+      const double q = d->qpos[z.jq[a]];
+      if (q < r[0] + 0.05 || q > r[1] - 0.05) std::printf(" %s(%.0f want %.0f)", kActuators[a].name, q * 57.3, g.q[a] * 57.3);
+    }
+    std::printf("\n");
+    for (int k = 0; k < g.npts; k++) {
+      const double* p = d->xpos + 3 * z.site[g.pts[k].site];
+      std::printf("    pt %s want %.2f %.2f %.2f have %.2f %.2f %.2f\n", kBodyLimbs[g.pts[k].site].body, g.pts[k].p[0], g.pts[k].p[1], g.pts[k].p[2], p[0], p[1], p[2]);
+    }
+    std::printf("    ref %.2f com goal %.2f %.2f %.2f have %.2f %.2f %.2f rot err %.2f stance %x load %x pts %d\n", z.refT, g.com[0], g.com[1], g.com[2], z.com[0], z.com[1], z.com[2], mju_norm3(e), g.stance, g.load, g.npts);
+  }
+#endif
+  z.refT += rate * pace * dt;
+  z.refStall = rate < 0.2 ? z.refStall + dt : 0;
+  return z.refStall < tune[kTrackGiveUp];
+}
+
 Stage readPose(const Zombie& z) {
   const double chest = d->xpos[3 * z.torso + 2], hips = d->xpos[3 * z.pelvis + 2];
   if (chest < 0.45 && d->xmat[9 * z.torso + 6] >= tune[kRollDone]) return Stage::Roll;
@@ -3319,6 +4037,7 @@ EMSCRIPTEN_KEEPALIVE int dw_init(const char* arenaXml, const char* zombieXml, in
       bodyZombie[b] = i;
       bodyLimb[b] = bl.limb;
       bodySite[b] = &bl - kBodyLimbs;
+      z.site[&bl - kBodyLimbs] = b;
     }
     const double* q = m->qpos0 + z.qpos;
     placeZombie(z, q[0], q[1], 2 * std::atan2(q[6], q[3]));

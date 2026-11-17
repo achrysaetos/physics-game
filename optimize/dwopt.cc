@@ -2296,11 +2296,26 @@ void lieDown(bool faceUp, const double q[kActCount], double settle) {
 double keyScale[kActCount];
 double keyWeak = 1;
 
+void placePose(const double q[kActCount], const double torso[4], double x, double y, bool trunkAndLegs = false);
+
 // The start for a key search: the canonical lying state, a placed pose, or a harvested one.
 void keyStart(const std::string& from, int idx) {
   double q0[kActCount] = {0};
   for (double& k : keyScale) k = 1;
-  if (from == "supine" || from == "prone") {
+  if (from.rfind("ref:", 0) == 0) {
+    // ref:<clip>,<t>: the reference's pose at t, set on the floor at rest.
+    int clip = 0;
+    double t = 0;
+    std::sscanf(from.c_str() + 4, "%d,%lf", &clip, &t);
+    RefPose ref;
+    refSample(clip, false, t, ref);
+    mj_resetData(m, d);
+    const int mocap = m->body_mocapid[playerBody];
+    d->mocap_pos[3 * mocap] = 50;
+    d->mocap_pos[3 * mocap + 1] = 50;
+    placePose(ref.q, ref.torso, 0, 0);
+    mj_forward(m, d);
+  } else if (from == "supine" || from == "prone") {
     lieDown(from == "supine", q0, 1.0);
   } else if (from.rfind("pose:", 0) == 0) {
     // pose:pitch,hip,knee,ankle,abdomen: dropped onto the floor at that lean and those joints.
@@ -2585,6 +2600,520 @@ int ffcemCmd(const std::string& specPath, const std::string& from, const std::st
 }
 
 
+// ---- Get-up references ----
+
+// Puts zombie 0 in a whole-body pose: joints (clamped to their ranges), chest orientation, the
+// pelvis over (x, y) and the lowest point of the body on the floor, or with `trunkAndLegs` the
+// lowest point of all but the arms: retargeted arms are longer than the person's and may reach
+// lower than the trunk they would otherwise lift off the floor.
+void placePose(const double q[kActCount], const double torso[4], double x, double y, bool trunkAndLegs) {
+  Zombie& z = zombies[0];
+  double* qp = d->qpos + z.qpos;
+  qp[0] = qp[1] = 0;
+  qp[2] = 1;
+  mju_copy4(qp + 3, torso);
+  mju_normalize4(qp + 3);
+  for (int a = 0; a < kActCount; a++) {
+    const double* r = m->jnt_range + 2 * z.jnt[a];
+    d->qpos[z.jq[a]] = clamp(q[a], r[0], r[1]);
+  }
+  mju_zero(d->qvel + z.dof, kZombieNv);
+  mj_kinematics(m, d);
+  qp[0] = x - d->xpos[3 * z.pelvis];
+  qp[1] = y - d->xpos[3 * z.pelvis + 1];
+  double lowest = 1e9;
+  for (int g = 0; g < m->ngeom; g++) {
+    const int b = m->geom_bodyid[g];
+    if (bodyZombie[b] != 0 || (trunkAndLegs && (bodyLimb[b] == kArmR || bodyLimb[b] == kArmL))) continue;
+    double bottom = d->geom_xpos[3 * g + 2] - m->geom_size[3 * g];
+    if (m->geom_type[g] == mjGEOM_CAPSULE) bottom -= m->geom_size[3 * g + 1] * std::fabs(d->geom_xmat[9 * g + 8]);
+    lowest = std::fmin(lowest, bottom);
+  }
+  qp[2] -= lowest;
+  mj_kinematics(m, d);
+  mj_comPos(m, d);
+}
+
+// Lowest point of a body's geoms above the floor.
+double siteLow(int body) {
+  double low = 1e9;
+  for (int g = m->body_geomadr[body]; g < m->body_geomadr[body] + m->body_geomnum[body]; g++) {
+    double bottom = d->geom_xpos[3 * g + 2] - m->geom_size[3 * g];
+    if (m->geom_type[g] == mjGEOM_CAPSULE) bottom -= m->geom_size[3 * g + 1] * std::fabs(d->geom_xmat[9 * g + 8]);
+    low = std::fmin(low, bottom);
+  }
+  return low;
+}
+
+struct Pose {
+  double t, q[kActCount], torso[4], root[3];
+  unsigned touch;  // body parts on the floor (keys only)
+};
+
+// A pose file: per line the time, the 21 joints retargeting fits (actuator order), the chest's
+// quaternion and the hips' position. Keyed files (DW_KEYED) are sparse and get interpolated.
+std::vector<Pose> readPoses(const std::string& path) {
+  std::vector<Pose> out;
+  std::istringstream in(slurp(path));
+  for (std::string line; std::getline(in, line);) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream f(line);
+    Pose p{};
+    f >> p.t;
+    for (int a = 0; a < kClavZR; a++) f >> p.q[a];
+    for (double& v : p.torso) f >> v;
+    for (double& v : p.root) f >> v;
+    out.push_back(p);
+  }
+  return out;
+}
+
+// Bends an authored key as little as it can so that the named body parts all rest on the floor and
+// the rest clear it by kClear: Gauss-Newton over the joints, a turn of the chest and the floor
+// height, with finite-difference derivatives.
+// Parts in `pin` also keep their place on the floor (pinXY, per site), the body moving over them.
+void fitKey(Pose& p, unsigned touch, unsigned pin = 0, const double (*pinXY)[2] = nullptr) {
+  constexpr int nv = kActCount + 6;  // joints, chest turn, floor height, where the body is
+  constexpr double kClear = 0.01, kKeep = 1.0;
+  Zombie& z = zombies[0];
+  double x[nv] = {0};
+  const Pose authored = p;
+  auto residual = [&](const double* v, std::vector<double>& r) {
+    double q[kActCount], t[4];
+    for (int a = 0; a < kActCount; a++) q[a] = authored.q[a] + v[a];
+    mju_copy4(t, authored.torso);
+    mju_quatIntegrate(t, v + kActCount, 1);
+    placePose(q, t, authored.root[0] + v[kActCount + 4], authored.root[1] + v[kActCount + 5]);
+    r.clear();
+    const double floor = v[kActCount + 3];
+    for (int s = 0; s < kSites; s++) {
+      const double h = siteLow(z.site[s]) - floor;
+      if (touch >> s & 1) r.push_back(10 * h);
+      else r.push_back(h < kClear ? 5 * (h - kClear) : 0);
+      for (int i = 0; i < 2; i++) r.push_back(pin >> s & 1 ? 10 * (d->xpos[3 * z.site[s] + i] - pinXY[s][i]) : 0);
+    }
+    for (int a = 0; a < kActCount; a++) r.push_back(kKeep * v[a]);
+    for (int i = 0; i < 3; i++) r.push_back(kKeep * v[kActCount + i]);
+  };
+  std::vector<double> r0, r1;
+  auto cost = [&](const double* v) {
+    std::vector<double> r;
+    residual(v, r);
+    double c = 0;
+    for (double e : r) c += e * e;
+    return c;
+  };
+  // Levenberg-Marquardt: a step is taken only if it lowers the cost.
+  double lambda = 1e-2, c0 = cost(x);
+  for (int it = 0; it < 60; it++) {
+    residual(x, r0);
+    const int nr = (int)r0.size();
+    std::vector<double> J(nr * nv);
+    for (int k = 0; k < nv; k++) {
+      double xp[nv];
+      mju_copy(xp, x, nv);
+      xp[k] += 1e-5;
+      residual(xp, r1);
+      for (int i = 0; i < nr; i++) J[i * nv + k] = (r1[i] - r0[i]) / 1e-5;
+    }
+    double JtJ[nv * nv], g[nv];
+    for (int a = 0; a < nv; a++) {
+      g[a] = 0;
+      for (int i = 0; i < nr; i++) g[a] -= J[i * nv + a] * r0[i];
+      for (int b = 0; b < nv; b++) {
+        double v = 0;
+        for (int i = 0; i < nr; i++) v += J[i * nv + a] * J[i * nv + b];
+        JtJ[a * nv + b] = v;
+      }
+    }
+    bool stepped = false;
+    for (int tries = 0; tries < 8 && !stepped; tries++) {
+      double A[nv * nv], dx[nv], xn[nv];
+      mju_copy(A, JtJ, nv * nv);
+      for (int a = 0; a < nv; a++) A[a * nv + a] += lambda * (1 + JtJ[a * nv + a]);
+      mju_cholFactor(A, nv, 0);
+      mju_cholSolve(dx, A, g, nv);
+      for (int k = 0; k < nv; k++) xn[k] = x[k] + dx[k];
+      for (int a = 0; a < kActCount; a++) {
+        const double* rg = m->jnt_range + 2 * z.jnt[a];
+        xn[a] = clamp(authored.q[a] + xn[a], rg[0], rg[1]) - authored.q[a];
+      }
+      const double c1 = cost(xn);
+      if (c1 < c0) {
+        mju_copy(x, xn, nv);
+        c0 = c1;
+        lambda = std::fmax(1e-6, lambda / 3);
+        stepped = true;
+      } else {
+        lambda *= 10;
+      }
+    }
+    if (!stepped) break;
+  }
+  for (int a = 0; a < kActCount; a++) p.q[a] = authored.q[a] + x[a];
+  mju_quatIntegrate(p.torso, x + kActCount, 1);
+  p.root[0] = authored.root[0] + x[kActCount + 4];
+  p.root[1] = authored.root[1] + x[kActCount + 5];
+  residual(x, r0);
+  double worst = 0;
+  for (int s = 0; s < kSites; s++) worst = std::fmax(worst, std::fabs(r0[3 * s]) / 10);
+  if (worst > 0.01) {
+    std::fprintf(stderr, "key at %.2f s: off by", p.t);
+    for (int s = 0; s < kSites; s++)
+      if (std::fabs(r0[3 * s]) > 0.1) std::fprintf(stderr, " %s %.3f", kBodyLimbs[s].body, r0[3 * s] / 10);
+    std::fprintf(stderr, "\n");
+  }
+}
+
+// A key file: per line a time (s) and what changes from the line before, as name=value. Joints by
+// their actuator names in degrees; chest and head (x,y,z) are the world directions the chest's front
+// and the head point in (head is made square to chest); handR and handL (fwd,left,up in m from the
+// shoulder, chest frame) place a hand by the arm's IK; touch lists the body parts (kBodyLimbs names,
+// comma separated) that rest on the floor, and fitKey bends the key until they do.
+std::vector<Pose> readKeys(const std::string& path) {
+  std::vector<Pose> out;
+  double q[kActCount] = {0}, chest[3] = {1, 0, 0}, head[3] = {0, 0, 1};
+  double hand[2][3];
+  bool handSet[2] = {false, false};
+  unsigned touch = 0;
+  Zombie& z = zombies[0];
+  std::istringstream in(slurp(path));
+  for (std::string line; std::getline(in, line);) {
+    if (line.find('#') != std::string::npos) line = line.substr(0, line.find('#'));
+    std::istringstream f(line);
+    Pose p{};
+    if (!(f >> p.t)) continue;
+    for (std::string kv; f >> kv;) {
+      const std::string k = kv.substr(0, kv.find('='));
+      const std::string v = kv.substr(kv.find('=') + 1);
+      if (k == "chest") std::sscanf(v.c_str(), "%lf,%lf,%lf", &chest[0], &chest[1], &chest[2]);
+      else if (k == "head") std::sscanf(v.c_str(), "%lf,%lf,%lf", &head[0], &head[1], &head[2]);
+      else if (k == "touch") {
+        touch = 0;
+        std::istringstream names(v);
+        for (std::string nm; std::getline(names, nm, ',');) {
+          int sI = 0;
+          while (sI < kSites && nm != kBodyLimbs[sI].body) sI++;
+          if (sI == kSites) {
+            std::fprintf(stderr, "%s: unknown body %s\n", path.c_str(), nm.c_str());
+            std::exit(1);
+          }
+          touch |= 1u << sI;
+        }
+      } else if (k == "handR" || k == "handL") {
+        const int side = k == "handL";
+        std::sscanf(v.c_str(), "%lf,%lf,%lf", &hand[side][0], &hand[side][1], &hand[side][2]);
+        handSet[side] = true;
+      } else {
+        int a = 0;
+        while (a < kActCount && k != kActuators[a].name) a++;
+        if (a == kActCount) {
+          std::fprintf(stderr, "%s: unknown key %s\n", path.c_str(), k.c_str());
+          std::exit(1);
+        }
+        q[a] = std::atof(v.c_str()) * mjPI / 180;
+      }
+    }
+    for (int side = 0; side < 2; side++) {
+      if (!handSet[side]) continue;
+      double target[3];
+      fromShoulder(z, side, hand[side], target);
+      for (int k = 0; k < kArmDof; k++) z.armQ[side][k] = q[kArmActs[side][k]];
+      for (int it = 0; it < 60; it++) armIK(z, side, target);
+      for (int k = 0; k < kArmDof; k++) q[kArmActs[side][k]] = z.armQ[side][k];
+      double reach[3], elbow[3];
+      armReach(z, side, z.armQ[side], reach, elbow);
+      if (mju_dist3(reach, target) > 0.02) std::fprintf(stderr, "%s t %.1f: hand %d misses its target by %.2f m\n", path.c_str(), p.t, side, mju_dist3(reach, target));
+    }
+    double X[3], Y[3], Zb[3], R[9];
+    mju_copy3(X, chest);
+    mju_normalize3(X);
+    mju_addScl3(Zb, head, X, -mju_dot3(head, X));
+    mju_normalize3(Zb);
+    mju_cross(Y, Zb, X);
+    for (int i = 0; i < 3; i++) R[3 * i] = X[i], R[3 * i + 1] = Y[i], R[3 * i + 2] = Zb[i];
+    mju_mat2Quat(p.torso, R);
+    mju_copy(p.q, q, kActCount);
+    p.touch = touch;
+    if (touch) fitKey(p, touch);
+    out.push_back(p);
+  }
+  return out;
+}
+
+// Each key of a key file placed on the floor: every body part's height above it, and the hands'
+// IK miss.
+int keyInfoCmd(const std::string& path) {
+  initWorld(1, "/optimize/floor.xml");
+  Zombie& z = zombies[0];
+  for (const Pose& p : readKeys(root() + "/" + path)) {
+    placePose(p.q, p.torso, 0, 0);
+    if (std::getenv("DW_Q")) {
+      for (int a = 0; a < 15; a++) std::printf(" %s %.0f", kActuators[a].name, p.q[a] * 180 / mjPI);
+      std::printf("\n");
+    }
+    std::printf("%.1f com %.2f |", p.t, d->subtree_com[3 * z.torso + 2]);
+    for (int s = 0; s < kSites; s++) std::printf(" %s %.0f", kBodyLimbs[s].body, 100 * siteLow(z.site[s]));
+    const double* c = d->subtree_com + 3 * z.torso;
+    std::printf("\n     xy: com %+.2f %+.2f", c[0], c[1]);
+    for (int s : {6, 9, 5, 8, 12, 15}) std::printf(" %s %+.2f %+.2f", kBodyLimbs[s].body, d->xpos[3 * z.site[s]], d->xpos[3 * z.site[s] + 1]);
+    std::printf("\n");
+  }
+  return 0;
+}
+
+// dwopt bake <out.h> <Name>=<poses>[,...]: each pose file's frames played through the game's
+// model, at kRefRate, as the reference arrays the core's get-up tracks.
+int bakeCmd(const std::string& out, int argc, char** argv) {
+  initWorld(1, "/optimize/floor.xml");
+  Zombie& z = zombies[0];
+  {
+    // The mirror must reflect every body exactly, or a mirrored get-up is a different motion.
+    double q[kActCount], t[4], mq[kActCount], mt[4], pos[kSites][3];
+    Rng rng{7};
+    for (int a = 0; a < kActCount; a++) q[a] = 0.4 * (rng.uniform() - 0.5);
+    const double axis[3] = {0.3, 0.5, 0.8};
+    mju_axisAngle2Quat(t, axis, 0.7);
+    placePose(q, t, 0, 0);
+    for (int k = 0; k < kSites; k++) mju_copy3(pos[k], d->xpos + 3 * z.site[k]);
+    mirrorPose(q, t, mq, mt);
+    placePose(mq, mt, 0, 0);
+    double worst = 0;
+    for (int k = 0; k < kSites; k++) {
+      const double* p = d->xpos + 3 * z.site[siteMirror(k)];
+      worst = std::fmax(worst, std::fabs(p[0] - pos[k][0]) + std::fabs(p[1] + pos[k][1]) + std::fabs(p[2] - pos[k][2]));
+    }
+    std::printf("mirror check: worst body %.5f m\n", worst);
+    if (worst > 1e-3) return 1;
+  }
+  std::string h = "// Generated by optimize/dwopt bake from get-up poses (scripts/retarget.mjs, CMU mocap.cs.cmu.edu\n"
+                  "// subject 140). Do not edit by hand. Per frame: the joints, the chest's orientation, the COM, and\n"
+                  "// each kBodyLimbs body's origin in the clip's own frame, and the bodies resting on the floor.\n"
+                  "#pragma once\n\nconstexpr int kRefRate = 15;\nstruct RefFrame {\n  float q[30], torso[4], com[3], site[16][3];\n  unsigned touch;  // kBodyLimbs bits\n};\n"
+                  "struct RefClip {\n  const RefFrame* f;\n  int n;\n};\n";
+  std::string table;
+  char buf[64];
+  for (int i = 0; i < argc; i++) {
+    const std::string arg = argv[i];
+    const std::string name = arg.substr(0, arg.find('=')), path = arg.substr(arg.find('=') + 1);
+    const bool keyed = path.size() > 5 && path.substr(path.size() - 5) == ".keys";
+    const std::vector<Pose> poses = keyed ? readKeys(root() + "/" + path) : readPoses(root() + "/" + path);
+    const double rate = 15, T = poses.back().t;
+    unsigned lastTouch = 0, touch = 0;
+    double lastXY[kSites][2] = {}, lastRoot[2] = {0, 0};
+    const int n = (int)std::floor(T * rate) + 1;
+    h += "\nconstexpr RefFrame kRef" + name + "[" + std::to_string(n) + "] = {\n";
+    for (int f = 0; f < n; f++) {
+      const double t = f / rate;
+      size_t k = 0;
+      while (k + 2 < poses.size() && poses[k + 1].t <= t) k++;
+      const Pose& A = poses[k];
+      const Pose& B = poses[std::min(k + 1, poses.size() - 1)];
+      const double u = B.t > A.t ? clamp((t - A.t) / (B.t - A.t), 0, 1) : 0;
+      // Keys ease in and out; dense mocap frames interpolate linearly.
+      const double w = keyed ? u * u * (3 - 2 * u) : u;
+      double q[kActCount], torso[4], x, y;
+      for (int a = 0; a < kActCount; a++) q[a] = A.q[a] + w * (B.q[a] - A.q[a]);
+      slerp(A.torso, B.torso, w, torso);
+      x = A.root[0] + w * (B.root[0] - A.root[0]);
+      y = A.root[1] + w * (B.root[1] - A.root[1]);
+      // What rests on the floor at both keys stays there, and stays where it was the frame before.
+      if (keyed) {
+        Pose fit{};
+        fit.t = t;
+        mju_copy(fit.q, q, kActCount);
+        mju_copy4(fit.torso, torso);
+        fit.root[0] = x = lastRoot[0];
+        fit.root[1] = y = lastRoot[1];
+        touch = u > 0 ? A.touch & B.touch : A.touch;
+        fitKey(fit, touch, touch & lastTouch, lastXY);
+        mju_copy(q, fit.q, kActCount);
+        mju_copy4(torso, fit.torso);
+        x = lastRoot[0] = fit.root[0];
+        y = lastRoot[1] = fit.root[1];
+        lastTouch = touch;
+      }
+      placePose(q, torso, x, y, !keyed);
+      for (int sI = 0; sI < kSites; sI++)
+        for (int i = 0; i < 2; i++) lastXY[sI][i] = d->xpos[3 * z.site[sI] + i];
+      h += "    {{";
+      for (int a = 0; a < kActCount; a++) std::snprintf(buf, sizeof(buf), "%s%.4f", a ? ", " : "", d->qpos[z.jq[a]]), h += buf;
+      h += "}, {";
+      for (int i2 = 0; i2 < 4; i2++) std::snprintf(buf, sizeof(buf), "%s%.5f", i2 ? ", " : "", d->qpos[z.qpos + 3 + i2]), h += buf;
+      h += "}, {";
+      const double* c = d->subtree_com + 3 * z.torso;
+      for (int i2 = 0; i2 < 3; i2++) std::snprintf(buf, sizeof(buf), "%s%.4f", i2 ? ", " : "", c[i2]), h += buf;
+      h += "}, {";
+      for (int sI = 0; sI < kSites; sI++) {
+        const double* p = d->xpos + 3 * z.site[sI];
+        std::snprintf(buf, sizeof(buf), "%s{%.4f, %.4f, %.4f}", sI ? ", " : "", p[0], p[1], p[2]);
+        h += buf;
+      }
+      h += "}, ";
+      if (!keyed) {
+        touch = 0;
+        for (int sI = 0; sI < kSites; sI++)
+          if (siteLow(z.site[sI]) < 0.05) touch |= 1u << sI;
+      }
+      std::snprintf(buf, sizeof(buf), "0x%x},\n", touch);
+      h += buf;
+    }
+    h += "};\n";
+    table += "    {kRef" + name + ", " + std::to_string(n) + "},\n";
+    std::printf("%s: %d frames, %.2f s\n", name.c_str(), n, T);
+  }
+  h += "\nconstexpr RefClip kRefClips[] = {\n" + table + "};\n";
+  std::ofstream(root() + "/" + out) << h;
+  return 0;
+}
+
+// ---- Whole-body control lab ----
+
+// One physics step with zombie 0 on the whole-body QP toward `goal`; the rest of the world runs
+// the game's own control. Returns the QP's contact count and adds its time to *us.
+int wbcStep(const WbcGoal& goal, double* us) {
+  mj_step1(m, d);
+  senseFeet();
+  for (size_t i = 1; i < zombies.size(); i++) control(zombies[i]);
+  Zombie& z = zombies[0];
+  sense(z);
+  Muscle cmd[kActCount];
+  restPose(cmd);
+  const auto t0 = std::chrono::steady_clock::now();
+  const int nc = wbc(z, goal, cmd);
+  if (us) *us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+  for (int a = 0; a < kActCount; a++) {
+    const double scale = z.tone * z.strength[a];
+    Muscle mu = cmd[a];
+    mu.kp *= scale;
+    mu.kd *= scale;
+    mu.ff *= scale;
+    drive(z.act[a], mu, scale * kActuators[a].maxTorque);
+  }
+  mj_step2(m, d);
+  return nc;
+}
+
+void uprightQuat(double yaw, double lean, double q[4]) {
+  double qy[4], qp[4];
+  const double axis[3] = {0, 1, 0};
+  yawQuat(qy, yaw);
+  mju_axisAngle2Quat(qp, axis, lean);
+  mju_mulQuat(q, qy, qp);
+}
+
+// Standing on the QP alone: holds the COM over the feet, then takes a shove.
+int wbcStandCmd() {
+  initWorld(1);
+  dw_set_player(0, 0, 0);
+  dw_respawn(0, env("X0", 0.9), 0, mjPI);
+  dw_step(400);
+  Zombie& z = zombies[0];
+  WbcGoal g{};
+  double fc[2][3];
+  footCenter(z, 0, fc[0]);
+  footCenter(z, 1, fc[1]);
+  for (int i = 0; i < 2; i++) g.com[i] = 0.5 * (fc[0][i] + fc[1][i]);
+  g.com[2] = z.com[2];
+  g.comW[0] = g.comW[1] = g.comW[2] = env("W_COM", 10);
+  g.comKp = env("KP_COM", 20);
+  uprightQuat(z.heading, tune[kPelvisPitch], g.pelvis);
+  uprightQuat(z.heading, 0.1, g.torso);
+  g.torsoW = env("W_ROT", 3);
+  g.pelvisW = env("W_ROT", 3);
+  g.rotKp = env("KP_ROT", 40);
+  standPose(g.q);
+  for (double& w : g.postureW) w = env("W_POST", 0.1);
+  g.postureKp = env("KP_POST", 30);
+  g.load = g.stance = 1u << 6 | 1u << 9;
+  double us = 0;
+  int steps = 0;
+  for (int i = 0; i < 1600; i++) {
+    if (i == 600) {
+      const double push[3] = {env("PUSH", 40), 0, 0};
+      applyImpulse(z.torso, d->xpos + 3 * z.torso, push);
+    }
+    const double v0[3] = {z.vel[0], z.vel[1], z.vel[2]};
+    const int nc = wbcStep(g, &us);
+    steps++;
+    if (std::getenv("DW_ACC") && i < 40) {
+      const double* c = d->subtree_com + 3 * z.torso;
+      std::printf("   actual com acc %.2f %.2f %.2f\n", ((c[0] - z.com[0]) / kDt - v0[0]) / kDt, ((c[1] - z.com[1]) / kDt - v0[1]) / kDt, ((c[2] - z.com[2]) / kDt - v0[2]) / kDt);
+    }
+    if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 100) == 0) dumpFrame(i * kDt);
+    if (i % 100 == 0 && !std::getenv("DW_FRAMES"))
+      std::printf("t %.1f com %.3f %.3f %.3f (goal %.3f %.3f %.3f) chest %.2f contacts %d  tau knee %.0f hip %.0f ankle %.0f\n", i * kDt, z.com[0], z.com[1], z.com[2], g.com[0], g.com[1],
+                  g.com[2], d->xpos[3 * z.torso + 2], nc, z.wbcTau[kKneeR], z.wbcTau[kHipYR], z.wbcTau[kAnkYR]);
+  }
+  if (!std::getenv("DW_FRAMES")) std::printf("%.0f us per QP\n", us / steps);
+  return 0;
+}
+
+// The baked reference as frames for view.py, one every `every` s.
+int refFramesCmd(int clip, bool mirror, double every) {
+  initWorld(1, "/optimize/floor.xml");
+  for (double t = 0; t <= refDuration(clip) + 1e-9; t += every) {
+    RefPose ref;
+    refSample(clip, mirror, t, ref);
+    placePose(ref.q, ref.torso, ref.site[3][0], ref.site[3][1]);
+    dumpFrame(t);
+  }
+  return 0;
+}
+
+// Zombie 0 tracks a reference from a start (see keyStart) for `seconds`, printing its progress.
+int trackRefCmd(int clip, bool mirror, const std::string& from, int idx, double seconds) {
+  initWorld(1, "/optimize/floor.xml");
+  keyStart(from, idx);
+  Zombie& z = zombies[0];
+  z.tone = 1;
+  for (int a = 0; a < kActCount; a++) z.strength[a] = keyScale[a] * env("DW_CAP", 1);
+  mj_forward(m, d);
+  sense(z);
+  mju_zero3(z.vel);
+  trackBegin(z, clip, mirror, env("DW_T0", 0));
+  double us = 0;
+  const bool frames = std::getenv("DW_FRAMES");
+  int steps = 0;
+  for (int i = 0; i < (int)(seconds / kDt); i++) {
+    mj_step1(m, d);
+    senseFeet();
+    sense(z);
+    Muscle cmd[kActCount];
+    restPose(cmd);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool going = trackStep(z, cmd);
+    us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    steps++;
+    for (int a = 0; a < kActCount; a++) {
+      const double scale = z.tone * z.strength[a];
+      Muscle mu = cmd[a];
+      mu.kp *= scale;
+      mu.kd *= scale;
+      mu.ff *= scale;
+      drive(z.act[a], mu, scale * kActuators[a].maxTorque);
+    }
+    mj_step2(m, d);
+    if (std::getenv("DW_TAU") && i < 3) {
+      for (int a = 0; a < kActCount; a++) std::printf("%s qp %.1f act %.1f q %.2f ref %.2f | ", kActuators[a].name, z.wbcTau[a], d->actuator_force[z.act[a]] * m->actuator_gear[6 * z.act[a]], jointPos(z, a), 0.0);
+      std::printf("\n");
+    }
+    if (frames && i % (int)env("DW_FRAMES", 100) == 0) dumpFrame(i * kDt);
+    if (!frames && i % 50 == 0) {
+      RefPose ref;
+      refSample(clip, mirror, z.refT, ref);
+      std::printf("t %.2f ref %.2f/%.2f com %.2f (ref %.2f) chest %.2f facing %+.2f stall %.1f\n", i * kDt, z.refT, refDuration(clip), z.com[2], ref.com[2],
+                  d->xpos[3 * z.torso + 2], d->xmat[9 * z.torso + 6], z.refStall);
+    }
+    if (!going) {
+      if (!frames) std::printf("gave up at %.2f\n", i * kDt);
+      break;
+    }
+  }
+  if (!frames) std::printf("%.0f us per tracked step\n", us / steps);
+  return 0;
+}
+
 int bench() {
   initWorld(1);
   dw_respawn(0, 4, 0, mjPI);
@@ -2601,6 +3130,11 @@ int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "parity") return parity();
   if (cmd == "bench") return bench();
+  if (cmd == "wbcstand") return wbcStandCmd();
+  if (cmd == "keyinfo" && argc > 2) return keyInfoCmd(argv[2]);
+  if (cmd == "refframes" && argc > 4) return refFramesCmd(std::atoi(argv[2]), std::atoi(argv[3]), std::atof(argv[4]));
+  if (cmd == "trackref" && argc > 5) return trackRefCmd(std::atoi(argv[2]), std::atoi(argv[3]), argv[4], std::atoi(argv[5]), argc > 6 ? std::atof(argv[6]) : 8);
+  if (cmd == "bake" && argc > 3) return bakeCmd(argv[2], argc - 3, argv + 3);
   if (cmd == "diag") return diagCmd();
 
   if (cmd == "ffcem" && argc > 5) return ffcemCmd(argv[2], argv[3], argv[4], argv[5]);

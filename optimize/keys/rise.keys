@@ -1,0 +1,13 @@
+# Face up to standing the way adults usually rise (supine, onto the left side, hands and knees,
+# right foot forward to a half kneel, stand), as whole-body keys for `dwopt bake`.
+0.0 chest=0,0,1 head=1,0,0 handR=0,-0.08,-0.55 handL=0,0.08,-0.55 touch=torso,pelvis,head,foot_right,foot_left,hand_right,hand_left
+0.5 chest=0,-0.3,1 neck_z=40 hip_y_right=-60 knee_right=-100 ankle_y_right=-10 handR=0.35,0.25,0.1 handL=0,0.1,0.6 touch=torso,pelvis,head,foot_right,foot_left,upper_arm_left,hand_left
+1.1 chest=0,-1,0.1 hip_y_right=-80 knee_right=-90 hip_x_right=10 handR=0.35,0.3,0 handL=0,0.05,0.6 touch=upper_arm_left,hand_left,pelvis,thigh_left,foot_left,hand_right
+1.6 chest=0,-0.5,-1 neck_z=10 hip_y_right=-90 knee_right=-110 hip_x_right=-15 hip_y_left=-10 knee_left=-20 handR=0.4,-0.05,0.1 handL=0.3,0.1,0.25 touch=lower_arm_left,hand_right,shin_right,foot_right,thigh_left,foot_left
+2.1 chest=0,0,-1 head=1,0,0.3 neck_z=0 neck_y=-20 hip_x_right=-5 hip_y_right=-80 knee_right=-100 ankle_y_right=40 hip_y_left=-80 knee_left=-100 ankle_y_left=40 handR=0.45,0,0.05 handL=0.45,0,0.05 touch=hand_right,hand_left,shin_right,shin_left,foot_right,foot_left
+2.6 head=1,0,0.3 hip_y_right=-90 knee_right=-95 ankle_y_right=45 hip_y_left=-90 knee_left=-95 ankle_y_left=45
+2.85 head=1,0,0.4 hip_y_right=-130 knee_right=-130 ankle_y_right=10 hip_x_right=-10 touch=hand_right,hand_left,shin_left,foot_left
+3.1 head=1,0,0.6 hip_y_right=-150 knee_right=-100 ankle_y_right=-10 hip_x_right=-5 hip_y_left=-60 knee_left=-100 handR=0.45,0,0.1 handL=0.45,0,0.1 touch=hand_right,hand_left,shin_left,foot_left,foot_right
+3.4 head=1,0,0.9 hip_y_right=-145 knee_right=-100 ankle_y_right=-10 hip_y_left=-45 knee_left=-95 handR=0.4,0,0.2 handL=0.4,0,0.2 touch=hand_right,hand_left,shin_left,foot_left,foot_right
+3.9 chest=1,0,-0.6 head=0.6,0,1 neck_y=0 hip_y_right=-90 knee_right=-95 ankle_y_right=-5 hip_y_left=0 knee_left=-90 ankle_y_left=40 handR=0.35,-0.05,-0.35 handL=0.2,0.05,-0.4 touch=shin_left,foot_left,foot_right
+4.7 chest=1,0,-0.2 head=0.2,0,1 abdomen_y=-15 hip_y_right=-25 knee_right=-30 ankle_y_right=-5 hip_y_left=5 knee_left=-20 ankle_y_left=10 handR=0.45,0,-0.1 handL=0.45,0,-0.1 touch=foot_right,foot_left

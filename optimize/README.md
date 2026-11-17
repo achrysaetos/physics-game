@@ -33,8 +33,13 @@ Each lab replays a test's scene natively in seconds. Set `DW_ROOT` to the repo r
 | `dwopt diag` | the bare model | joint ranges and the hamstring limit, balanced flat-foot squat poses with their torque shares and whether the walk's fall gate accepts them, hip-hinge poses, contact friction |
 | `dwopt ffplay <spec> <from> [idx]` | a get-up key spec (`optimize/keys/*.ff`, format in the core above `parseKeys`) played by the core's key player | feature track per 0.2 s and the score; `DW_PITCH=1` segment pitches, `DW_TRACE=1` joint torques |
 | `dwopt ffcem <spec> <from> <idx,idx> <out>` | CEM over a spec's numbers (keys starting `!` stay fixed), scored over each start at each `DW_STRENGTHS` (default `1`) | best cost per iteration; writes the best spec to `out` |
+| `dwopt wbcstand` | standing still, then a 40 N*s shove | COM and chest height under the whole-body QP (`wbc` in the core) |
+| `dwopt keyinfo <keys>` | an authored key file (`optimize/keys/*.keys`) | each key's fitted contacts and misses; `DW_Q=1` adds the joints |
+| `dwopt bake <out.h> Name=<keys or tsv>...` | key files or retargeted mocap (`optimize/data/getup-*.tsv`) | writes the reference table (`core/getup.h`) after checking the left-right mirror |
+| `dwopt refframes <clip> <mirror> <every>` | a baked reference, posed frame by frame | stick frames for `view.py` |
+| `dwopt trackref <clip> <mirror> <from> <idx> [s]` | the tracked get-up (`trackStep`) from `<from>`; `DW_T0` is where in the reference it starts | COM, chest and reference clock per 0.25 s; `DW_FRAMES` draws it; build with `DWFLAGS=-DWBC_DEBUG` for support, contacts and point goals |
 
-`<from>` is `supine`, `prone`, `pose:<pelvis lean>,<hip_y>,<knee>,<ankle_y>,<abdomen_y>` (dropped onto the
+`<from>` is `supine`, `prone`, `ref:<clip>,<t>` (a baked reference's pose at t, at rest on the floor), `pose:<pelvis lean>,<hip_y>,<knee>,<ankle_y>,<abdomen_y>` (dropped onto the
 floor at that pose) or a starts file. From a starts file the muscles take that start's tone and
 strength (`DW_FULL=1`: full); `DW_CAP` scales them further. `DW_HOLD` is how long the last key is held
 and scored, `DW_LIMIT` caps the run, `DW_PART=1` scores a spec that does not end standing on its
