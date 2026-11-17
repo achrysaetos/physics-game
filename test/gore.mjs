@@ -439,7 +439,10 @@ try {
     const radius = grow.map((a) => Math.sqrt(a / Math.PI)), early = (radius[1] - radius[0]) / 5, late = (radius[2] - radius[1]) / 10;
     check('blood pools under the body', pool && pool.area > 0.05 && filmMm > 0.5 && filmMm < 4 && late > 0 && late < early && pool.fill < 0.7 && red > 0.5 * pool.area,
       pool ? `pool of ${fmt(pool.area, 3)} m2 holding ${fmt(1000 * pool.volume, 2)} L after ${fmt(pool.age, 0)} s (the core reports ${fmt(lost, 2)} L lost from 5 L, ${fmt(1000 * pool.drained, 2)} L drained from the wounds after death), a ${fmt(filmMm, 1)} mm film; its edge moved ${fmt(1000 * early, 1)} mm/s over 5-10 s and ${fmt(1000 * late, 1)} mm/s over 10-20 s; covers ${fmt(100 * pool.fill, 0)}% of the disc out to its farthest edge; ${fmt(red, 3)} m2 of red seen from above, body included (need > 0.05 m2, film 0.5-4 mm, edge still moving but slower, < 70% of the disc, red > half the pool)` : 'no pool');
-    // Skin and cloth lying in the pool, the hands among them, have taken up its blood.
+    // Skin and cloth lying in the pool, the hands among them, have taken up its blood. The blood
+    // layers draw one zombie's queued stains a frame, and the software renderer gives two frames
+    // a second, so the stopped clock is left to run a few seconds of frames first.
+    await page.waitForTimeout(12000);
     const wet = await page.evaluate(async () => {
       const W = window.__dw.wounds(), S = W.surface, B = window.__dw.bodies(), g = window.__dw.gore();
       const hands = B.segments.flatMap((n, k) => (n.startsWith('hand_') ? [k] : []));

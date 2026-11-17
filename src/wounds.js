@@ -536,7 +536,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   // Seconds until each zombie's contact vertex may stain again; a touching vertex stains once and
   // then rests, and each check stains at most FLOOR_STAMPS, so a body lying in a pool queues a few
   // stamps a second and not hundreds.
-  const contactRest = new Float32Array(nz * contactVerts.length), FLOOR_STAMPS = 10, FLOOR_REST = 3;
+  const contactRest = new Float32Array(nz * contactVerts.length), FLOOR_STAMPS = 14, FLOOR_REST = 3;
   let floorDepth = () => 0;
   const _cv = new THREE.Vector3();
   function floorContact(z) {
@@ -559,7 +559,7 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
       const tri = vertTri[v];
       _hv.fromArray(S.pos, 3 * v);
       _n.fromArray(S.triNormal, 3 * tri);
-      paintBlot(z, tri, _hv, _n, hand ? 0.008 + 0.008 * Math.random() : 0.035 + 0.025 * Math.random(), hand ? 0.55 : 0.5);
+      paintBlot(z, tri, _hv, _n, hand ? 0.02 + 0.012 * Math.random() : 0.035 + 0.025 * Math.random(), hand ? 0.6 : 0.5);
       if (hand) hands++;
     }
     stats.floorHands += hands;
