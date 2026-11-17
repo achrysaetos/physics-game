@@ -129,7 +129,7 @@ struct Wound {
 enum class Arm : int { Reach, Guard, Clutch, Brace, Limp };
 
 enum class Brain : int { Walk, Fallen, GettingUp, Crawl, Dead };
-enum class Stage : int { Roll, AllFours, Lunge, HalfKneel, Rise };
+enum class Stage : int { Roll, AllFours, Lunge, HalfKneel, Rise, Kneel, Bear };
 
 // Balance and gait gains. Lengths in m, angles in rad.
 enum Tune : int {
@@ -193,11 +193,37 @@ enum Tune : int {
   kRollKnee,      // far knee flexion
   kTuckHip,       // hip flexion drawing the knees in under the hips, face down
   kTuckKnee,      // knee flexion then
-  kSphinxChest,   // chest height up on the forearms
+  kTuckSpread,    // hip abduction keeping the tucked knees apart
+  kTuckPush,      // share of the press the forearms hold while the knees come in
+  kTuckUp,        // hip height at which the knees are under and the press starts
   kPressFwd,      // m the hands stay ahead of the shoulders, arms straight
   kPressWide,     // m the hands go out from the shoulders, arms straight
   kPressReach,    // share of the way to straight arms the press aims for with the chest level
   kPressRoll,     // how much more the low arm straightens per unit of chest roll
+  kKneelTime,     // s to go down onto the hurt knee
+  kKneelCom,      // COM height kneeling
+  kKneelRearHip,  // hurt hip angle kneeling
+  kKneelRearKnee, // hurt knee flexion kneeling
+  kKneelLeadStiff, // good leg's share of its table stiffness while it lowers
+  kKneelBack,     // m behind the good foot that the COM goes down over
+  kKneelKp,       // virtual COM spring per kg kneeling
+  kKneelTrunk,    // pelvis orientation gain kneeling, relative to the walk's
+  kKneelLean,     // pelvis forward lean kneeling, rad
+  kLungeShift,    // s moving the weight off the lead knee before it lifts
+  kTuckTrunk,     // pelvis orientation gain while the knees come in, relative to the walk's
+  kKneelLeadHip,  // good hip and knee flexion once knelt
+  kKneelHoldMix,  // share of the way from the hurt knee to the good foot the COM sits knelt
+  kBearTime,      // s to come up off the knees onto the feet, hands down
+  kBearHip,       // hip flexion then
+  kBearKnee,      // knee flexion then
+  kBearCom,       // COM height then
+  kBearAhead,     // m the COM goal sits ahead of the feet then
+  kBearLean,      // pelvis forward lean then, rad
+  kBearOver,      // m from the feet the COM must be to let go of the floor
+  kBearRise,      // s the walk's COM goal takes to climb to standing
+  kBearCarry,     // share of the virtual-force torques used then
+  kKneelHold,     // s it stays down on the knee before it rises
+  kRollDone,      // chest facing (its forward axis' up component) low enough to stop rolling and tuck
   kTuneCount
 };
 
@@ -260,13 +286,39 @@ double tune[kTuneCount] = {
     -0.5,  // kRollHipX
     -0.6,  // kRollHipZ
     1.4,   // kRollKnee
-    0.0,   // kTuckHip
-    0.2,   // kTuckKnee
-    0.22,  // kSphinxChest
+    1.45,  // kTuckHip
+    1.9,   // kTuckKnee
+    0.3,   // kTuckSpread
+    0.5,   // kTuckPush
+    0.28,  // kTuckUp
     0.15,  // kPressFwd
     0.06,  // kPressWide
     0.8,   // kPressReach
     2.0,   // kPressRoll
+    0.2421,   // kKneelTime
+    0.6721,  // kKneelCom
+    0.8801,  // kKneelRearHip
+    2.295,   // kKneelRearKnee
+    0.3802,   // kKneelLeadStiff
+    0.1009,  // kKneelBack
+    16.62,    // kKneelKp
+    0.6455,   // kKneelTrunk
+    0.021,   // kKneelLean
+    0.5,   // kLungeShift
+    0.0,   // kTuckTrunk
+    1.329,   // kKneelLeadHip
+    0.4517,   // kKneelHoldMix
+    1.5,   // kBearTime
+    -2.0,  // kBearHip
+    -1.0,  // kBearKnee
+    0.62,  // kBearCom
+    0.05,  // kBearAhead
+    1.0,   // kBearLean
+    0.15,  // kBearOver
+    3.0,   // kBearRise
+    1.0,   // kBearCarry
+    2.5,   // kKneelHold
+    -0.5,  // kRollDone
 };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
@@ -325,6 +377,8 @@ struct Zombie {
   int stageTries;  // stages restarted in this attempt
   int sub;         // step within the stage
   double subAt;    // stageT when that step began
+  double riseT;    // s since it came up off its hands into the walk's balance
+  double riseFrom; // COM height then
 };
 
 // One muscle's command for this step: PD toward target plus a feedforward torque (N*m).
@@ -1118,22 +1172,29 @@ void stageRoll(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) { rollOv
 // Face down: hands under the shoulders and knees under the hips, then push up onto all fours.
 void stageAllFours(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActCount]) {
   const double yaw = bodyYaw(z);
-  // First the arms press the chest up off the floor, legs long; then the knees come in under the
-  // hips.
-  const double chest = d->xpos[3 * z.torso + 2];
-  if (z.sub == 0 && chest > tune[kSphinxChest] && d->xmat[9 * z.torso + 6] < -0.85 && z.stageT > 0.5) z.sub = 1, z.subAt = z.stageT;
-  if (z.sub == 1 && chest > tune[kPushChest]) z.sub = 2;
+  // Pressing the chest up off a flat floor takes more than a hurt arm has, so the knees come in
+  // under the hips first, the chest still down; then the arms press it up with the hips carried.
+  const double hips = d->xpos[3 * z.pelvis + 2];
+  if (z.sub == 0 && hips > tune[kTuckUp] && z.stageT > 0.5) z.sub = 1, z.subAt = z.stageT;
+  if (z.sub == 0) {
+    // Knees spread and forearms planted wide, or the tucked body tips onto its side.
+    for (int side = 0; side < 2; side++) {
+      pushArm(z, side, tune[kTuckPush], cmd);
+      legPose(side, tune[kTuckSpread], -tune[kTuckHip], -tune[kTuckKnee], 0.6, cmd);
+    }
+    // The hips hold the pelvis level across, through whichever knees are down.
+    const double legW[2] = {touching[z.shin[0]] ? 0.5 : 0.0, touching[z.shin[1]] ? 0.5 : 0.0};
+    steerPelvis(z, yaw, mjPI / 2, legW, tune[kTuckTrunk], tau);
+    return;
+  }
+  if (z.sub == 1 && d->xpos[3 * z.torso + 2] > tune[kPushChest]) z.sub = 2;
   const double u = z.sub == 0 ? 0 : clamp((z.stageT - z.subAt) / tune[kPressTime], 0, 1);
   // The arm on the low side straightens further and the high one gives, which keeps the chest
   // level instead of letting the stronger push roll the body over.
   const double tip = d->xmat[9 * z.torso + 7];
   for (int side = 0; side < 2; side++) {
     pushArm(z, side, clamp(u * tune[kPressReach] - (side == 0 ? -1 : 1) * tune[kPressRoll] * tip, 0, 1), cmd);
-    if (z.sub == 2) {
-      legPose(side, 0.08, -1.45, -1.9, 0.6, cmd);
-    } else {
-      legPose(side, 0.05, -tune[kTuckHip], -tune[kTuckKnee], 0.6, cmd);
-    }
+    legPose(side, tune[kTuckSpread], -tune[kTuckHip], -tune[kTuckKnee], 0.6, cmd);
   }
   cmd[kAbdY].target = 0;
   const double* hands[2] = {d->xpos + 3 * z.hand[0], d->xpos + 3 * z.hand[1]};
@@ -1155,9 +1216,14 @@ void stageLunge(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActC
   const double yaw = bodyYaw(z);
   const int lead = z.lead, rear = 1 - lead;
   for (int side = 0; side < 2; side++) pushArm(z, side, 1, cmd);
-  legPose(rear, 0.08, -1.45, -1.9, 0.6, cmd);
+  legPose(rear, tune[kTuckSpread], -1.45, -1.9, 0.6, cmd);
   const int o = lead * kLegStride;
-  if (z.stageT < tune[kLungeLift]) {
+  // First the weight moves onto the hands and the other knee, or lifting this knee tips it over.
+  const bool shifting = z.stageT < tune[kLungeShift];
+  const double t = z.stageT - tune[kLungeShift];
+  if (shifting) {
+    legPose(lead, tune[kTuckSpread], -1.45, -1.9, 0.6, cmd);
+  } else if (t < tune[kLungeLift]) {
     legPose(lead, 0.15, -2.3, -2.4, 0.3, cmd);
   } else {
     double ankle[3];
@@ -1170,6 +1236,7 @@ void stageLunge(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActC
     cmd[kAnkYR + o].target = jointPos(z, kKneeR + o) - jointPos(z, kHipYR + o) - mjPI / 2 + 0.2;
   }
   for (int a = kHipXR + o; a <= kAnkXR + o; a++) {
+    if (shifting) break;
     cmd[a].kp *= tune[kSwingStiff];
     cmd[a].kd *= tune[kSwingStiff];
   }
@@ -1181,8 +1248,8 @@ void stageLunge(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActC
   goal[2] = tune[kAllFoursCom];
   double F[3];
   comForce(z, goal, tune[kGetUpKp], F);
-  Support sup[3] = {{z.hand[0], 0.3}, {z.hand[1], 0.3}, {z.shin[rear], 0.4}};
-  carry(z, sup, 3, F, tau);
+  Support sup[4] = {{z.hand[0], 0.3}, {z.hand[1], 0.3}, {z.shin[rear], 0.4}, {z.shin[lead], shifting ? 0.2 * (1 - z.stageT / tune[kLungeShift]) : 0}};
+  carry(z, sup, 4, F, tau);
   double legW[2] = {0, 0};
   legW[rear] = sup[2].w;
   steerPelvis(z, yaw, mjPI / 2, legW, tune[kGetUpTrunk], tau);
@@ -1274,11 +1341,94 @@ void stageRise(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActCo
 // The stage that matches the pose the body is in now.
 Stage readPose(const Zombie& z) {
   const double chest = d->xpos[3 * z.torso + 2], hips = d->xpos[3 * z.pelvis + 2];
-  if (chest < 0.45 && !faceDown(z)) return Stage::Roll;
+  if (chest < 0.45 && d->xmat[9 * z.torso + 6] >= tune[kRollDone]) return Stage::Roll;
   if (chest < 0.35 || hips < 0.3) return Stage::AllFours;
   const bool handsDown = touching[z.hand[0]] || touching[z.hand[1]];
   if (handsDown && chest < 0.62) return Stage::Lunge;
   return Stage::HalfKneel;
+}
+
+// A leg shot out from under it while standing: the hurt knee goes to the floor and the good leg
+// takes the weight, foot planted, trunk upright. It stays down a while before it rises.
+constexpr double kKneelLegs = 0.45;
+void stageKneel(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActCount]) {
+  const int lead = z.lead, rear = 1 - lead;
+  const double u = clamp(z.stageT / tune[kKneelTime], 0, 1);
+  // Down the way the hips already face: a shot may have turned them off the line to the player.
+  const double* P = d->xmat + 9 * z.pelvis;
+  const double yaw = std::atan2(P[3], P[0]);
+  if (z.sub == 0 && touching[z.shin[rear]]) z.sub = 1, z.subAt = z.stageT;
+  for (int side = 0; side < 2; side++) armFromPose(z, side);
+  const int o = lead * kLegStride;
+  if (z.sub == 1) {
+    // Knelt: hurt thigh upright over its knee, shin flat behind; good shin upright, foot flat.
+    legPose(rear, 0.05, 0, -mjPI / 2, 0.6, cmd);
+    legPose(lead, 0.08, -tune[kKneelLeadHip], -tune[kKneelLeadHip], 0, cmd);
+    cmd[kAbdY].target = 0;
+  } else {
+    // The hurt leg reaches back and folds so its knee lands behind the hip; the good leg lowers
+    // the body over a point between its foot and that knee.
+    legPose(rear, 0.05, tune[kKneelRearHip] * u, -0.35 - (tune[kKneelRearKnee] - 0.35) * u, 0.6 * u, cmd);
+    for (int a = kHipXR + o; a <= kAnkXR + o; a++) {
+      cmd[a].target = jointPos(z, a);
+      cmd[a].kp *= tune[kKneelLeadStiff];
+    }
+    cmd[kAbdY].target = -0.15;
+  }
+  double foot[3], goal[3];
+  footCenter(z, lead, foot);
+  offset(foot, yaw, -tune[kKneelBack], 0, 0, goal);
+  goal[2] = z.stageCom + (tune[kKneelCom] - z.stageCom) * u;
+  if (z.sub == 1) {
+    const double* knee = d->xpos + 3 * z.shin[rear];
+    for (int i = 0; i < 2; i++) goal[i] = knee[i] + tune[kKneelHoldMix] * (foot[i] - knee[i]);
+  }
+  double F[3];
+  comForce(z, goal, tune[kKneelKp], F);
+  const bool knelt = touching[z.shin[rear]];
+  Support sup[2] = {{z.foot[lead], knelt ? 0.6 : 1.0}, {z.shin[rear], knelt ? 0.4 : 0.0}};
+  carry(z, sup, 2, F, tau);
+  double legW[2];
+  legW[lead] = sup[0].w;
+  legW[rear] = sup[1].w;
+  steerPelvis(z, yaw, tune[kKneelLean], legW, tune[kKneelTrunk], tau);
+  // A planted foot can only push its center of pressure to its toe or heel before it tips.
+  const double load = legW[lead] * z.mass * kGravity;
+  tau[kAnkYR + o] = clamp(tau[kAnkYR + o], -0.08 * load, 0.13 * load);
+  tau[kAnkXR + o] = clamp(tau[kAnkXR + o], -0.05 * load, 0.05 * load);
+}
+
+// On hands and knees: the toes tuck, the knees come off the floor and the hips go up and back
+// until the weight is over the feet, hands still down: bent double, like someone about to lift a
+// load. From there the walk's balance raises the body.
+void stageBear(Zombie& z, const Sense&, Muscle cmd[kActCount], double tau[kActCount]) {
+  const double yaw = bodyYaw(z);
+  const double u = clamp(z.stageT / tune[kBearTime], 0, 1);
+  for (int side = 0; side < 2; side++) pushArm(z, side, 1, cmd);
+  const double* P = d->xmat + 9 * z.pelvis;
+  const double pitch = std::atan2(std::hypot(P[2], P[5]), P[8]);
+  for (int side = 0; side < 2; side++) {
+    const double hip = -1.45 + (tune[kBearHip] - -1.45) * u, knee = -1.9 + (tune[kBearKnee] - -1.9) * u;
+    legPose(side, tune[kTuckSpread] * (1 - u) + 0.05 * u, hip, knee, 0, cmd);
+    const int o = side * kLegStride;
+    cmd[kAnkYR + o].target = (1 - u) * 0.6 + u * (jointPos(z, kKneeR + o) - jointPos(z, kHipYR + o) - pitch);
+  }
+  cmd[kAbdY].target = -0.2;
+  double feet[3], f1[3], goal[3];
+  footCenter(z, 0, feet);
+  footCenter(z, 1, f1);
+  for (int i = 0; i < 3; i++) feet[i] = 0.5 * (feet[i] + f1[i]);
+  const double* hands[2] = {d->xpos + 3 * z.hand[0], d->xpos + 3 * z.hand[1]};
+  for (int i = 0; i < 2; i++) goal[i] = (1 - u) * (0.5 * mid(hands[0], hands[1], i) + 0.5 * feet[i]) + u * feet[i];
+  offset(goal, yaw, tune[kBearAhead] * u, 0, 0, goal);
+  goal[2] = z.stageCom + (tune[kBearCom] - z.stageCom) * u;
+  double F[3];
+  comForce(z, goal, tune[kGetUpKp], F);
+  Support sup[4] = {{z.hand[0], 0.3 * (1 - u) + 0.05}, {z.hand[1], 0.3 * (1 - u) + 0.05}, {z.foot[0], 0.2 + 0.25 * u}, {z.foot[1], 0.2 + 0.25 * u}};
+  if (tune[kBearCarry] > 0) carry(z, sup, 4, F, tau);
+  for (int a = 0; a < kActCount; a++) tau[a] *= tune[kBearCarry];
+  const double legW[2] = {sup[2].w, sup[3].w};
+  steerPelvis(z, yaw, mjPI / 2 + (tune[kBearLean] - mjPI / 2) * u, legW, tune[kGetUpTrunk], tau);
 }
 
 using StageFn = void (*)(Zombie&, const Sense&, Muscle*, double*);
@@ -1287,7 +1437,7 @@ struct StageSpec {
   double timeout;  // s before it gives this attempt up
 };
 const StageSpec kStages[] = {
-    {stageRoll, 6}, {stageAllFours, 4}, {stageLunge, 3}, {stageHalfKneel, 4}, {stageRise, 3},
+    {stageRoll, 6}, {stageAllFours, 4}, {stageLunge, 3}, {stageHalfKneel, 4}, {stageRise, 3}, {stageKneel, 9}, {stageBear, 5},
 };
 
 void enterStage(Zombie& z, Stage st) {
@@ -1310,10 +1460,10 @@ bool advance(Zombie& z, const Sense& s) {
   const bool held = z.stageT > 0.25;
   switch (z.stage) {
     case Stage::Roll:
-      if (T[6] < -0.5) enterStage(z, Stage::AllFours);
+      if (T[6] < tune[kRollDone]) enterStage(z, Stage::AllFours);
       break;
     case Stage::AllFours:
-      if (held && hips > tune[kAllFoursUp] && chest > tune[kAllFoursChestUp] && touching[z.shin[0]] && touching[z.shin[1]]) enterStage(z, Stage::Lunge);
+      if (held && hips > tune[kAllFoursUp] && chest > tune[kAllFoursChestUp] && touching[z.shin[0]] && touching[z.shin[1]]) enterStage(z, Stage::Bear);
       break;
     case Stage::Lunge: {
       double foot[3];
@@ -1321,13 +1471,36 @@ bool advance(Zombie& z, const Sense& s) {
       const double* hip = d->xanchor + 3 * z.jnt[kHipYR + z.lead * kLegStride];
       const double yaw = bodyYaw(z);
       const double ahead = std::cos(yaw) * (foot[0] - hip[0]) + std::sin(yaw) * (foot[1] - hip[1]);
-      if (z.stageT > tune[kLungeLift] + 0.2 && z.footDown[z.lead] && ahead > tune[kLungeAhead]) enterStage(z, Stage::HalfKneel);
+      if (z.stageT > tune[kLungeShift] + tune[kLungeLift] + 0.2 && z.footDown[z.lead] && ahead > tune[kLungeAhead]) enterStage(z, Stage::HalfKneel);
       break;
     }
     case Stage::HalfKneel:
       if (z.stageT > tune[kHalfKneelTime] && s.tilt < 0.6 && chest > tune[kHalfKneelChest]) enterStage(z, Stage::Rise);
       break;
     case Stage::Rise:
+      break;
+    case Stage::Bear: {
+      double feet[2];
+      for (int i = 0; i < 2; i++) feet[i] = 0.5 * (d->xpos[3 * z.foot[0] + i] + d->xpos[3 * z.foot[1] + i]);
+      const bool over = std::hypot(z.com[0] - feet[0], z.com[1] - feet[1]) < tune[kBearOver];
+      if (z.stageT > tune[kBearTime] && over && z.footDown[0] && z.footDown[1]) {
+        z.gait = {false, 0, 0, {0, 0}};
+        z.riseT = 0;
+        z.riseFrom = z.com[2];
+        enter(z, Brain::Walk);
+        return true;
+      }
+      break;
+    }
+    case Stage::Kneel:
+      if (z.stageT > tune[kKneelTime] + tune[kKneelHold]) {
+        // Up off the good foot: the walk's balance raises the body from the kneel.
+        z.gait = {false, 0, 0, {0, 0}};
+        z.riseT = 0;
+        z.riseFrom = z.com[2];
+        enter(z, Brain::Walk);
+        return true;
+      }
       break;
   }
   if (z.stageT > kStages[(int)z.stage].timeout) {
@@ -1621,7 +1794,15 @@ void control(Zombie& z) {
   const bool down = s.tilt > kFallTilt || s.height < kFallHeight;
   switch (z.brain) {
     case Brain::Walk:
-      if (down) enter(z, Brain::Fallen);
+      if (std::fmin(z.strength[kKneeR], z.strength[kKneeL]) < kKneelLegs && !down && std::fmax(z.buckle[0], z.buckle[1]) > 0.2 &&
+          z.footDown[z.strength[kKneeL] > z.strength[kKneeR] ? 1 : 0]) {
+        enter(z, Brain::GettingUp);
+        z.stageTries = 0;
+        enterStage(z, Stage::Kneel);
+        z.lead = z.strength[kKneeL] > z.strength[kKneeR] ? 1 : 0;
+      } else if (down) {
+        enter(z, Brain::Fallen);
+      }
       break;
     case Brain::Fallen:
       // It lies writhing for a while before it tries anything.
@@ -1643,6 +1824,9 @@ void control(Zombie& z) {
       if (z.stage == Stage::Rise && s.height > kStandHeight - 0.2 && s.tilt < 0.5) {
         z.gait = {false, 0, 0, {0, 0}};
         enter(z, Brain::Walk);
+      } else if (z.stage == Stage::Kneel && d->xpos[3 * z.pelvis + 2] < 0.3) {
+        // It did not catch itself on the knee: it is down, and lies there first like any fall.
+        enter(z, Brain::Fallen);
       } else if (!advance(z, s)) {
         enter(z, Brain::Crawl);
       }
@@ -1655,6 +1839,13 @@ void control(Zombie& z) {
   Intent in = baseIntent();
   for (const Reflex& r : kReflexes) {
     if (r.brains & (1u << (int)z.brain)) r.apply(z, s, in);
+  }
+  // Just up off its hands: the COM goal climbs from where it was, standing up slowly.
+  if (z.brain == Brain::Walk && z.riseT < tune[kBearRise]) {
+    const double x = z.riseT / tune[kBearRise];
+    in.height = z.riseFrom + (in.height - z.riseFrom) * x * x * (3 - 2 * x);
+    in.speed = 0;
+    z.riseT += dt;
   }
 
   Muscle cmd[kActCount];
@@ -1873,6 +2064,7 @@ void placeZombie(Zombie& z, double x, double y, double yaw) {
   z.stage = Stage::Roll;
   z.stageT = 0;
   z.stageTries = 0;
+  z.riseT = 1e9;
 }
 
 // Call after mj_forward: drops the zombie so its soles touch the floor, and starts the COM

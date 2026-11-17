@@ -1,0 +1,12 @@
+# name          init   sigma  lo     hi
+kKneelTime      0.8    0.3    0.2    2.0
+kKneelCom       0.62   0.06   0.45   0.8
+kKneelRearHip   0.35   0.3    -0.8   1.0
+kKneelRearKnee  1.5    0.3    1.0    2.4
+kKneelLeadStiff 0.3    0.2    0.0    1.5
+kKneelBack      0.12   0.08   -0.1   0.35
+kKneelKp        20     8      2      80
+kKneelTrunk     0.5    0.3    0.05   2.0
+kKneelLean      0.1    0.2    -0.3   0.8
+kKneelLeadHip   1.5    0.25   0.8    2.2
+kKneelHoldMix   0.5    0.2    0.0    1.0

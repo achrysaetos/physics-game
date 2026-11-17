@@ -45,6 +45,12 @@ const SCENES = {
       ...[1.5, 1.8].map((t) => ({ t, type: 'shoot', body: 'thigh_left', child: 'shin_left', impulse: PISTOL_IMPULSE }))],
     frames: range(1.9, 0.25, 12), title: 'two pistol rounds to the left thigh at 1.5 and 1.8 s; 0.25 s apart',
   },
+  'kneel-one': {
+    ...side, eye: [0.6, -2.6, 1.0], lookZ: 0.5,
+    events: [{ t: -1, type: 'player', x: 0, y: 0 }, { t: -1, type: 'respawn', x: 6, y: 0.3, yaw: Math.PI },
+      { t: 1.5, type: 'shoot', body: 'thigh_left', child: 'shin_left', impulse: 2 * PISTOL_IMPULSE }],
+    frames: range(1.5, 0.2, 12), title: `a ${2 * PISTOL_IMPULSE} N*s round to the left thigh at 1.5 s; 0.2 s apart`,
+  },
   'neck-duck': {
     ...side, eye: [0.2, -1.3, 1.6], lookZ: 1.4,
     events: [...start, { t: 1.5, type: 'shoot', body: 'torso', child: 'waist_lower', impulse: PISTOL_IMPULSE }],

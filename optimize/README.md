@@ -1,0 +1,57 @@
+# Get-up optimizer
+
+Offline tools for the zombie's get-up and kneel. `dwopt.cc` compiles `core/deadweight.cc` into a
+native binary, so every tool here runs the game's own model, muscles, damage and brain. The native
+core matches the wasm build: `node optimize/parity.mjs` compares the torso track of one shotgun
+knockdown, and `dwopt knockdown 1 12` reproduces `node test/getup.mjs 12` peak heights exactly.
+
+## Build
+
+```sh
+optimize/build.sh   # MUJOCO_SRC defaults to ../mujoco-physics, MUJOCO_NATIVE to .build/mujoco-native
+```
+
+`build.sh` builds the native MuJoCo into `MUJOCO_NATIVE` on first run.
+
+## Labs
+
+Each lab replays a test's scene natively in seconds. Set `DW_ROOT` to the repo root.
+`DW_TUNE="kTuckHip=1.5,kKneelCom=0.7"` overrides gains by their names in the core's `Tune` enum.
+
+| Command | Scene | Prints |
+| --- | --- | --- |
+| `dwopt knockdown <first> <n>` | `test/getup.mjs` shotgun knockdowns | per seed: stood time, peak chest and hips, furthest stage, brain and stage timeline |
+| `dwopt legshot` | `test/reflexes.mjs` leg-shot cases | per case: seconds on one knee |
+| `dwopt gauntlet <first> <n>` | `test/scenarios.mjs` brawl gauntlet | recovered share (close to, not bit-equal with, the wasm run) |
+| `dwopt roll <starts> <s>` | harvested lying states | how many roll face down; with `DW_STAGE=<n>`, how many stand from that get-up stage |
+| `dwopt tuck <starts> <i> <hip> <knee> <push>` | one lying state | hip and chest height under a held tuck pose |
+| `dwopt crouch <starts> <i> <pitch> <hip> <knee> <rise>` | a teleported crouch | whether the walk's balance stands it up |
+
+`DW_FRAMES=<steps>` on `knockdown`, `legshot` (with `DW_CASE`), `roll` (with `DW_IDX`) and `tuck`
+prints stick-figure frames instead. Draw them with
+`... | python3 optimize/view.py out.png "title"`.
+
+## Gain search
+
+`cma.py` runs CMA-ES over a parameter file (`name init sigma lo hi` per line), scoring each candidate
+with a lab. It copies the binary into the run directory, checkpoints every generation to
+`state.json`, and resumes when rerun.
+
+```sh
+python3 optimize/cma.py optimize/bear.params optimize/runs/bear1 40          # knockdowns 1001-1032
+CMA_LAB=legshot python3 optimize/cma.py optimize/kneel2.params optimize/runs/kneel4 40
+CMA_LAB=roll python3 optimize/cma.py optimize/roll.params optimize/runs/roll1 40
+python3 optimize/apply.py optimize/runs/kneel4/state.json                     # write the best into the core
+```
+
+Knockdown training seeds start at 1001, so the tests' seeds 1 to 12 stay held out. After `apply.py`,
+rebuild the wasm (`npm run build:wasm`) and rerun the tests.
+
+## Trajectory optimization
+
+`dwopt plan` is the first approach: MPPI (default) or iLQR (`DW_ILQR=1`, with exact block finite
+differences under `DW_BLOCKFD=1`) over muscle PD targets, through phase waypoints from lying to
+standing (`DW_PHASED=1`). `dwopt harvest` writes the lying states it plans from
+(`data/starts.txt`). `dwopt track` follows a plan with time-varying LQR gains. `dwopt export` writes
+a reference library header. `sweep.sh` and `continue.sh` run settings sweeps and strength
+continuation. `progress.tsv` logs what each attempt found.
