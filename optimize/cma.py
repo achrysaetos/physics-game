@@ -3,7 +3,8 @@
 Each candidate is a set of DW_TUNE overrides; it is scored over training knockdown seeds that the
 tests never use, so the tests' seeds 1-12 stay held out. State is checkpointed every generation and
 a rerun resumes from it.
-CMA_LAB=legshot scores the one-knee drop after leg shots instead.
+CMA_LAB=legshot scores the one-knee drop after leg shots instead; CMA_LAB=roll scores rolling onto
+the front from the harvested starts.
 usage: python3 optimize/cma.py <params file> <run dir> [generations] [seed0] [seeds]
 """
 import json
@@ -44,6 +45,10 @@ def evaluate(binary, spec, seed0, n):
         out = subprocess.run([binary, 'legshot'], env=env, capture_output=True, text=True).stdout
         held = [(float(a), float(b)) for a, b in KNEEL.findall(out)]
         return -sum(min(a, 2) + 0.3 * min(b, 2) for a, b in held), sum(a >= 1 for a, _ in held)
+    if LAB == 'roll':
+        out = subprocess.run([binary, 'roll', f'{ROOT}/optimize/data/starts.txt', '5'], env=env, capture_output=True, text=True).stdout
+        m = re.search(r'rolled face down: (\d+)/(\d+), mean time ([\d.]+)', out)
+        return -(int(m.group(1)) + (5 - float(m.group(3))) / 5), int(m.group(1))
     out = subprocess.run([binary, 'knockdown', str(seed0), str(n)], env=env, capture_output=True, text=True).stdout
     score, stood = 0.0, 0
     for m in LINE.finditer(out):

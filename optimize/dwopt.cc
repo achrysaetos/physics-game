@@ -1766,9 +1766,15 @@ int legshotCmd() {
       best = std::fmax(best, kneel);
       near = std::fmin(l, r) < 0.2 && pelvis > 0.3 ? near + 0.005 : 0;
       nearBest = std::fmax(nearBest, near);
-      if (std::getenv("DW_FRAMES") && i % 50 == 0 && &c == cases + (int)env("DW_CASE", 0)) dumpFrame(i * 0.005);
-      if (std::getenv("DW_VERBOSE") && i % 100 == 0)
-        std::printf("  %s t %.1f brain %d shins %.2f %.2f pelvis %.2f\n", c.leg, i * 0.005, (int)zombies[0].brain, l, r, pelvis);
+      if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 50) == 0 && &c == cases + (int)env("DW_CASE", 0)) dumpFrame(i * 0.005);
+      if (std::getenv("DW_VERBOSE") && i % (int)env("DW_VERBOSE", 100) == 0)
+        {
+          const Zombie& z = zombies[0];
+          auto tq = [&](int a) { return d->actuator_force[z.act[a]] * m->actuator_gear[6 * z.act[a]]; };
+          auto cap = [&](int a) { return m->actuator_forcerange[2 * z.act[a] + 1] * m->actuator_gear[6 * z.act[a]]; };
+          std::printf("  %s t %.2f brain %d stage %d shins %.2f %.2f pelvis %.2f kneeR %.0f/%.0f hipR %.0f/%.0f ankR %.0f/%.0f footDown %d %d\n", c.leg, i * 0.005, (int)z.brain,
+                      (int)z.stage, l, r, pelvis, tq(kKneeR), cap(kKneeR), tq(kHipYR), cap(kHipYR), tq(kAnkYR), cap(kAnkYR), z.footDown[0], z.footDown[1]);
+        }
     }
     held += best >= 1;
     std::printf("%s x%d: on one knee %.2f s, near %.2f s, brain %d\n", c.leg, c.n, best, nearBest, (int)zombies[0].brain);
@@ -1804,7 +1810,7 @@ int knockdownCmd(int first, int n) {
         hips = std::fmax(hips, d->xpos[3 * z.pelvis + 2]);
         if (z.stage != Stage::Kneel) stage = std::max(stage, (int)z.stage);
       }
-      const int label = z.brain == Brain::GettingUp ? 10 + (int)z.stage : (int)z.brain;
+      const int label = z.brain == Brain::GettingUp ? 100 + 10 * (int)z.stage + z.sub : (int)z.brain;
       if (label != last) {
         char e[32];
         std::snprintf(e, sizeof(e), " %.2f:%d", t, label);
@@ -1843,8 +1849,10 @@ int tuckCmd(const std::string& startsPath, int idx, double hip, double knee, dou
       pushArm(z, side, push, cmd);
       for (int k = 0; k < kArmDof; k++) d->ctrl[z.act[kArmActs[side][k]]] = cmd[kArmActs[side][k]].target;
       const int o = side * kLegStride;
-      d->ctrl[z.act[kHipYR + o]] = -hip;
-      d->ctrl[z.act[kKneeR + o]] = -knee;
+      // DW_SEQ: one knee at a time, the other leg long until DW_SEQ s.
+      const bool wait = side == 1 && s * kDt < env("DW_SEQ", 0);
+      d->ctrl[z.act[kHipYR + o]] = wait ? 0 : -hip;
+      d->ctrl[z.act[kKneeR + o]] = wait ? -0.2 : -knee;
       d->ctrl[z.act[kAnkYR + o]] = 0.6;
       d->ctrl[z.act[kHipXR + o]] = env("DW_HIPX", 0.08);
     }
@@ -1915,6 +1923,39 @@ int gauntletCmd(int first, int n) {
   return 0;
 }
 
+// Rolling onto the front from every harvested start that is not already face down: the core's own
+// crawl brain, which rolls first. Prints how many end face down within `seconds`.
+int rollCmd(const std::string& startsPath, double seconds) {
+  initWorld(1, "/optimize/floor.xml");
+  const std::vector<Start> starts = readStarts(startsPath);
+  Zombie& z = zombies[0];
+  int tried = 0, rolled = 0;
+  double total = 0;
+  for (size_t k = 0; k < starts.size(); k++) {
+    const Start& st = starts[k];
+    if (std::getenv("DW_IDX") && (int)k != (int)env("DW_IDX", 0)) continue;
+    dw_respawn(0, 0, 0, 0);
+    loadStart(d, st);
+    if (faceDown(z)) continue;
+    tried++;
+    mju_copy(z.strength, st.strength, kActCount);
+    z.trauma = (1 / st.tone - 1) / tune[kDrain];
+    enter(z, Brain::Crawl);
+    double at = -1;
+    for (int i = 0; i < (int)(seconds / kDt) && at < 0; i++) {
+      dw_step(1);
+      if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 40) == 0) dumpFrame(i * kDt);
+      if (faceDown(z)) at = i * kDt;
+    }
+    rolled += at >= 0;
+    total += at >= 0 ? at : seconds;
+    if (std::getenv("DW_VERBOSE")) std::printf("%s: %s\n", st.tag.c_str(), at >= 0 ? std::to_string(at).c_str() : "no");
+  }
+  if (std::getenv("DW_FRAMES")) return 0;
+  std::printf("rolled face down: %d/%d, mean time %.2f s\n", rolled, tried, total / std::max(1, tried));
+  return 0;
+}
+
 int bench() {
   initWorld(1);
   dw_respawn(0, 4, 0, mjPI);
@@ -1933,6 +1974,7 @@ int main(int argc, char** argv) {
   if (cmd == "bench") return bench();
   if (cmd == "tuck" && argc > 6) return tuckCmd(argv[2], std::atoi(argv[3]), std::atof(argv[4]), std::atof(argv[5]), std::atof(argv[6]));
   if (cmd == "gauntlet" && argc > 3) return gauntletCmd(std::atoi(argv[2]), std::atoi(argv[3]));
+  if (cmd == "roll" && argc > 3) return rollCmd(argv[2], std::atof(argv[3]));
   if (cmd == "legshot") return legshotCmd();
   if (cmd == "knockdown" && argc > 3) return knockdownCmd(std::atoi(argv[2]), std::atoi(argv[3]));
   if (cmd == "plan" && argc > 5) return planCmd(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]));

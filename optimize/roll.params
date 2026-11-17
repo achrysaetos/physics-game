@@ -1,0 +1,9 @@
+# name          init   sigma  lo     hi
+kRollPeriod      1.5    0.4    0.6    3.0
+kRollHipY        1.5    0.3    0.5    2.4
+kRollHipY2       0.5    0.3    -0.3   1.5
+kRollHipX        -0.5   0.3    -1.2   0.5
+kRollHipZ        -0.6   0.3    -1.2   0.5
+kRollKnee        1.4    0.3    0.5    2.2
+kCrawlKnee       1.8    0.2    1.2    2.3
+kArmStiff        3.0    0.8    1.0    6.0
