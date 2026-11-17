@@ -166,6 +166,7 @@ enum Tune : int {
   kSpareDrag,     // share of the swing clearance lost on a spared leg
   kSpareCatch,    // m further ahead the good foot lands while a spared leg is loaded
   kSpareDamage,   // how much a leg is spared per unit of strength it has lost
+  kSpareSlow,     // share of walking speed given up per unit of strength a leg has lost
   kGetUpKp,       // virtual COM spring per kg while getting up
   kGetUpTrunk,    // pelvis orientation gain while getting up, relative to the walk's
   kRiseRate,      // m/s the COM goal climbs at
@@ -232,6 +233,7 @@ double tune[kTuneCount] = {
     0.7,   // kSpareDrag
     0.3,   // kSpareCatch
     0.25,  // kSpareDamage
+    0.8,   // kSpareSlow
     20,    // kGetUpKp
     0.5,   // kGetUpTrunk
     0.4,   // kRiseRate
@@ -1403,6 +1405,8 @@ void spareLeg(Zombie& z, const Sense&, Intent& in) {
     const double p = limbPain(z, leg);
     in.spare[side] = clamp(z.buckle[side] + p / (0.8 + p) + tune[kSpareDamage] * (1 - limbStrength(z, leg)), 0, 1);
   }
+  // People pick a slower pace on a damaged leg.
+  in.speed *= 1 - tune[kSpareSlow] * (1 - std::fmin(limbStrength(z, kLegR), limbStrength(z, kLegL)));
 }
 
 // Collapsing, the arms go out toward where the body is falling.
