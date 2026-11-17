@@ -16,7 +16,7 @@ export const SHOVE_RANGE = 1.6;
 export const EYE_HEIGHT = 1.6;
 export const DT = 0.005;
 
-export const Brain = Object.freeze(['Walk', 'Fallen', 'GettingUp', 'Crawl', 'Dead']);
+export const Brain = Object.freeze(['Walk', 'Fallen', 'GettingUp', 'Dead']);
 export const HitFlag = Object.freeze({ zombie: 1, killed: 2, knockdown: 4 });
 export const Limbs = Object.freeze(['head', 'torso', 'legR', 'legL', 'armR', 'armL']);
 

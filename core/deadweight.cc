@@ -155,7 +155,7 @@ struct Wound {
 // What each arm is doing; the reflexes pick one per step, later reflexes in the table win.
 enum class Arm : int { Reach, Guard, Clutch, Brace, Limp };
 
-enum class Brain : int { Walk, Fallen, GettingUp, Crawl, Dead };
+enum class Brain : int { Walk, Fallen, GettingUp, Dead };
 enum class Stage : int { Kneel, Track };
 // What it is doing while it lies on the floor (Brain::Fallen); see kDownSpecs.
 enum class Down : int { Writhe, Curl, Rest, Strain, Side, Reach, Grab, Drag, Agonal, kCount };
@@ -182,11 +182,6 @@ enum Tune : int {
   kComHeight,
   kHeightKp,
   kCaptureMargin, // capture point distance from the feet's midpoint that triggers a step
-  kCrawlHandOut,  // hands this far outside the shoulders
-  kCrawlHandFwd,  // hands this far ahead of the shoulders
-  kCrawlSpring,   // N/m pulling each hand and knee to its target
-  kCrawlForce,    // N cap on that pull
-  kCrawlKnee,     // knee flexion on all fours
   kArmStiff,      // arm PD stiffness on all fours relative to the table
   kCurlHunch,     // abdomen flexion at full trunk pain
   kCurlLean,      // extra pelvis lean at full trunk pain
@@ -305,11 +300,6 @@ double tune[kTuneCount] = {
     0.83,  // kComHeight
     60,    // kHeightKp
     0.15,  // kCaptureMargin
-    0.08,  // kCrawlHandOut
-    0.1,   // kCrawlHandFwd
-    1500,  // kCrawlSpring
-    400,   // kCrawlForce
-    1.8,   // kCrawlKnee
     3.0,   // kArmStiff
     0.35,  // kCurlHunch
     0.15,  // kCurlLean
@@ -583,7 +573,7 @@ void enter(Zombie& z, Brain b) {
     z.reachAfter = 0;
     // A get-up that failed, or a crawl it is too tired to go on with, leaves it spent, not hurt: it
     // lies there, and tries to rise again later if at all.
-    if (z.brain == Brain::GettingUp || z.brain == Brain::Crawl) {
+    if (z.brain == Brain::GettingUp) {
       rest(z, Sense{});
       z.riseAfter = 15 * z.attempts * (0.7 + 0.6 * uniform(z));
     } else {
@@ -974,23 +964,6 @@ double pushTorque(const Zombie& z, int a, const double p[3], const double F[3]) 
   return mju_dot3(d->xaxis + 3 * j, moment);
 }
 
-// Hands-and-knees crawl. Each hand and knee is an end point pulled toward a target by a spring
-// delivered through its own joints (J transpose: shoulders and elbow, or hip), so the skewed arm
-// axes need no IK. A four-beat gait keeps three points down, the statically stable way people
-// crawl. Stance points also press down to carry the body's weight.
-struct CrawlLimb {
-  bool arm;
-  int side;
-  double phase;
-  double support;  // share of body weight carried while down
-};
-
-constexpr CrawlLimb kCrawlLimbs[] = {
-    {true, 0, 0.0, 0.2}, {false, 1, 0.25, 0.3}, {true, 1, 0.5, 0.2}, {false, 0, 0.75, 0.3},
-};
-constexpr double kAllFoursChest = 0.5, kAllFoursHips = 0.45, kSupportGain = 4, kArmLength = 0.5;
-constexpr double kCrawlPeriod = 1.6, kCrawlDuty = 0.75, kCrawlStride = 0.18, kCrawlLift = 0.08;
-
 // Torso-frame point `rel` away from the shoulder's rest position.
 void fromShoulder(const Zombie& z, int side, const double rel[3], double local[3]) {
   mju_add3(local, m->body_pos + 3 * z.shoulder[side], rel);
@@ -1179,63 +1152,6 @@ void rollOver(Zombie& z, Muscle cmd[kActCount]) {
   cmd[kAbdZ].target = -across * mix(0.6, 0.2);
   cmd[kAbdY].target = mix(-0.3, 0.2);
   cmd[kNeckZ].target = -across * mix(0.8, 0.3);
-}
-
-void crawl(Zombie& z, const Sense& s, Muscle cmd[kActCount]) {
-  const double dt = m->opt.timestep;
-  if (!faceDown(z)) {
-    rollOver(z, cmd);
-    return;
-  }
-  z.rollSide = -1;
-  // Chest facing the floor and lifted off it: on all fours, so start moving.
-  const bool onAllFours = d->xpos[3 * z.pelvis + 2] > 0.3;
-  if (onAllFours && s.dist > 1.0) z.crawlPhase = std::fmod(z.crawlPhase + dt / kCrawlPeriod, 1);
-  const double ch = std::cos(z.heading), sh = std::sin(z.heading);
-
-  for (int a = 0; a < kActCount; a++) cmd[a].target = 0;
-  for (int o : {0, kLegStride}) {
-    cmd[kKneeR + o].target = -tune[kCrawlKnee];
-    cmd[kAnkYR + o].target = 0.8;
-  }
-
-  for (const CrawlLimb& l : kCrawlLimbs) {
-    const double ph = std::fmod(z.crawlPhase + l.phase, 1);
-    const bool down = ph < kCrawlDuty || !onAllFours;
-    const double u = down ? (onAllFours ? 0.5 - ph / kCrawlDuty : 0) : -0.5 + (ph - kCrawlDuty) / (1 - kCrawlDuty);
-    const double lift = down ? 0 : std::sin(mjPI * (ph - kCrawlDuty) / (1 - kCrawlDuty));
-    const int o = l.side * kLegStride;
-    const double* base = l.arm ? d->xpos + 3 * z.shoulder[l.side] : d->xanchor + 3 * z.jnt[kHipYR + o];
-    const double* p = l.arm ? d->xpos + 3 * z.hand[l.side] : d->xanchor + 3 * z.jnt[kKneeR + o];
-    const double radius = l.arm ? 0.04 : 0.06;
-    const double fwd = (l.arm ? tune[kCrawlHandFwd] : 0) + kCrawlStride * u;
-    const double out = (l.arm ? tune[kCrawlHandOut] : 0) * (l.side == 0 ? -1 : 1);
-    const double target[3] = {base[0] + ch * fwd - sh * out, base[1] + sh * fwd + ch * out, radius - 0.02 + kCrawlLift * lift};
-    // Weight carried by this point, more when the body part above it sags below all-fours height.
-    const double sag = (l.arm ? kAllFoursChest - s.height : kAllFoursHips - d->xpos[3 * z.pelvis + 2]);
-    const double load = down ? l.support * z.mass * kGravity * clamp(1 + kSupportGain * sag, 0, 2) : 0;
-    double F[3];
-    for (int i = 0; i < 3; i++) F[i] = tune[kCrawlSpring] * (target[i] - p[i]);
-    F[2] -= load;
-    const double n = mju_norm3(F);
-    if (n > tune[kCrawlForce]) mju_scl3(F, F, tune[kCrawlForce] / n);
-    if (l.arm) {
-      const double* shoulder = d->xpos + 3 * z.shoulder[l.side];
-      // Aim the arm at its floor point but at straight-arm length, so the elbow extends and the
-      // shoulder rises to all-fours height instead of the arm folding to fit a sagging chest.
-      double aim[3], local[3];
-      mju_sub3(aim, target, shoulder);
-      if (down) mju_scl3(aim, aim, kArmLength / mju_norm3(aim));
-      mju_addTo3(aim, shoulder);
-      torsoLocal(z, aim, local);
-      armIK(z, l.side, local);
-      const double push[3] = {0, 0, -load};
-      for (int a : kArmActs[l.side]) cmd[a].ff = pushTorque(z, a, p, push);
-      holdArm(z, l.side, tune[kArmStiff], cmd);
-    } else {
-      for (int a = kHipXR + o; a <= kHipYR + o; a++) cmd[a] = {jointPos(z, a), 0, kActuators[a].kd, pushTorque(z, a, p, F)};
-    }
-  }
 }
 
 // Getting up off the floor the way people are taught to after a fall: roll onto the front, push up
@@ -3554,7 +3470,7 @@ void control(Zombie& z) {
   const bool down = s.tilt > kFallTilt || s.height < kFallHeight;
   // Past this it cannot stay on its feet or keep crawling: it faints.
   const bool fainting = consciousness(z) < 0.5;
-  if (fainting && (z.brain == Brain::Walk || z.brain == Brain::GettingUp || z.brain == Brain::Crawl)) enter(z, Brain::Fallen);
+  if (fainting && (z.brain == Brain::Walk || z.brain == Brain::GettingUp)) enter(z, Brain::Fallen);
   switch (z.brain) {
     case Brain::Walk:
       exert(z, -1);
@@ -3619,10 +3535,6 @@ void control(Zombie& z) {
         enter(z, Brain::Fallen);
       }
       break;
-    case Brain::Crawl:
-      exert(z, kDownSpecs[(int)Down::Drag].spend);
-      if (!fitToRise(z) || z.energy <= kTired) enter(z, Brain::Fallen);
-      break;
     case Brain::Dead:
       break;
   }
@@ -3668,10 +3580,6 @@ void control(Zombie& z) {
       for (int a = 0; a < kActCount; a++) cmd[a].ff += tau[a];
       break;
     }
-    case Brain::Crawl:
-      z.tone = vitality(z) * perfusion(z);
-      crawl(z, s, cmd);
-      break;
     case Brain::Dead:
       z.tone = agonal(z, cmd);
       break;

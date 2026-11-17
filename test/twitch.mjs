@@ -1,7 +1,7 @@
 // Twitch meter: how much a body on the floor buzzes. Knocks zombies down (shotgun to the trunk,
 // light shove knockdowns, a head shot corpse, a chest blast left to bleed out, the player standing
 // over one in reach) and records every joint angle and every body's position each 5 ms step,
-// labelled by what the brain is doing (Fallen:<activity>, GettingUp:<stage>, Crawl, Dead).
+// labelled by what the brain is doing (Fallen:<activity>, GettingUp:<stage>, Dead).
 // For each label it reports:
 //   hf    RMS of body-point displacement above 4 Hz, mm (what stays after a zero-phase 4 Hz low pass)
 //   rev   direction reversals per second per body point, summed over x, y and z, each reversal a

@@ -1946,7 +1946,7 @@ int knockdownCmd(int first, int n, bool light = false) {
   return 0;
 }
 
-const char* const kBrainNames[] = {"Walk", "Fallen", "GettingUp", "Crawl", "Dead"};
+const char* const kBrainNames[] = {"Walk", "Fallen", "GettingUp", "Dead"};
 const char* const kDownNames[] = {"Writhe", "Curl", "Rest", "Strain", "Side", "Reach", "Grab", "Drag", "Agonal"};
 
 // test/reflexes.mjs stay-down scenes: a shotgun knockdown (seed as in knockdown), then the player
@@ -2100,7 +2100,7 @@ int dragCmd(const std::string& startsPath, double seconds) {
   const std::vector<Start> starts = readStarts(startsPath);
   Zombie& z = zombies[0];
   int tried = 0, moved = 0, prone = 0;
-  double total = 0;
+  double total = 0, onFront = 0;
   for (const Start& st : starts) {
     dw_respawn(0, 0, 0, 0);
     loadStart(d, st);
@@ -2119,7 +2119,10 @@ int dragCmd(const std::string& startsPath, double seconds) {
     const double* pel = d->xpos + 3 * z.pelvis;
     double dir[2] = {head[0] - pel[0], head[1] - pel[1]};
     const double n = std::hypot(dir[0], dir[1]);
-    dir[0] /= n, dir[1] /= n;
+    // DW_ANGLE turns the player off the line the body lies along, in degrees, so the crawl must steer.
+    const double turn = env("DW_ANGLE", 0) * mjPI / 180 * (tried & 1 ? 1 : -1);
+    const double ux = dir[0] / n, uy = dir[1] / n;
+    dir[0] = ux * std::cos(turn) - uy * std::sin(turn), dir[1] = ux * std::sin(turn) + uy * std::cos(turn);
     dw_set_player(pel[0] + 4 * dir[0], pel[1] + 4 * dir[1], 0);
     mj_forward(m, d);
     for (int i = 0; i < 3; i++) z.com[i] = d->subtree_com[3 * z.torso + i];
@@ -2131,6 +2134,7 @@ int dragCmd(const std::string& startsPath, double seconds) {
       if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 100) == 0 && tried == 1 + (int)env("DW_IDX", 0)) dumpFrame(i * kDt);
       dw_step(1);
       z.downT = 0;
+      onFront += faceDown(z) * kDt / seconds;
       if (z.down != Down::Drag) enterDown(z, Down::Drag), z.downFor = 1e9;
     }
     const double gain = start - std::hypot(player[0] - z.com[0], player[1] - z.com[1]);
@@ -2139,7 +2143,8 @@ int dragCmd(const std::string& startsPath, double seconds) {
     if (std::getenv("DW_VERBOSE")) std::printf("%s: %.2f m closer, facing %.2f\n", st.tag.c_str(), gain, facing(z));
   }
   if (std::getenv("DW_FRAMES")) return 0;
-  std::printf("dragged: %d/%d got >= 0.3 m closer in %.0f s, mean %.1f cm/s\n", moved, tried, seconds, 100 * total / std::max(1, tried) / seconds);
+  std::printf("dragged: %d/%d got >= 0.3 m closer in %.0f s, mean %.1f cm/s, face down %.0f%% of the time\n", moved, tried, seconds,
+              100 * total / std::max(1, tried) / seconds, 100 * onFront / std::max(1, tried));
   return 0;
 }
 
@@ -2154,6 +2159,7 @@ int rollCmd(const std::string& startsPath, double seconds) {
   for (size_t k = 0; k < starts.size(); k++) {
     const Start& st = starts[k];
     if (std::getenv("DW_IDX") && (int)k != (int)env("DW_IDX", 0)) continue;
+    if ((int)k % (int)env("DW_EVERY", 1)) continue;
     dw_respawn(0, 0, 0, 0);
     loadStart(d, st);
     // DW_STAGE: start the get-up at that stage instead, and count standing.
@@ -2174,15 +2180,20 @@ int rollCmd(const std::string& startsPath, double seconds) {
       enter(z, Brain::GettingUp);
       enterStage(z, (Stage)stage);
     } else {
-      enter(z, Brain::Crawl);
+      // The floor drag's roll, the player out of reach.
+      dw_set_player(20, 0, 0);
+      enter(z, Brain::Fallen);
+      enterDown(z, Down::Drag);
     }
     double at = -1;
     for (int i = 0; i < (int)(seconds / kDt) && at < 0; i++) {
       dw_step(1);
+      if (stage < 0 && (z.brain != Brain::Fallen || z.down != Down::Drag)) enter(z, Brain::Fallen), enterDown(z, Down::Drag);
+      if (stage < 0) z.downT = 0;
       if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 40) == 0) dumpFrame(i * kDt);
       if (std::getenv("DW_TRACE") && i % 100 == 0) {
         auto tq = [&](int a) { return d->actuator_force[z.act[a]] * m->actuator_gear[6 * z.act[a]]; };
-        std::printf("  t %.1f brain %d stage %d com %.2f hips %.2f knee %.2f (%.0f) hip %.2f (%.0f) ankle %.2f (%.0f) elbow %.0f\n", i * kDt, (int)z.brain, (int)z.stage,
+        std::printf("  t %.1f tone %.2f roll %d brain %d stage %d com %.2f hips %.2f knee %.2f (%.0f) hip %.2f (%.0f) ankle %.2f (%.0f) elbow %.0f\n", i * kDt, z.tone, z.rollSide, (int)z.brain, (int)z.stage,
                     z.com[2], d->xpos[3 * z.pelvis + 2], jointPos(z, kKneeR), tq(kKneeR), jointPos(z, kHipYR), tq(kHipYR), jointPos(z, kAnkYR), tq(kAnkYR), tq(kElbR));
       }
       if (stage < 0 ? faceDown(z) : z.brain == Brain::Walk && d->xpos[3 * z.torso + 2] > 1.1) at = i * kDt;

@@ -47,10 +47,14 @@ def evaluate(binary, spec, seed0, n):
         held = [(float(a), float(b)) for a, b in KNEEL.findall(out)]
         return -sum(min(a, 2) + 0.3 * min(b, 2) for a, b in held), sum(a >= 1 for a, _ in held)
     if LAB == 'drag':
-        env['DW_SPLIT'] = '0'
-        out = subprocess.run([binary, 'drag', f'{ROOT}/optimize/data/starts.txt', '15'], env=env, capture_output=True, text=True).stdout
-        m = re.search(r'dragged: (\d+)/(\d+) got >= 0.3 m closer in \d+ s, mean (-?[\d.]+) cm/s', out)
-        return -float(m.group(3)), int(m.group(1))
+        # Hurt and at full strength, with the player ahead and off to one side, so it must steer.
+        speed, moved = 0.0, 0
+        for extra in ({}, {'DW_FULL': '1'}, {'DW_ANGLE': '75'}):
+            out = subprocess.run([binary, 'drag', f'{ROOT}/optimize/data/starts.txt', '15'], env=dict(env, DW_SPLIT='0', **extra), capture_output=True, text=True).stdout
+            m = re.search(r'dragged: (\d+)/(\d+) got >= 0.3 m closer in \d+ s, mean (-?[\d.]+) cm/s', out)
+            speed += float(m.group(3))
+            moved += int(m.group(1))
+        return -speed / 3, moved
     if LAB == 'roll':
         out = subprocess.run([binary, 'roll', f'{ROOT}/optimize/data/starts.txt', '5'], env=env, capture_output=True, text=True).stdout
         m = re.search(r'rolled face down: (\d+)/(\d+), mean time ([\d.]+)', out)
