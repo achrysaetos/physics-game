@@ -4,7 +4,7 @@
 // lowest level always casts the shadow: in SHADOW_LAYER it is seen only by the sun's camera.
 import * as THREE from 'three';
 import { bodyGeometry } from './body.js';
-import { hairGeometry, hairMaterial } from './hair.js';
+import { hairGeometry } from './hair.js';
 
 const ZOMBIE_GROUP = 1;
 // Distance in meters at which each detail level takes over: full, then the asset's lods in order.
@@ -39,7 +39,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
     return g.setIndex(new THREE.BufferAttribute(index, 1));
   })];
   const lowest = geometries.length - 1;
-  const hairGeom = hairGeometry(asset, fit), hairMat = hairMaterial();
+  const hairGeom = hairGeometry(asset, fit);
   const bodySegments = [];
 
   const zombies = [];
@@ -69,7 +69,8 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
       return m;
     });
     meshes[lowest].layers.set(SHADOW_LAYER);
-    const hair = new THREE.SkinnedMesh(hairGeom, hairMat);
+    // Its material comes with the zombie's blood layer (src/wounds.js).
+    const hair = new THREE.SkinnedMesh(hairGeom);
     hair.bind(skeleton, new THREE.Matrix4());
     hair.frustumCulled = false;
     hair.receiveShadow = true;
