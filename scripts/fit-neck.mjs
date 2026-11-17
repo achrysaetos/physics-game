@@ -10,7 +10,8 @@
 // usage: node scripts/fit-neck.mjs [--band m] [--no-helper] frames-c.json [...] [--check frames-a.json ...]
 //   frames files come from test/stretch.mjs or test/neckclip.mjs. With --check it fits on the
 //   files before it, measures all, and writes assets/visual/neck.json (unless DRY is set);
-//   without, it measures with the neck correctives in place (or none, with NONE set).
+//   without, it measures with the neck correctives in place (or none, with NONE set), and how far
+//   the shading of all corrected skin is off its corrected surface.
 import fs from 'fs';
 import path from 'path';
 import { neckRegion, clip, headTurn } from '../test/neckcut.mjs';
@@ -344,11 +345,6 @@ function evaluate(sc) {
       moved = Math.max(moved, Math.hypot(b[0] - pos[3 * v], b[1] - pos[3 * v + 1], b[2] - pos[3 * v + 2]));
     }
     const c = clip(region, world, K), bend = (180 / Math.PI) * headTurn(region, K0, K);
-    if (process.env.CROSS && c.crossings && f % 15 === 0) {
-      const tri = (t) => [0, 1, 2].map((k) => idx[3 * t + k]);
-      const desc = (v) => `${v}${slot[v] >= 0 ? '*' : ''}[${[0, 1, 2].map((k) => (100 * pos[3 * v + k]).toFixed(1))} n${[0, 1, 2].map((k) => nrm[3 * v + k].toFixed(1))}]`;
-      for (const cut of c.cuts) for (const [h, q] of cut.pairs) console.log(f, bend.toFixed(0), 'head', tri(h).map(desc).join(' '), '| chest', tri(q).map(desc).join(' '));
-    }
     const bin = bins.find((r) => bend < r.hi);
     bin.frames++;
     if (c.crossings) bin.crossed++;

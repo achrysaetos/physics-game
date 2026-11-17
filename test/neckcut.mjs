@@ -58,21 +58,18 @@ export function section(region, local, y) {
       const f = da / (da - db);
       pts.push([-(a[0] + f * (b[0] - a[0])), a[2] + f * (b[2] - a[2])]);
     }
-    if (pts.length === 2) segs.push({ a: pts[0], b: pts[1], head: isHead, t });
+    if (pts.length === 2) segs.push({ a: pts[0], b: pts[1], head: isHead });
   }
   // Ones that only meet end to end are the seam where the neck's head skin joins its chest skin.
   const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
   const near = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]) < 0.002;
-  const hs = segs.filter((s) => s.head), cs = segs.filter((s) => !s.head), hits = [], pairs = [];
+  const hs = segs.filter((s) => s.head), cs = segs.filter((s) => !s.head), hits = [];
   for (const h of hs) for (const c of cs) {
     if (near(h.a, c.a) || near(h.a, c.b) || near(h.b, c.a) || near(h.b, c.b)) continue;
     const d1 = cross(c.a, c.b, h.a), d2 = cross(c.a, c.b, h.b), d3 = cross(h.a, h.b, c.a), d4 = cross(h.a, h.b, c.b);
-    if (d1 * d2 < 0 && d3 * d4 < 0) {
-      hits.push([(h.a[0] + h.b[0]) / 2, (h.a[1] + h.b[1]) / 2]);
-      pairs.push([h.t, c.t]);
-    }
+    if (d1 * d2 < 0 && d3 * d4 < 0) hits.push([(h.a[0] + h.b[0]) / 2, (h.a[1] + h.b[1]) / 2]);
   }
-  return { segs, hits, pairs };
+  return { segs, hits };
 }
 
 export const PLANES = [-0.04, 0, 0.04];
