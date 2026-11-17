@@ -275,6 +275,9 @@ const Phase kPhases[] = {
     {"kneel up",   {0.9,  0.55,  0.7,  0,    0,    0,    0.13,  0,     0,    0,     0},
                    {30,   30,    15,   0,    0,    0,    10,    0,     5,    0,     0},
                    {0.12, 0.1,   0.25, kAny, kAny, kAny, 0.05,  kAny,  kAny, kAny,  kAny}},
+    {"crouch",     {0.95, 0.62,  0.6,  0,    0,    0,    0,     0.13,  0,    0,     0},
+                   {40,   30,    10,   0,    0,    0,    0,     10,    60,   0,     0},
+                   {0.1,  0.06,  0.25, kAny, kAny, kAny, kAny,  0.04,  0.01, kAny,  kAny}},
     {"stand",      {1.2,  0.9,   0.95, 0,    0,    0,    0,     0.13,  0,    0,     0},
                    {40,   20,    20,   0,    0,    0,    0,     10,    60,   0,     0},
                    {0.08, 0.08,  0.1,  kAny, kAny, kAny, kAny,  0.04,  0.01, kAny,  kAny}},
@@ -610,6 +613,52 @@ struct Ilqr {
     return c * kBlock * kDt;
   }
 
+  bool blockFD = env("DW_BLOCKFD", 0) != 0;
+
+  // End state of kBlock steps from base, in tangent coordinates relative to `ref` (qpos).
+  static void blockEnd(mjData* w, const mjData* base, const double* ref, double* out) {
+    const Zombie& z = zombies[0];
+    for (int s = 0; s < kBlock; s++) mj_step(m, w);
+    mj_differentiatePos(m, out, 1, ref, w->qpos + z.qpos);
+    for (int i = 0; i < kNv; i++) out[kNv + i] = w->qvel[z.dof + i];
+    (void)base;
+  }
+
+  // Centered finite differences of the whole block map, so contacts that come and go inside the
+  // block are in the derivative.
+  void blockDerivatives(mjData* dd, double* Ak, double* Bk) {
+    const Zombie& z = zombies[0];
+    mjData* base = mj_makeData(m);
+    mjData* w = mj_makeData(m);
+    mj_copyData(base, m, dd);
+    const double eps = 1e-5;
+    std::vector<double> q0(base->qpos + z.qpos, base->qpos + z.qpos + kNq);
+    double plus[kNx], minus[kNx];
+    for (int j = 0; j < kNx + kActCount; j++) {
+      for (int sgn = 0; sgn < 2; sgn++) {
+        mj_copyData(w, m, base);
+        const double e = sgn == 0 ? eps : -eps;
+        if (j < kNv) {
+          double dv[kNv] = {0};
+          dv[j] = 1;
+          mj_integratePos(m, w->qpos, dv, e);
+        } else if (j < kNx) {
+          w->qvel[z.dof + j - kNv] += e;
+        } else {
+          w->ctrl[z.act[j - kNx]] += e;
+        }
+        blockEnd(w, base, q0.data(), sgn == 0 ? plus : minus);
+      }
+      for (int i = 0; i < kNx; i++) {
+        const double g = (plus[i] - minus[i]) / (2 * eps);
+        if (j < kNx) Ak[i * kNx + j] = g;
+        else Bk[i * kActCount + j - kNx] = g;
+      }
+    }
+    mj_deleteData(base);
+    mj_deleteData(w);
+  }
+
   // Block transition and residual Jacobians at block k of the nominal.
   void linearize(int k, mjData* dd, const Task& task, double* Ak, double* Bk, double* Jx, double* Ju, double* r0) {
     const Zombie& z = zombies[0];
@@ -619,16 +668,20 @@ struct Ilqr {
     for (int a = 0; a < kActCount; a++) dd->ctrl[z.act[a]] = u[a];
     mj_forward(m, dd);
     std::vector<double> A1(kNx * kNx), B1(kNx * m->nu), Ba(kNx * kActCount), tmp(kNx * kNx), tmpB(kNx * kActCount);
-    mjd_transitionFD(m, dd, 1e-6, 0, A1.data(), B1.data(), nullptr, nullptr);
-    for (int i = 0; i < kNx; i++)
-      for (int a = 0; a < kActCount; a++) Ba[i * kActCount + a] = B1[i * m->nu + z.act[a]];
-    mju_copy(Ak, A1.data(), kNx * kNx);
-    mju_copy(Bk, Ba.data(), kNx * kActCount);
-    for (int j = 1; j < kBlock; j++) {
-      mju_mulMatMat(tmpB.data(), A1.data(), Bk, kNx, kNx, kActCount);
-      for (int i = 0; i < kNx * kActCount; i++) Bk[i] = tmpB[i] + Ba[i];
-      mju_mulMatMat(tmp.data(), A1.data(), Ak, kNx, kNx, kNx);
-      mju_copy(Ak, tmp.data(), kNx * kNx);
+    if (blockFD) {
+      blockDerivatives(dd, Ak, Bk);
+    } else {
+      mjd_transitionFD(m, dd, 1e-6, 0, A1.data(), B1.data(), nullptr, nullptr);
+      for (int i = 0; i < kNx; i++)
+        for (int a = 0; a < kActCount; a++) Ba[i * kActCount + a] = B1[i * m->nu + z.act[a]];
+      mju_copy(Ak, A1.data(), kNx * kNx);
+      mju_copy(Bk, Ba.data(), kNx * kActCount);
+      for (int j = 1; j < kBlock; j++) {
+        mju_mulMatMat(tmpB.data(), A1.data(), Bk, kNx, kNx, kActCount);
+        for (int i = 0; i < kNx * kActCount; i++) Bk[i] = tmpB[i] + Ba[i];
+        mju_mulMatMat(tmp.data(), A1.data(), Ak, kNx, kNx, kNx);
+        mju_copy(Ak, tmp.data(), kNx * kNx);
+      }
     }
     // Residuals are taken at the block's end state, so their Jacobian chains through the block.
     mju_copy(dd->qpos + z.qpos, &Xq[(size_t)(k + 1) * kNq], kNq);
@@ -781,7 +834,7 @@ struct Ilqr {
       dV1 = dV2 = 0;
     }
     // Forward pass: line search in parallel.
-    const double alphas[6] = {0.4, 0.2, 0.1, 0.05, 0.025, 0.01};
+    const double alphas[6] = {1, 0.5, 0.25, 0.12, 0.05, 0.02};
     std::vector<double> c(6);
     std::vector<std::vector<double>> Us(6, std::vector<double>((size_t)H * kActCount));
     pool.clear();
@@ -844,7 +897,7 @@ double plan(const Start& st, Task task, Planner& pl, Traj& tr, double tmax, bool
   double f[kFeatureCount];
   features(real, f);
   if (phased) task.phase = f[fFwd] < -0.6 ? 1 : 0;
-  if (phased && f[fChest] > 0.3 && f[fPelvis] > 0.3) task.phase = env("DW_SKIP_KNEEL", 0) ? 3 : 2;
+  if (phased && f[fChest] > 0.3 && f[fPelvis] > 0.3) task.phase = (int)env("DW_PHASE_FROM_FOURS", 2);
   double inTol = 0;
   double stoodFor = 0, stoodAt = -1;
   const bool useIlqr = env("DW_ILQR", 0) != 0;
@@ -882,6 +935,10 @@ double plan(const Start& st, Task task, Planner& pl, Traj& tr, double tmax, bool
     if (phased) {
       features(real, f);
       inTol = phaseDone(kPhases[task.phase], f) ? inTol + kExec * kDt : 0;
+      if (inTol >= 0.25 && task.phase == (int)env("DW_LAST_PHASE", -1)) {
+        stoodAt = t;
+        break;
+      }
       if (inTol >= 0.25 && task.phase < kPhaseCount - 1) {
         task.phase++;
         inTol = 0;
@@ -946,7 +1003,18 @@ void armTarget(Zombie& zz, int side, double fwd, double out, double up, double q
   for (int k = 0; k < kArmDof; k++) q[kArmActs[side][k]] = zz.armQ[side][k];
 }
 
-constexpr double kElbowLock = -1.6;  // past straight: the joint limit carries the load
+constexpr double kElbowLock = -1.6;
+
+// Key durations and leg angles, overridable as DW_POSE="1.0,1.2,..." while sketching.
+double kPoseEnv[19] = {1.2, 1.2, 1.2, -2.0, -0.5, -0.2, 1.4, -2.3, -2.3, -0.6, 0.55, -0.15, 1.2, -1.4, -1.7, -0.5, -2.3, -2.4, 0.5};
+bool poseEnvRead = [] {
+  if (const char* v = std::getenv("DW_POSE")) {
+    std::stringstream in(v);
+    std::string item;
+    for (int i = 0; i < 19 && std::getline(in, item, ','); i++) kPoseEnv[i] = std::atof(item.c_str());
+  }
+  return true;
+}();  // past straight: the joint limit carries the load
 
 std::vector<Key> initialKeys(const mjData* dd, const Start& st) {
   Zombie zz = zombies[0];
@@ -980,41 +1048,44 @@ std::vector<Key> initialKeys(const mjData* dd, const Start& st) {
     legs(r2.q, high, 0.1, -0.6, -0.8, 0);
     keys.push_back(r2);
   }
-  Key gather{-1, 1.0, {0}};
+  // Face down: hands under the chest, push up onto all fours with the elbows locked, tuck the toes
+  // and lift the knees into a bear stance, walk the weight back over the feet into a squat with the
+  // hands still down, then bring the chest up into a crouch that the walking balance can stand up
+  // out of.
+  const double* P = kPoseEnv;
+  Key gather{-1, P[0], {0}};
   armTarget(zz, 0, 0.3, 0.12, -0.12, gather.q);
   armTarget(zz, 1, 0.3, 0.12, -0.12, gather.q);
-  for (int side = 0; side < 2; side++) legs(gather.q, side, 0, -0.9, -1.5, 0);
-  keys.push_back(gather);
-  Key fours{1, 1.3, {0}};
+  // Knees drawn in under the hips first, so the arms only lift the chest off the thighs: a press-up
+  // off the floor needs more elbow torque than a hurt arm has.
+  for (int side = 0; side < 2; side++) legs(gather.q, side, 0, P[16], P[17], P[18]);
+  const bool onFours = dd->xpos[3 * zz.torso + 2] > 0.3;
+  if (!onFours) keys.push_back(gather);
+  Key fours{1, P[1], {0}};
   armTarget(zz, 0, 0.6, 0.03, 0.05, fours.q);
   armTarget(zz, 1, 0.6, 0.03, 0.05, fours.q);
   fours.q[kElbR] = fours.q[kElbL] = kElbowLock;
-  for (int side = 0; side < 2; side++) legs(fours.q, side, 0, -1.57, -1.57, 0);
-  keys.push_back(fours);
-  Key lunge = fours;
-  lunge.phase = -1;
-  lunge.dur = 1.2;
-  legs(lunge.q, lead, 0, -2.1, -2.3, 0.4);
-  keys.push_back(lunge);
-  Key kneel{2, 1.3, {0}};
-  kneel.q[kAbdY] = -0.35;
-  legs(kneel.q, lead, 0, -1.6, -1.7, 0.2);
-  legs(kneel.q, trail, 0, -0.2, -1.6, 0);
-  armTarget(zz, 0, 0.35, 0.0, -0.35, kneel.q);
-  armTarget(zz, 1, 0.35, 0.0, -0.35, kneel.q);
-  keys.push_back(kneel);
-  Key rise{-1, 1.4, {0}};
-  standPose(rise.q);
-  rise.q[kAbdY] = -0.45;
-  legs(rise.q, lead, 0, -0.6, -0.7, 0.1);
-  legs(rise.q, trail, 0, -0.4, -0.6, 0.1);
-  armTarget(zz, 0, 0.2, 0.05, -0.35, rise.q);
-  armTarget(zz, 1, 0.2, 0.05, -0.35, rise.q);
-  keys.push_back(rise);
-  Key stand{3, 1.2, {0}};
-  standPose(stand.q);
-  for (int a : {kSh1R, kSh2R, kElbR, kSh1L, kSh2L, kElbL}) stand.q[a] = rise.q[a];
-  keys.push_back(stand);
+  for (int side = 0; side < 2; side++) legs(fours.q, side, 0, -1.57, -1.57, 0.5);
+  if (!onFours) keys.push_back(fours);
+  Key bear = fours;
+  bear.phase = -1;
+  bear.dur = P[2];
+  for (int side = 0; side < 2; side++) legs(bear.q, side, 0, P[3], P[4], P[5]);
+  keys.push_back(bear);
+  Key squat = bear;
+  squat.dur = P[6];
+  for (int side = 0; side < 2; side++) legs(squat.q, side, 0, P[7], P[8], P[9]);
+  armTarget(zz, 0, P[10], 0.05, P[11], squat.q);
+  armTarget(zz, 1, P[10], 0.05, P[11], squat.q);
+  squat.q[kElbR] = squat.q[kElbL] = kElbowLock;
+  keys.push_back(squat);
+  Key crouch{-1, P[12], {0}};
+  standPose(crouch.q);
+  crouch.q[kAbdY] = -0.3;
+  for (int side = 0; side < 2; side++) legs(crouch.q, side, 0, P[13], P[14], P[15]);
+  armTarget(zz, 0, 0.25, 0.05, -0.4, crouch.q);
+  armTarget(zz, 1, 0.25, 0.05, -0.4, crouch.q);
+  keys.push_back(crouch);
   return keys;
 }
 
@@ -1442,7 +1513,10 @@ int poseCmd(const std::string& startsPath, int idx, double armFwd) {
     if (bodyZombie[m->geom_bodyid[g]] == 0) lowest = std::fmin(lowest, d->geom_xpos[3 * g + 2] - m->geom_size[3 * g]);
   q[2] -= lowest - 0.002;
   mj_forward(m, d);
-  for (int s = 0; s <= 600; s++) {
+  const double bend = env("DW_BEND", 0);
+  for (int s = 0; s <= (bend ? 1400 : 600); s++) {
+    if (bend && s == 400) d->ctrl[z.act[kElbR]] = d->ctrl[z.act[kElbL]] = bend;
+    if (bend && s == 700) d->ctrl[z.act[kElbR]] = d->ctrl[z.act[kElbL]] = kElbowLock;
     if (s % 100 == 0)
       std::printf("t %.1f chest %.2f pelvis %.2f hands %.2f %.2f\n", s * kDt, d->xpos[3 * z.torso + 2], d->xpos[3 * z.pelvis + 2],
                   d->xpos[3 * z.hand[0] + 2], d->xpos[3 * z.hand[1] + 2]);
@@ -1455,6 +1529,107 @@ int poseCmd(const std::string& startsPath, int idx, double armFwd) {
     pose.tone = st.tone;
     writeStart(f, pose);
   }
+  return 0;
+}
+
+// Probe: can the walk controller's balance stand the zombie up out of a crouch? Teleports it into
+// a crouch at a start's strength and tone, then raises the COM height goal over `rise` s.
+int crouchCmd(const std::string& startsPath, int idx, double rootPitch, double hip, double knee, double rise) {
+  initWorld(1, "/optimize/floor.xml");
+  const Start st = readStarts(startsPath)[idx];
+  Zombie& z = zombies[0];
+  dw_respawn(0, 0, 0, 0);
+  mju_copy(z.strength, st.strength, kActCount);
+  z.trauma = (1 / st.tone - 1) / tune[kDrain];
+  double* q = d->qpos + z.qpos;
+  double pitch[4], yaw[4];
+  const double axis[3] = {0, 1, 0};
+  mju_axisAngle2Quat(pitch, axis, rootPitch);
+  yawQuat(yaw, 0);
+  mju_mulQuat(q + 3, yaw, pitch);
+  double pose[kActCount];
+  standPose(pose);
+  pose[kAbdY] = -0.3;
+  const double pelvisPitch = rootPitch + pose[kAbdY];
+  for (int o : {0, kLegStride}) {
+    pose[kHipYR + o] = hip;
+    pose[kKneeR + o] = knee;
+    pose[kAnkYR + o] = knee - hip - pelvisPitch;
+  }
+  for (int a = 0; a < kActCount; a++) d->qpos[z.jq[a]] = pose[a];
+  mj_forward(m, d);
+  settle(z);
+  mj_forward(m, d);
+  const double h0 = z.com[2], top = tune[kComHeight];
+  dw_set_player(0.8, 0, mjPI);
+  for (int s = 0; s <= 800; s++) {
+    tune[kComHeight] = h0 + (top - h0) * smoothstep(s * kDt / rise);
+    if (s % 100 == 0)
+      std::printf("t %.1f com %.2f chest %.2f pelvis tilt %.0f deg brain %d\n", s * kDt, z.com[2], d->xpos[3 * z.torso + 2],
+                  std::acos(clamp(d->xmat[9 * z.pelvis + 8], -1, 1)) * 180 / mjPI, (int)z.brain);
+    dw_step(1);
+  }
+  return 0;
+}
+
+// Runs the sketched keys from a lying start on the game core itself, then hands the crouch to the
+// walking balance with its COM goal rising over 2 s. Writes the whole motion for view.py.
+int tryKeysCmd(const std::string& startsPath, int idx, const std::string& out) {
+  initWorld(1, "/optimize/floor.xml");
+  const Start st = readStarts(startsPath)[idx];
+  Zombie& z = zombies[0];
+  dw_respawn(0, 0, 0, 0);
+  mju_copy(z.strength, st.strength, kActCount);
+  z.trauma = (1 / st.tone - 1) / tune[kDrain];
+  setMuscles(st);
+  loadStart(d, st);
+  const std::vector<Key> keys = initialKeys(d, st);
+  Traj tr;
+  double prev[kActCount], f[kFeatureCount];
+  for (int a = 0; a < kActCount; a++) prev[a] = d->qpos[z.jq[a]];
+  const auto record = [&](const double* u) {
+    for (int i = 0; i < kNq; i++) tr.qpos.push_back(d->qpos[z.qpos + i]);
+    for (int i = 0; i < kNv; i++) tr.qvel.push_back(d->qvel[z.dof + i]);
+    for (int a = 0; a < kActCount; a++) tr.ctrl.push_back(u[a]);
+  };
+  double t = 0;
+  for (const Key& k : keys) {
+    const int steps = (int)std::lround(k.dur / kDt);
+    double u[kActCount];
+    for (int s = 0; s < steps; s++) {
+      const double w = smoothstep((s + 1) * kDt / k.dur);
+      for (int a = 0; a < kActCount; a++) u[a] = prev[a] + w * (k.q[a] - prev[a]);
+      for (int a = 0; a < kActCount; a++) d->ctrl[z.act[a]] = u[a];
+      record(u);
+      mj_step(m, d);
+    }
+    t += k.dur;
+    mju_copy(prev, k.q, kActCount);
+    features(d, f);
+    std::printf("t %.1f chest %.2f pelvis %.2f up %.2f fwd %.2f hands %.2f knees %.2f feet %.2f/%.2f bal %.3f\n", t, f[fChest], f[fPelvis], f[fUp],
+                f[fFwd], f[fHands], f[fKnees], f[fFootLow], f[fFootHigh], f[fBalance]);
+  }
+  // Hand over to the walk: the core's own controller from here on.
+  mj_forward(m, d);
+  mju_copy3(z.com, d->subtree_com + 3 * z.torso);
+  mju_zero3(z.vel);
+  z.brain = Brain::Walk;
+  z.gait = {false, 0, 0, {0, 0}};
+  z.t = 0;
+  z.heading = bodyYaw(z);
+  dw_set_player(d->xpos[3 * z.pelvis] + 0.8 * std::cos(z.heading), d->xpos[3 * z.pelvis + 1] + 0.8 * std::sin(z.heading), 0);
+  const double h0 = z.com[2], top = tune[kComHeight];
+  for (int s = 0; s < 800; s++) {
+    tune[kComHeight] = h0 + (top - h0) * smoothstep(s * kDt / 2.0);
+    double u[kActCount];
+    for (int a = 0; a < kActCount; a++) u[a] = d->ctrl[z.act[a]];
+    record(u);
+    dw_step(1);
+  }
+  tune[kComHeight] = top;
+  features(d, f);
+  std::printf("after walk handoff: chest %.2f up %.2f brain %d\n", f[fChest], f[fUp], (int)z.brain);
+  writeTraj(out, tr);
   return 0;
 }
 
@@ -1479,6 +1654,9 @@ int main(int argc, char** argv) {
   if (cmd == "track" && argc > 5) return trackCmd(argv[2], argv[3], argv[4], argv[5]);
   if (cmd == "pose" && argc > 4) return poseCmd(argv[2], std::atoi(argv[3]), std::atof(argv[4]));
   if (cmd == "keys" && argc > 5) return keysCmd(argv[2], argv[3], std::atoi(argv[4]), std::atoi(argv[5]));
+  if (cmd == "crouch" && argc > 7)
+    return crouchCmd(argv[2], std::atoi(argv[3]), std::atof(argv[4]), std::atof(argv[5]), std::atof(argv[6]), std::atof(argv[7]));
+  if (cmd == "trykeys" && argc > 4) return tryKeysCmd(argv[2], std::atoi(argv[3]), argv[4]);
   if (cmd == "harvest" && argc > 4) return harvest(std::atoi(argv[2]), std::atoi(argv[3]), argv[4]);
   std::fprintf(stderr, "usage: dwopt parity|bench\n");
   return 2;
