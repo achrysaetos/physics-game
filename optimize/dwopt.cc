@@ -1813,7 +1813,7 @@ int knockdownCmd(int first, int n) {
       const int label = z.brain == Brain::GettingUp ? 100 + 10 * (int)z.stage + z.sub : (int)z.brain;
       if (label != last) {
         char e[32];
-        std::snprintf(e, sizeof(e), " %.2f:%d", t, label);
+        std::snprintf(e, sizeof(e), " %.2f:%d(%.1f)", t, label, d->xmat[9 * z.torso + 6]);
         log += e;
         last = label;
       }
