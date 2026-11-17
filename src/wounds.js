@@ -137,8 +137,17 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   const wounds = Array.from({ length: nz * WOUNDS_PER_ZOMBIE }, () => ({
     active: false, z: 0, tri: 0, b: [0, 0, 0], bind: new THREE.Vector3(), normal: new THREE.Vector3(),
     T1: new THREE.Vector3(), T2: new THREE.Vector3(), kind: 'entry', bleed: 0, cloth: false,
-    soak: 0, soakNext: 0, runNext: 0, seg: 0, age: 0,
+    soak: 0, soakNext: 0, runNext: 0, seg: 0, age: 0, handNext: 0, handRun: 0, touched: 0,
   }));
+  // Points where blood that ran over the body hangs and drips: a fingertip, an elbow.
+  const DRIPS_PER_ZOMBIE = 6;
+  const dripSources = Array.from({ length: nz * DRIPS_PER_ZOMBIE }, () => ({ active: false, z: 0, tri: 0, b: [0, 0, 0], rate: 0, drip: 0 }));
+  const nextDrip = new Int32Array(nz);
+  function addDripSource(z, tri, p) {
+    const d = dripSources[z * DRIPS_PER_ZOMBIE + (nextDrip[z]++ % DRIPS_PER_ZOMBIE)];
+    const at = locateBary(tri, p);
+    Object.assign(d, { active: true, z, tri, b: at, rate: 1.5 + Math.random(), drip: 0 });
+  }
   const nextWound = new Int32Array(nz);
   const runs = Array.from({ length: nz * RUNS_PER_ZOMBIE }, () => ({
     active: false, z: 0, tri: 0, p: new THREE.Vector3(), left: 0, width: 0, speed: 0, clock: 0, segs: new Set(),
@@ -238,6 +247,15 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     return out;
   }
 
+  // Barycentric coordinates of bind-space point p projected onto triangle tri.
+  function locateBary(tri, p) {
+    const A = _a.fromArray(S.pos, 3 * S.idx[3 * tri]), E1 = _e1.fromArray(S.pos, 3 * S.idx[3 * tri + 1]).sub(A), E2 = _e2.fromArray(S.pos, 3 * S.idx[3 * tri + 2]).sub(A);
+    const D = _s.subVectors(p, A);
+    const g11 = E1.dot(E1), g12 = E1.dot(E2), g22 = E2.dot(E2), r1 = D.dot(E1), r2 = D.dot(E2), det = g11 * g22 - g12 * g12;
+    const b1 = (g22 * r1 - g12 * r2) / det, b2 = (g11 * r2 - g12 * r1) / det;
+    return [1 - b1 - b2, b1, b2];
+  }
+
   function worldPoint(z, tri, b1, b2, out) {
     if (matsFor !== z || matsVersion !== bodies.poseVersion) beginQuery(z);
     const i0 = S.idx[3 * tri], i1 = S.idx[3 * tri + 1], i2 = S.idx[3 * tri + 2];
@@ -327,10 +345,16 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
   }
 
   function startRun(w, len) {
-    const r = runs[w.z * RUNS_PER_ZOMBIE + (nextRun[w.z]++ % RUNS_PER_ZOMBIE)];
-    Object.assign(r, { active: true, z: w.z, tri: w.tri, left: len, width: (w.kind === 'entry' ? 0.004 : 0.007) * (0.8 + 0.4 * Math.random()), speed: 0.05 + 0.04 * Math.random(), clock: 0 });
-    r.p.copy(w.bind).addScaledVector(w.T1, (Math.random() - 0.5) * 0.006);
+    const r = startRunAt(w.z, w.tri, w.bind, len, (w.kind === 'entry' ? 0.004 : 0.007) * (0.8 + 0.4 * Math.random()));
+    r.p.addScaledVector(w.T1, (Math.random() - 0.5) * 0.006);
+  }
+
+  function startRunAt(z, tri, p, len, width, speed = 0.05 + 0.04 * Math.random()) {
+    const r = runs[z * RUNS_PER_ZOMBIE + (nextRun[z]++ % RUNS_PER_ZOMBIE)];
+    Object.assign(r, { active: true, z, tri, left: len, width, speed, clock: 0 });
+    r.p.copy(p);
     r.segs.clear();
+    return r;
   }
 
   // Moves a point by step along the surface: step in 3D, then land on the nearest point of the
@@ -384,7 +408,11 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     r.width = Math.max(0.0018, r.width * 0.995);
     r.speed *= 0.995;
     stats.runSteps++;
-    if (r.left <= 0 || step < 1e-5) r.active = false;
+    if (r.left <= 0 || step < 1e-5) {
+      r.active = false;
+      // Blood that ran out where the surface still falls steeply gathers there and drips.
+      if (slope > 0.6) addDripSource(r.z, r.tri, r.p);
+    }
   }
 
   const clothAt = (tri) => S.cloth[S.idx[3 * tri]] + S.cloth[S.idx[3 * tri + 1]] + S.cloth[S.idx[3 * tri + 2]] >= 2;
@@ -414,6 +442,9 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     w.soakNext = 0.15;
     w.runNext = kind === 'entry' ? 0.3 : 0.1;
     w.hit = { b1: hit.b1, b2: hit.b2 };
+    w.handNext = 0.4;
+    w.handRun = 0;
+    w.touched = 0;
     stats.wounds++;
 
     // Down in this wound's tangent frame, for stains that sag.
@@ -448,23 +479,75 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
       }
       w.age += dt;
       w.soakNext -= dt;
+      w.handNext -= dt;
+      w.handRun -= dt;
+    }
+    for (const d of dripSources) {
+      if (!d.active) continue;
+      d.rate *= Math.exp(-dt / 6);
+      if (d.rate < 0.1) d.active = false;
     }
     for (const r of runs) if (r.active) r.clock += dt;
   }
 
-  // Cloth wicks blood outward, fast at first and then slower: a 9 mm wound soaks a hand-sized
-  // patch of shirt within a few seconds, an exit wound more.
+  // Cloth wicks blood outward: a hand-sized patch of shirt within a few seconds of a 9 mm wound,
+  // then slower, heavier at the bottom, to a stain the size of a plate; an exit wound more.
   function soakStep(w) {
-    const target = (w.kind === 'entry' ? 0.07 : 0.12) * Math.min(1, 0.5 + w.bleed) * (1 - Math.exp(-w.age / 2.5));
+    const [fast, slow] = w.kind === 'entry' ? [0.06, 0.06] : [0.09, 0.08];
+    const target = Math.min(1, 0.5 + w.bleed) * (fast * (1 - Math.exp(-w.age / 0.8)) + slow * (1 - Math.exp(-w.age / 12)));
     // Redrawn only once it has grown by a sixth, since every redraw covers the whole stain.
     if (target < w.soak * 1.16 + 0.002) return;
     w.soak = target;
     w.soakNext = 0.3;
     downInBind(w.z, w.tri, _down);
     const dx = _down.dot(w.T1), dy = _down.dot(w.T2), dl = Math.hypot(dx, dy) || 1;
-    // Redrawn over itself as it grows, so the cloth stays darkest where the blood came through.
-    blood.stamp(w.z, w.tri, w.bind, w.T1, w.T2, target * 1.6, {
-      kind: KIND.blob, sag: 1, down: [dx / dl, dy / dl], radius: target, jag: 0.3, soft: 0.35, seed: w.seed, color: rgba(80, 7, 6, 0.3),
+    // Redrawn over itself as it grows, so the cloth is darkest where the blood came through and
+    // oldest; the spreading edge is the brightest red.
+    const old = Math.min(1, w.age / 10);
+    // Reach covers the stain's sag downhill and its widest lobe.
+    blood.stamp(w.z, w.tri, w.bind, w.T1, w.T2, target * 2.1, {
+      kind: KIND.blob, sag: 1, down: [dx / dl, dy / dl], radius: target, jag: 0.15, soft: 0.25, seed: w.seed,
+      color: rgba(105 - 50 * old, 9 - 3 * old, 7 - 2 * old, 0.7),
+    });
+  }
+
+  // A hand pressed on a bleeding wound gets blood on the palm and between the fingers, and it
+  // runs from there down the wrist and forearm wherever they point down.
+  const HAND_REACH = 0.06;
+  const handSegs = bodies.segments.flatMap((n, k) => (n.startsWith('hand_') ? [k] : []));
+  // A few hundred of each hand's vertices, with one triangle each, to search for contact.
+  const vertTri = new Int32Array(S.nv).fill(-1);
+  for (let t = 0; t < S.nt; t++) for (let c = 0; c < 3; c++) if (vertTri[S.idx[3 * t + c]] < 0) vertTri[S.idx[3 * t + c]] = t;
+  const handVerts = handSegs.map((k) => {
+    const vs = [];
+    for (let v = 0; v < S.nv; v++) if (S.skinIndex[4 * v] === k && S.skinWeight[4 * v] > 128 && vertTri[v] >= 0) vs.push(v);
+    const step = Math.max(1, Math.floor(vs.length / 160));
+    // Shuffled, so the first few found in reach of a wound are spread over palm, fingers and back.
+    const out = vs.filter((_, i) => i % step === 0);
+    for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [out[i], out[j]] = [out[j], out[i]]; }
+    return out;
+  });
+  const _hw = new THREE.Vector3(), _hv = new THREE.Vector3();
+  function handContact(w) {
+    w.handNext = 0.25;
+    worldPoint(w.z, w.tri, w.b[1], w.b[2], _hw);
+    const sk = bodies.zombies[w.z].mesh.skeleton;
+    handSegs.forEach((k, h) => {
+      if (_hv.setFromMatrixPosition(sk.bones[k].matrixWorld).distanceTo(_hw) > 0.16) return;
+      let touched = 0;
+      for (const v of handVerts[h]) {
+        if (vertexWorld(v, _hv).distanceTo(_hw) > HAND_REACH * (0.6 + 0.8 * Math.random())) continue;
+        const tri = vertTri[v];
+        _hv.fromArray(S.pos, 3 * v);
+        _n.fromArray(S.triNormal, 3 * tri);
+        paintBlot(w.z, tri, _hv, _n, 0.008 + 0.01 * Math.random(), 0.6);
+        if (++touched === 1 && w.handRun <= 0) {
+          startRunAt(w.z, tri, _hv, 0.2 + 0.25 * w.bleed * Math.random(), 0.008 + 0.005 * Math.random(), 0.09 + 0.06 * Math.random());
+          w.handRun = 0.5 + 0.8 * Math.random();
+        }
+        if (touched >= 14) break;
+      }
+      if (touched) w.touched = (w.touched ?? 0) + 1;
     });
   }
 
@@ -479,8 +562,9 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
       cursor = (cursor + 1) % total;
       if (k < nw) {
         const w = wounds[k];
-        if (!w.active || !w.cloth || w.soakNext > 0) continue;
-        soakStep(w);
+        if (!w.active) continue;
+        if (w.handNext <= 0) handContact(w);
+        if (w.cloth && w.soakNext <= 0) soakStep(w);
       } else {
         const r = runs[k - nw];
         if (!r.active || r.clock < RUN_TICK) continue;
@@ -543,10 +627,13 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
       return { world: worldPoint(z, tri, b1, b2, out), uv };
     },
     worldNormal: (w, out) => worldNormal(w.z, w.tri, out),
+    dripSources,
+    dripPoint: (d, out) => worldPoint(d.z, d.tri, d.b[1], d.b[2], out),
 
     clear(z) {
       for (let k = 0; k < WOUNDS_PER_ZOMBIE; k++) wounds[z * WOUNDS_PER_ZOMBIE + k].active = false;
       for (let k = 0; k < RUNS_PER_ZOMBIE; k++) runs[z * RUNS_PER_ZOMBIE + k].active = false;
+      for (let k = 0; k < DRIPS_PER_ZOMBIE; k++) dripSources[z * DRIPS_PER_ZOMBIE + k].active = false;
       blood.clear(z);
       decals[z].used.fill(0);
       decals[z].mesh.geometry.setDrawRange(0, 0);

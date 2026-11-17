@@ -18,7 +18,7 @@ const BLOOD_FLAG = 1;
 const FRESH = new THREE.Color(0.3, 0.012, 0.01);
 const DARK = new THREE.Color(0.12, 0.008, 0.006);
 const POOL = new THREE.Color(0.045, 0.003, 0.003);
-const MIST = new THREE.Color(0.2, 0.022, 0.02);
+const MIST = new THREE.Color(0.3, 0.028, 0.024);
 const DUST = new THREE.Color(0.42, 0.4, 0.37);
 const CHIP = new THREE.Color(0.2, 0.19, 0.18);
 
@@ -395,7 +395,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
     _n.copy(dir).negate();
     spray(at, _n, pellet
       ? { n: 6, speed: [0.8, 2.5], spread: 0.6, size: [0.003, 0.007], mistN: 60, mistSize: 0.04, mistSpeed: 1.4 }
-      : { n: 12, speed: [1, 3], spread: 0.5, size: [0.003, 0.008], mistN: 140, mistSize: 0.045, mistSpeed: 1.8 });
+      : { n: 30, speed: [1.5, 5], spread: 0.3, size: [0.002, 0.006], mistN: 160, mistSize: 0.07, mistSpeed: 2.5 });
     if (pellet && segmentRadius(s.body) >= 0.05 && !head) return at;
     const exit = wounds.exit(z, entry, origin, dir);
     if (!exit) return at;
@@ -487,6 +487,15 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
         wounds.worldNormal(w, _n).multiplyScalar(rand(0.05, 0.25));
         _c.copy(FRESH).lerp(DARK, Math.random() * 0.5);
         drops.spawn(_p, _n, rand(0.003, 0.006), 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG);
+      }
+    }
+    for (const d of wounds.dripSources) {
+      if (!d.active) continue;
+      d.drip += d.rate * dt * rand(0.5, 1.5);
+      for (; d.drip >= 1; d.drip--) {
+        wounds.dripPoint(d, _p);
+        _c.copy(FRESH).lerp(DARK, Math.random() * 0.5);
+        drops.spawn(_p, _n.set(0, 0, -0.05), rand(0.0025, 0.0045), 4, _c, 0.6, GRAVITY, 0, BLOOD_FLAG);
       }
     }
   }

@@ -4,8 +4,12 @@
 //   shoot:<body>:<weapon>     fire at a body ('chest' is mid-sternum); repeatable
 //   snap:<view>,<view>,...    a still from each named camera, at this sim time
 //   aim:<pitch>               the player's pitch, for player-view stills
+//   log                       print the live wounds
+//   layer                     zombie 0's blood layer over the UV atlas, on white
 // usage: NODE_PATH=$(npm root -g) node test/stills.mjs <out.png> <script> [zombie distance m] [columns]
 // e.g. node test/stills.mjs head.png 'film:1500;snap:face,top,side'
+// SCREEN=1920x1080 renders at that size and keeps the middle 640x480 at one pixel per pixel, to
+// judge how big things are on a real screen.
 import { createRequire } from 'module';
 import { spawn } from 'child_process';
 
@@ -52,7 +56,9 @@ const server = spawn(process.execPath, ['server.mjs'], { env: { ...process.env, 
 await new Promise((r) => setTimeout(r, 400));
 const browser = await chromium.launch();
 try {
-  const page = await browser.newPage({ viewport: { width: 640, height: 480 }, deviceScaleFactor: 1 });
+  const [sw, sh] = (process.env.SCREEN ?? '640x480').split('x').map(Number);
+  const page = await browser.newPage({ viewport: { width: sw, height: sh }, deviceScaleFactor: 1 });
+  const clip = { x: (sw - 640) / 2, y: (sh - 480) / 2, width: 640, height: 480 };
   page.on('pageerror', (e) => console.log('page error:', e.message));
   page.on('console', (m) => m.type() === 'error' && console.log('console:', m.text()));
   await page.goto(`http://localhost:${port}/`);
@@ -74,6 +80,26 @@ try {
         ? window.__dw.shootBody('torso', w, 0, [0, 0, -0.1])
         : window.__dw.shootBody(n, w)), { n: a, w: b ?? 'pistol' });
       shotAt = t;
+    } else if (op === 'log') {
+      console.log(t, JSON.stringify(await page.evaluate(() => window.__dw.wounds().wounds.filter((w) => w.active)
+        .map((w) => ({ kind: w.kind, cloth: w.cloth, soak: +w.soak.toFixed(3), bleed: +w.bleed.toFixed(2), seg: window.__dw.bodies().segments[w.seg] })))),
+        JSON.stringify(await page.evaluate(() => window.__dw.wounds().stats)));
+    } else if (op === 'layer') {
+      const url = await page.evaluate(async () => {
+        const dw = window.__dw, rt = dw.wounds().blood.targets[0], N = 1024;
+        const px = await dw.renderer.readRenderTargetPixelsAsync(rt, 0, 0, N, N);
+        const c = document.createElement('canvas');
+        c.width = c.height = N;
+        const g = c.getContext('2d'), img = g.createImageData(N, N);
+        const flip = dw.backend.includes('WebGL');
+        for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+          const o = 4 * ((flip ? N - 1 - y : y) * N + x), q = 4 * (y * N + x), a = px[o + 3];
+          img.data[q] = px[o] + 255 - a; img.data[q + 1] = px[o + 1] + 255 - a; img.data[q + 2] = px[o + 2] + 255 - a; img.data[q + 3] = 255;
+        }
+        g.putImageData(img, 0, 0);
+        return c.toDataURL('image/jpeg', 0.9);
+      });
+      cells.push(`<figure><img src="${url}" style="object-fit:contain;background:#fff"><figcaption>blood layer, ${t} ms</figcaption></figure>`);
     } else if (op === 'snap') {
       for (const name of a.split(',')) {
         const v = VIEWS[name];
@@ -81,7 +107,7 @@ try {
         await page.evaluate((view) => { window.__dw.view = view.eye ? { follow: true, ...view } : null; }, v);
         await film(0);
         const label = `${name}, ${shotAt == null ? `${t} ms` : `${t - shotAt} ms after the shot`}`;
-        cells.push(`<figure><img src="data:image/jpeg;base64,${(await capture(page)).toString('base64')}"><figcaption>${label}</figcaption></figure>`);
+        cells.push(`<figure><img src="data:image/jpeg;base64,${(await capture(page, { type: 'jpeg', quality: 88, clip })).toString('base64')}"><figcaption>${label}</figcaption></figure>`);
       }
     } else {
       throw new Error(`unknown step ${step}`);

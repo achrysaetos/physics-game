@@ -249,7 +249,7 @@ export function makeShader(J, S) {
     const rip2 = Math.hypot((p[2] - (waistZ + 0.22)) / 0.075, (p[1] - 0.07) / 0.03) + 0.9 * fbm(p, 23, 3) + 0.3 * fbm(p, 61, 2);
     if (rip2 < 1 && p[0] < J['spine-2'][0]) return null;
     let col = mix3([200, 196, 184], [164, 154, 132], smooth(-0.2, 0.4, fbm(p, 5, 4)));
-    col = mix3(col, [118, 104, 82], 0.75 * smooth(0.1, 0.5, fbm([p[0] + 9, p[1], p[2]], 4, 3)));
+    col = mix3(col, [128, 116, 96], 0.4 * smooth(0.1, 0.5, fbm([p[0] + 9, p[1], p[2]], 4, 3)));
     const pit = Math.min(...[J['r-shoulder'], J['l-shoulder']].map((s) => Math.hypot(p[1] - 0.75 * s[1], p[2] - s[2] + 0.1)));
     col = mix3(col, [170, 150, 96], 0.5 * smooth(0.12, 0.04, pit));
     const fray = Math.min(rip - 1, rip2 - 1);
