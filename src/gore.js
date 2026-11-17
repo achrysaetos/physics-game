@@ -18,8 +18,9 @@ const POOLS_PER_ZOMBIE = 3;
 const BLOOD_VOLUME = 0.005;
 // Main-thread milliseconds per frame for spreading pools.
 const POOL_BUDGET = 0.2;
-// Main-thread milliseconds per frame the effects aim to stay within: work that can wait (painting,
-// stamping, spreading) shrinks or waits a frame once a frame's fixed work has used this up.
+// Main-thread milliseconds per frame the effects aim to stay within: painting and stamping shrink
+// or wait a frame once the rest has used this up. Pools keep their own budget, since a pool that
+// loses steps spreads more slowly than the blood would.
 const FRAME_BUDGET = 1.5;
 // Once the heart stops the core stops the bleeding, but open wounds low on a body still drain by
 // gravity for a minute or two: about this much blood in m^3 from an exit wound, less from an entry.
@@ -659,7 +660,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
   const _p2 = new THREE.Vector3(), _n2 = new THREE.Vector3();
   const POUR_PER_FRAME = 1;
   let pourFrom = 0;
-  function updatePools(dt, zombieState, stride, deadline) {
+  function updatePools(dt, zombieState, stride) {
     let pours = 0;
     for (let k = 0; k < nzombie; k++) {
       const z = (pourFrom + k) % nzombie;
@@ -712,7 +713,7 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       ps.held = 0;
     }
     const t = performance.now();
-    pools.update(dt, Math.max(0.05, Math.min(POOL_BUDGET, deadline - t)));
+    pools.update(dt, POOL_BUDGET);
     return t;
   }
 
@@ -825,14 +826,14 @@ export function createGore({ scene, camera, meshes, geomInfo, infoStride, nzombi
       mist.update(dt);
       const t2 = performance.now();
       updateDrips(dt);
-      const tw = performance.now(), deadline = t0 + FRAME_BUDGET;
-      wounds.update(dt, deadline);
       const tp = performance.now();
-      const ts = zombieState ? updatePools(dt, zombieState, stride, deadline) : tp;
+      const ts = zombieState ? updatePools(dt, zombieState, stride) : tp;
+      const t3 = performance.now();
+      wounds.update(dt, t0 + FRAME_BUDGET);
       const t4 = performance.now();
       stats.updateMs = t4 - t0;
       // Where the frame's time went, for the cost check in test/gore.mjs.
-      Object.assign(stats.parts, { particles: t2 - t1, drips: tw - t2, wounds: tp - tw, pour: ts - tp, spread: t4 - ts, rest: t1 - t0 });
+      Object.assign(stats.parts, { particles: t2 - t1, drips: tp - t2, pour: ts - tp, spread: t3 - ts, wounds: t4 - t3, rest: t1 - t0 });
     },
   };
 }
