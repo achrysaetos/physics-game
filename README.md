@@ -1,8 +1,15 @@
 # Dead Weight
 
-Browser zombie game prototype. MuJoCo (compiled to WebAssembly) is the only physics engine.
-Milestone 1 has one active-ragdoll zombie that walks toward you on its own muscles, staggers when
-shot or shoved, falls to a shotgun, crawls when it cannot stand, and limps after a leg shot.
+Browser zombie game prototype. MuJoCo (compiled to WebAssembly) is the only physics engine, and every
+zombie moves only by its own joint muscles: a 75 kg body with adult torque limits, hit by rounds that
+carry real momentum. Wounds bleed by the litre, take strength and then consciousness, and a downed
+zombie keeps dragging itself toward you until the blood runs out.
+
+| Pistol round to the chest | Shotgun blast | Down, it keeps coming (4x speed) |
+|---|---|---|
+| ![pistol](docs/clips/pistol.gif) | ![shotgun](docs/clips/shotgun.gif) | ![crawl](docs/clips/crawl.gif) |
+
+Clips are recorded headless with `NODE_PATH=$(npm root -g) node scripts/gifclip.mjs <pistol|shotgun|crawl> out.gif`.
 
 ## Run
 
