@@ -11,18 +11,24 @@ import { attribute, uniform, positionLocal, normalLocal, vec3, float, select, ab
 const ZOMBIE_GROUP = 1;
 // The correctives packed per vertex into vec4 attributes corr0, corr1, ...: nf displacements of
 // three components, nf normal turns of two (src/correctives.js), then the pair of bones that
-// drives them (-1 for none).
-export function correctiveAttributes(C, verts) {
-  const nf = C.nf, per = 5 * nf + 1, count = Math.ceil(per / 4), n = verts.length;
-  const arrays = Array.from({ length: count }, () => new Float32Array(4 * n));
+// drives them (-1 for none). They share one interleaved buffer: WebGPU on Apple GPUs allows only
+// 8 vertex buffers per pipeline, and a buffer each would take the skinned body past it.
+export const correctiveStride = (C) => 4 * Math.ceil((5 * C.nf + 1) / 4);
+export function correctiveData(C, verts) {
+  const nf = C.nf, stride = correctiveStride(C), data = new Float32Array(stride * verts.length);
   verts.forEach((v, i) => {
-    const put = (c, x) => { arrays[c >> 2][4 * i + (c & 3)] = x; };
-    put(per - 1, v >= 0 ? C.pair[v] : -1);
+    const o = stride * i;
+    data[o + 5 * nf] = v >= 0 ? C.pair[v] : -1;
     if (!(C.pair[v] >= 0)) return;
-    for (let c = 0; c < 3 * nf; c++) put(c, C.D[v * 3 * nf + c]);
-    for (let c = 0; c < 2 * nf; c++) put(3 * nf + c, C.N[v * 2 * nf + c]);
+    for (let c = 0; c < 3 * nf; c++) data[o + c] = C.D[v * 3 * nf + c];
+    for (let c = 0; c < 2 * nf; c++) data[o + 3 * nf + c] = C.N[v * 2 * nf + c];
   });
-  return arrays.map((a, k) => [`corr${k}`, a]);
+  return data;
+}
+export function setCorrectives(geometry, C, data) {
+  const buffer = new THREE.InterleavedBuffer(data, correctiveStride(C));
+  for (let k = 0; k < buffer.stride / 4; k++) geometry.setAttribute(`corr${k}`, new THREE.InterleavedBufferAttribute(buffer, 4, 4 * k));
+  return buffer;
 }
 
 // Distance in meters at which each detail level takes over: full, then the asset's lods in order.
@@ -55,7 +61,7 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
   const geometry = bodyGeometry(asset, fit);
   const C = asset.correctives;
   if (C) C.N = normalDeltas(C, fit.position, fit.normal, asset.index);
-  if (C) for (const [name, a] of correctiveAttributes(C, Array.from({ length: asset.meta.vertices }, (_, v) => v))) geometry.setAttribute(name, new THREE.BufferAttribute(a, 4));
+  if (C) setCorrectives(geometry, C, correctiveData(C, Array.from({ length: asset.meta.vertices }, (_, v) => v)));
   // Each zombie's corrective features, pair by pair, as uniforms for its materials and as numbers
   // for skinning on the CPU.
   const turnBones = C ? C.between.map(([a, b]) => [fit.segments.indexOf(a), fit.segments.indexOf(b)]) : [];
@@ -217,7 +223,10 @@ export function createZombieBodies({ scene, asset, fit, nzombie, boneBodyIds, ge
         return setup.call(this, builder);
       };
     },
-    correctiveAttributes: C ? (verts) => correctiveAttributes(C, verts) : null,
+    // Gives geometry the corrective attributes of verts (-1 for none), in an interleaved buffer
+    // whose row i is correctiveData of verts[i].
+    setCorrectives: C ? (g, verts) => setCorrectives(g, C, correctiveData(C, verts)) : null,
+    correctiveData: C ? (verts) => correctiveData(C, verts) : null,
 
     // Bind-space position of vertex i of zombie z with its corrective for the pose now.
     bindPosition(z, i, out) {

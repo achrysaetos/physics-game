@@ -128,11 +128,11 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
     // The decal moves with the shoulder skin under it, so it carries the same correctives, and
     // each zombie's decals get a material of their own for its pose.
     const mat = decalMaterial();
-    if (bodies.correctiveAttributes) {
-      for (const [name, a] of bodies.correctiveAttributes(new Array(cap).fill(-1))) g.setAttribute(name, new THREE.BufferAttribute(a, 4));
+    if (bodies.setCorrectives) {
+      bodies.setCorrectives(g, new Array(cap).fill(-1)).setUsage(THREE.DynamicDrawUsage);
       bodies.correct(mat, z);
     }
-    for (const a of Object.values(g.attributes)) a.setUsage(THREE.DynamicDrawUsage);
+    for (const a of Object.values(g.attributes)) if (!a.isInterleavedBufferAttribute) a.setUsage(THREE.DynamicDrawUsage);
     g.setDrawRange(0, 0);
     const mesh = new THREE.SkinnedMesh(g, mat);
     mesh.bind(zb.mesh.skeleton, new THREE.Matrix4());
@@ -336,12 +336,15 @@ export function createWounds({ renderer, scene, bodies, asset, skin, atlas }) {
         A.uv.setXY(o, (col + 0.5 + Math.max(-0.5, Math.min(0.5, x))) / 4, 1 - (row + 0.5 + Math.max(-0.5, Math.min(0.5, y))) / 4);
         A.skinIndex.setXYZW(o, S.skinIndex[4 * v], S.skinIndex[4 * v + 1], S.skinIndex[4 * v + 2], S.skinIndex[4 * v + 3]);
         A.skinWeight.setXYZW(o, S.skinWeight[4 * v] / 255, S.skinWeight[4 * v + 1] / 255, S.skinWeight[4 * v + 2] / 255, S.skinWeight[4 * v + 3] / 255);
-        if (A.corr0) bodies.correctiveAttributes([v]).forEach(([name, a]) => A[name].setXYZW(o, a[0], a[1], a[2], a[3]));
+        if (A.corr0) A.corr0.data.array.set(bodies.correctiveData([v]), o * A.corr0.data.stride);
       }
     }
-    for (const a of Object.values(A)) {
+    // The corrective attributes share one interleaved buffer, updated once.
+    const updated = new Set(Object.values(A).map((a) => (a.isInterleavedBufferAttribute ? a.data : a)));
+    for (const a of updated) {
+      const size = a.stride ?? a.itemSize;
       a.clearUpdateRanges();
-      a.addUpdateRange(base * a.itemSize, DECAL_TRIS * 3 * a.itemSize);
+      a.addUpdateRange(base * size, DECAL_TRIS * 3 * size);
       a.needsUpdate = true;
     }
     d.used[slot] = 1;
