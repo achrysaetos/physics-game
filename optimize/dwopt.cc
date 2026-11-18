@@ -2092,6 +2092,87 @@ int gauntletCmd(int first, int n) {
   return 0;
 }
 
+
+// DW_SLIP: during the drag, how the floor carries the body. For the forearm and hand that is
+// pulling, the summed normal load and how fast its contact points slide, binned by that load.
+struct SlipMeter {
+  double bins[6] = {0, 50, 100, 200, 300, 1e9};
+  double n[5] = {}, slip[5] = {}, util[5] = {};
+  std::map<std::string, std::array<double, 2>> budget;  // per body: normal share, friction along the heading (share of weight)
+  double reachLoad = 0;
+  double share[4] = {}, steps = 0, contacts = 0, pullSlip = 0, pullN = 0, loadedSlip = 0, loadedN = 0;
+  void sample(const Zombie& z) {
+    const int floor = mj_name2id(m, mjOBJ_GEOM, "floor");
+    double load[2] = {}, slipW[2] = {}, fric[2] = {}, other = 0, legs = 0, trunk = 0;
+    int arms[2] = {0, 0};
+    for (int i = 0; i < d->ncon; i++) {
+      const mjContact& c = d->contact[i];
+      if (c.geom1 != floor && c.geom2 != floor) continue;
+      const int g = c.geom1 == floor ? c.geom2 : c.geom1, b = m->geom_bodyid[g];
+      double f[6];
+      mj_contactForce(m, d, i, f);
+      const double N = f[0];
+      {
+        // Contact frame rows: normal then tangents; the force on geom2's body is +f in that frame.
+        double fw[3] = {};
+        for (int r = 0; r < 3; r++)
+          for (int k = 0; k < 3; k++) fw[k] += f[r] * c.frame[3 * r + k];
+        const double sgn = c.geom2 == g ? 1 : -1;
+        const double* T = d->xmat + 9 * z.torso;
+        const double h = std::atan2(T[5], T[2]);
+        std::string nm = mj_id2name(m, mjOBJ_BODY, b) + 3;
+        auto& e = budget[nm];
+        e[0] += N / (z.mass * kGravity), e[1] += sgn * (fw[0] * std::cos(h) + fw[1] * std::sin(h)) / (z.mass * kGravity);
+      }
+      int side = -1;
+      for (int k = 0; k < 2; k++) if (b == z.hand[k] || b == m->body_parentid[z.hand[k]]) side = k;
+      if (side < 0) {
+        const char* nm = mj_id2name(m, mjOBJ_BODY, b);
+        if (nm && (std::strstr(nm, "thigh") || std::strstr(nm, "shin") || std::strstr(nm, "foot"))) legs += N;
+        else if (nm && std::strstr(nm, "upper_arm")) other += N;
+        else trunk += N;
+        continue;
+      }
+      double v6[6], r[3], w[3], vp[3];
+      mj_objectVelocity(m, d, mjOBJ_BODY, b, v6, 0);
+      mju_sub3(r, c.pos, d->xipos + 3 * b);
+      mju_copy3(w, v6);
+      mju_cross(vp, w, r);
+      mju_addTo3(vp, v6 + 3);
+      const double vt = std::hypot(vp[0], vp[1]);
+      load[side] += N, slipW[side] += N * vt, fric[side] += std::hypot(f[1], f[2]), arms[side]++;
+    }
+    const double W = z.mass * kGravity;
+    const double share_ = tune[kDragReach];
+    for (int side = 0; side < 2; side++) {
+      const double ph = std::fmod(z.crawlPhase + 0.5 * side, 1);
+      if (ph < share_ || !z.crawling) { other += load[side]; reachLoad += load[side] / W; continue; }
+      share[0] += load[side] / W;
+      pullN++;
+      const double v = load[side] > 1 ? slipW[side] / load[side] : 0;
+      pullSlip += v;
+      if (load[side] > 0.15 * W) loadedSlip += v, loadedN++;
+      int k = 0;
+      while (k < 4 && load[side] >= bins[k + 1]) k++;
+      n[k]++, slip[k] += v, util[k] += load[side] > 1 ? fric[side] / load[side] : 0;
+      contacts += arms[side];
+    }
+    share[1] += trunk / W, share[2] += legs / W, share[3] += other / W;
+    steps++;
+  }
+  void print() const {
+    std::printf("pulling arm: load share %.2f of body weight, trunk %.2f, legs %.2f, other %.2f; contacts per pulling arm %.1f\n", share[0] / std::max(1.0, pullN),
+                share[1] / std::max(1.0, steps), share[2] / std::max(1.0, steps), share[3] / std::max(1.0, steps), contacts / std::max(1.0, pullN));
+    std::printf("reaching arm carries %.2f of body weight\n", reachLoad / std::max(1.0, steps));
+    std::printf("pulling arm slip %.1f cm/s mean, %.1f cm/s while it carries > 15%% of the weight (%.0f%% of pull time)\n", 100 * pullSlip / std::max(1.0, pullN),
+                100 * loadedSlip / std::max(1.0, loadedN), 100 * loadedN / std::max(1.0, pullN));
+    for (const auto& [nm, e] : budget) std::printf("  %-16s carries %.2f, floor pushes it ahead %+.3f of body weight\n", nm.c_str(), e[0] / steps, e[1] / steps);
+    for (int k = 0; k < 5; k++)
+      std::printf("  load %4.0f-%-4.0f N: %5.0f%% of pull, slip %5.1f cm/s, |Ft|/N %.2f\n", bins[k], std::min(bins[k + 1], 9999.0), 100 * n[k] / std::max(1.0, pullN),
+                  100 * slip[k] / std::max(1.0, n[k]), util[k] / std::max(1.0, n[k]));
+  }
+};
+
 // Army crawl from every harvested start that lies face down, at the start's own strength: the
 // player stands 4 m away along the way the head points, and the zombie drags itself for `seconds`.
 // Prints the mean speed toward the player and the share that got at least 0.3 m closer.
@@ -2100,7 +2181,9 @@ int dragCmd(const std::string& startsPath, double seconds) {
   const std::vector<Start> starts = readStarts(startsPath);
   Zombie& z = zombies[0];
   int tried = 0, moved = 0, prone = 0;
-  double total = 0, onFront = 0, offEnd = 0;
+  double total = 0, onFront = 0, offEnd = 0, travelErr = 0;
+  int travelN = 0;
+  SlipMeter slipMeter;
   for (const Start& st : starts) {
     dw_respawn(0, 0, 0, 0);
     loadStart(d, st);
@@ -2115,6 +2198,8 @@ int dragCmd(const std::string& startsPath, double seconds) {
       for (double& s : z.strength) s = 1;
       z.trauma = 0;
     }
+    // DW_WEAK scales every muscle further, as a body bleeding out loses them.
+    for (double& s : z.strength) s *= env("DW_WEAK", 1);
     const double* head = d->xpos + 3 * dw_body_id("z0_head");
     const double* pel = d->xpos + 3 * z.pelvis;
     double dir[2] = {head[0] - pel[0], head[1] - pel[1]};
@@ -2130,9 +2215,28 @@ int dragCmd(const std::string& startsPath, double seconds) {
     enter(z, Brain::Fallen);
     enterDown(z, Down::Drag);
     z.downFor = 1e9;
+    double last[2] = {d->xpos[3 * z.torso], d->xpos[3 * z.torso + 1]};
     for (int i = 0; i < (int)(seconds / kDt); i++) {
+      // Each second, the way the chest travelled against the way to the player (test/floorlife.mjs).
+      if (i % (int)(1 / kDt) == 0 && i > 0) {
+        const double* p = d->xpos + 3 * z.torso;
+        const double dx = p[0] - last[0], dy = p[1] - last[1];
+        if (std::hypot(dx, dy) >= 0.02)
+          travelErr += std::fabs(std::remainder(std::atan2(dy, dx) - std::atan2(player[1] - last[1], player[0] - last[0]), 2 * mjPI)), travelN++;
+        last[0] = p[0], last[1] = p[1];
+      }
       if (std::getenv("DW_FRAMES") && i % (int)env("DW_FRAMES", 100) == 0 && tried == 1 + (int)env("DW_IDX", 0)) dumpFrame(i * kDt);
       dw_step(1);
+      if (std::getenv("DW_SLIP") && i * kDt > 2) slipMeter.sample(z);
+      // DW_DUMP: every body's position each step, for offline twitch analysis.
+      if (std::getenv("DW_DUMP") && tried <= (int)env("DW_DUMP", 3)) {
+        std::printf("P %d", tried);
+        for (int b = 1; b < m->nbody; b++) {
+          const char* nm = mj_id2name(m, mjOBJ_BODY, b);
+          if (nm && std::strncmp(nm, "z0_", 3) == 0) std::printf(" %s %.5f %.5f %.5f", nm + 3, d->xpos[3 * b], d->xpos[3 * b + 1], d->xpos[3 * b + 2]);
+        }
+        std::printf("\n");
+      }
       z.downT = 0;
       onFront += faceDown(z) * kDt / seconds;
       if (z.down != Down::Drag) enterDown(z, Down::Drag), z.downFor = 1e9;
@@ -2148,6 +2252,8 @@ int dragCmd(const std::string& startsPath, double seconds) {
   std::printf("dragged: %d/%d got >= 0.3 m closer in %.0f s, mean %.1f cm/s, face down %.0f%% of the time, ends %.0f deg off the player\n",
               moved, tried, seconds, 100 * total / std::max(1, tried) / seconds, 100 * onFront / std::max(1, tried),
               offEnd / std::max(1, tried));
+  std::printf("travel heading error %.0f deg over %d s of moving\n", travelErr / std::max(1, travelN) * 180 / mjPI, travelN);
+  if (std::getenv("DW_SLIP")) slipMeter.print();
   return 0;
 }
 
