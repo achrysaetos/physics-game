@@ -279,6 +279,7 @@ enum Tune : int {
   kTrackSlots,    // zombies that may run the tracked rise at once
   kGrabProp,      // share of body weight the free forearm pushes down with while the other grabs
   kStrainArms,    // how far toward straight arms a push-up off the floor goes, at full effort
+  kDragSweep,     // share by which the arm on the side of a turn reaches further and pulls harder
   kTuneCount
 };
 
@@ -399,6 +400,7 @@ double tune[kTuneCount] = {
     3,      // kTrackSlots
     0.25,   // kGrabProp
     0.3,    // kStrainArms
+    0.55,   // kDragSweep
 };
 
 // Fixed per-zombie export block, read by JS as Float32Array slices.
@@ -3385,11 +3387,17 @@ void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
   // behind it pivots round over a few strokes rather than reaching back over its head.
   const double* T = d->xmat + 9 * z.torso;
   const double along = std::atan2(T[5], T[2]), want = std::atan2(player[1] - z.com[1], player[0] - z.com[0]);
-  const double yaw = along + clamp(std::remainder(want - along, 2 * mjPI), -tune[kDragTurn], tune[kDragTurn]);
+  const double err = std::remainder(want - along, 2 * mjPI);
+  const double yaw = along + clamp(err, -tune[kDragTurn], tune[kDragTurn]);
   const double back[3] = {-std::cos(yaw), -std::sin(yaw), 0};
+  // The legs drive it along its length and the strokes only bend that, like a car's front
+  // wheels: it turned at a fixed radius and circled a player inside it. The arm on the side of
+  // the turn sweeps the shoulders round: it reaches further and pulls harder, the other less.
+  const double turn = clamp(err, -1, 1);
   for (int side = 0; side < 2; side++) {
     const double ph = std::fmod(z.crawlPhase + 0.5 * side, 1);
     const double out = side == 0 ? -1 : 1;
+    const double row = 1 + out * tune[kDragSweep] * turn;
     const double* sh = d->xpos + 3 * z.shoulder[side];
     const double share = tune[kDragReach];
     const bool reaching = ph < share;
@@ -3399,8 +3407,8 @@ void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
     // the limbs at every turn. The force's peak is pi / 2 of its share so a stroke pushes as much.
     const double ease = v * v * v * (10 - 15 * v + 6 * v * v), swell = 0.5 * mjPI * std::sin(mjPI * v);
     // Elbow from beside the ribs to well ahead of the shoulder and back; the hand lies ahead of it.
-    const double span = tune[kDragAhead] + tune[kDragBehind];
-    const double fwd = reaching ? -tune[kDragBehind] + span * ease : tune[kDragAhead] - span * ease;
+    const double span = row * (tune[kDragAhead] + tune[kDragBehind]);
+    const double fwd = -tune[kDragBehind] + span * (reaching ? ease : 1 - ease);
     double elbow[3], hand[3], local[3], elbowLocal[3];
     offset(sh, yaw, fwd, out * 0.12, 0, elbow);
     elbow[2] = reaching ? 0.12 * std::sin(mjPI * v) : 0.0;
@@ -3415,7 +3423,7 @@ void downDrag(Zombie& z, const Sense&, Muscle cmd[kActCount], double*) {
       // Press the forearm down to grip, and drag it back.
       const double* fore = d->xpos + 3 * z.hand[side];
       double F[3];
-      mju_scl3(F, back, swell * tune[kDragPull] * z.mass * kGravity);
+      mju_scl3(F, back, row * swell * tune[kDragPull] * z.mass * kGravity);
       F[2] = -swell * tune[kDragPress] * z.mass * kGravity;
       for (int a : kArmActs[side]) cmd[a].ff += pushTorque(z, a, fore, F);
     }
