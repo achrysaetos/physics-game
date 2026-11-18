@@ -1,0 +1,7 @@
+# One NVIDIA GPU with a driver for CUDA 13. mujoco-mjx is pinned: env.py corrects its implicitfast
+# derivative for force-clamped muscles, and parity.py checks that against the game for this version.
+jax[cuda13]==0.12.0.1
+mujoco==4.0.1
+mujoco-mjx==4.0.1
+optax==0.2.9
+numpy>=2.2

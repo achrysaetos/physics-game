@@ -1,0 +1,14 @@
+# Army-crawl gains (name init sigma lo hi); CMA_LAB=drag
+kDragPeriod 1.143 0.25 0.6 2.5
+kDragReach 0.3825 0.06 0.15 0.5
+kDragAhead 0.3768 0.06 0.1 0.55
+kDragBehind 0.2222 0.05 -0.1 0.3
+kDragHand 0.2078 0.04 0.1 0.3
+kDragPull 0.3091 0.08 0 0.7
+kDragPress 0.3793 0.08 0 0.6
+kDragShove 0.1435 0.08 0 0.5
+kDragKneePress 0.07986 0.06 0 0.4
+kDragHipX -0.55 0.15 -0.9 0
+kDragHipY 1.759 0.2 0.8 2.2
+kDragHipZ -1 0.2 -1 0.3
+kDragKnee 1.68 0.2 0.6 2.2

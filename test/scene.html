@@ -1,0 +1,130 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Dead Weight scene film</title>
+  <style>html, body { margin: 0; background: #1d2226; }</style>
+  <script type="importmap">{ "imports": { "three": "../node_modules/three/build/three.module.js" } }</script>
+</head>
+<body>
+<script type="module">
+// Deterministic film of a scripted scene for test/scenefilm.mjs: steps the core in this thread and
+// renders frames at exact sim times from a fixed camera.
+import * as THREE from 'three';
+import { loadCore, DT, EYE_HEIGHT } from '../src/core.js';
+import { parseCore } from './state.mjs';
+
+THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+const GEOM = { plane: 0, sphere: 2, capsule: 3, ellipsoid: 4, cylinder: 5, box: 6 };
+const text = async (name) => (await fetch(`../assets/${name}`)).text();
+const STAGES = ['Roll', 'AllFours', 'Lunge', 'HalfKneel', 'Rise', 'Kneel', 'Bear'];
+
+function geomMesh(info, o) {
+  const [type, s0, s1, s2] = [info[o], info[o + 1], info[o + 2], info[o + 3]];
+  let g;
+  switch (type) {
+    case GEOM.plane: g = new THREE.PlaneGeometry(2 * (s0 || 20), 2 * (s1 || 20)); break;
+    case GEOM.sphere: g = new THREE.SphereGeometry(s0, 20, 14); break;
+    case GEOM.capsule: g = new THREE.CapsuleGeometry(s0, 2 * s1, 6, 14).rotateX(Math.PI / 2); break;
+    case GEOM.cylinder: g = new THREE.CylinderGeometry(s0, s0, 2 * s1, 18).rotateX(Math.PI / 2); break;
+    case GEOM.box: g = new THREE.BoxGeometry(2 * s0, 2 * s1, 2 * s2); break;
+    default: return null;
+  }
+  const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(info[o + 4], info[o + 5], info[o + 6]), roughness: 0.85 }));
+  mesh.castShadow = mesh.receiveShadow = true;
+  return mesh;
+}
+
+window.film = async (script) => {
+  const core = await loadCore();
+  const ngeom = core.init(await text('arena.xml'), await text('humanoid.xml'), 1);
+  const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+  renderer.setSize(script.width, script.height);
+  renderer.shadowMap.enabled = true;
+  document.body.append(renderer.domElement);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x1d2226);
+  scene.add(new THREE.HemisphereLight(0xb8c4c8, 0x2a2620, 1.4));
+  const sun = new THREE.DirectionalLight(0xfff1dc, 2.2);
+  sun.position.set(-6, -8, 14);
+  sun.castShadow = true;
+  Object.assign(sun.shadow.camera, { left: -18, right: 18, top: 18, bottom: -18, near: 1, far: 40 });
+  scene.add(sun);
+  const info = core.geomInfo().slice(), stride = info.length / ngeom;
+  const meshes = [];
+  for (let g = 0; g < ngeom; g++) {
+    const mesh = info[stride * g + 9] === 3 ? null : geomMesh(info, stride * g);
+    if (mesh) scene.add(mesh);
+    meshes.push(mesh);
+  }
+  // The player is a collision capsule the game does not draw; scenes that need its legs show it.
+  const playerMesh = script.showPlayer ? new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 1.2, 6, 14).rotateX(Math.PI / 2),
+    new THREE.MeshStandardMaterial({ color: 0x3a5a9a, roughness: 0.6, transparent: true, opacity: 0.55 })) : null;
+  if (playerMesh) scene.add(playerMesh);
+  const { fields: SFX, down: DOWN } = parseCore(await (await fetch('../core/deadweight.cc')).text());
+  const camera = new THREE.PerspectiveCamera(script.fov ?? 50, script.width / script.height, 0.05, 100);
+
+  const zpos = (n) => core.bodyPos(core.bodyId(`z0_${n}`));
+  const act = {
+    tune: (e) => core.tune(e.i, e.v),
+    player: (e) => {
+      core.setPlayer(e.x, e.y, e.yaw ?? 0);
+      playerMesh?.position.set(e.x, e.y, 0.9);
+    },
+    respawn: (e) => core.respawn(0, e.x, e.y, e.yaw),
+    shoot: (e) => {
+      const a = zpos(e.body), b = e.child ? zpos(e.child) : a;
+      const t = a.map((v, k) => (v + b[k]) / 2);
+      if (e.across) {
+        const l = zpos('upper_arm_left').map((v, k) => v - zpos('upper_arm_right')[k]);
+        const n = Math.hypot(...l);
+        for (let k = 0; k < 3; k++) t[k] += (e.across * l[k]) / n;
+      }
+      const o = e.origin ?? [0, 0, EYE_HEIGHT];
+      core.shoot(o, t.map((v, k) => v - o[k]), e.impulse);
+    },
+    shove: (e) => {
+      const z = core.zombie(0);
+      const a = e.from;
+      core.setPlayer(z.x + Math.cos(a), z.y + Math.sin(a), a + Math.PI);
+      core.shove(e.impulse, 1.6);
+      core.setPlayer(e.restore[0], e.restore[1], 0);
+    },
+  };
+  const frames = [];
+  const events = [...script.events].sort((a, b) => a.t - b.t);
+  const shots = [...script.frames];
+  let t = 0;
+  for (const e of events.filter((e) => e.t < 0)) act[e.type](e);
+  while (shots.length) {
+    for (const e of events.filter((e) => e.t >= 0 && Math.abs(e.t - t) < DT / 2)) act[e.type](e);
+    if (Math.abs(shots[0] - t) < DT / 2) {
+      shots.shift();
+      const pose = core.pose();
+      for (let g = 0; g < ngeom; g++) {
+        const m = meshes[g];
+        if (!m) continue;
+        const o = 7 * g;
+        m.position.set(pose[o], pose[o + 1], pose[o + 2]);
+        m.quaternion.set(pose[o + 4], pose[o + 5], pose[o + 6], pose[o + 3]);
+      }
+      const z = core.zombie(0);
+      const look = script.follow ? [z.x, z.y, script.lookZ ?? 0.7] : script.look;
+      const eye = script.follow ? [z.x + script.eye[0], z.y + script.eye[1], script.eye[2]] : script.eye;
+      camera.position.set(...eye);
+      camera.lookAt(...look);
+      renderer.render(scene, camera);
+      const st = core.zombieState();
+      const what = z.brain === 'GettingUp' ? STAGES[st[SFX.stage]] : z.brain === 'Fallen' ? DOWN[st[SFX.down]] : z.brain;
+      const blood = st[SFX.blood] > 0.005 ? ` blood -${(100 * st[SFX.blood]).toFixed(0)}%` : '';
+      frames.push({ t, url: renderer.domElement.toDataURL('image/jpeg', 0.85), brain: `${what}${blood}${st[SFX.grip] ? ' GRIP' : ''}` });
+    }
+    core.step(1);
+    t += DT;
+  }
+  return frames;
+};
+window.ready = true;
+</script>
+</body>
+</html>

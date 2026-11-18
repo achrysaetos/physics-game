@@ -1,0 +1,13 @@
+# name          init   sigma  lo     hi  (seeded from optimize/runs/kneel3)
+kKneelTime      0.2421 0.15   0.05   2.0
+kKneelCom       0.6721 0.03   0.45   0.8
+kKneelRearHip   0.8801 0.15   -0.8   1.0
+kKneelRearKnee  2.295  0.15   1.0    2.4
+kKneelLeadStiff 0.3802 0.1    0.0    1.5
+kKneelBack      0.1009 0.04   -0.1   0.35
+kKneelKp        16.62  4      2      80
+kKneelTrunk     0.6455 0.15   0.05   2.0
+kKneelLean      0.021  0.1    -0.3   0.8
+kKneelLeadHip   1.329  0.125  0.8    2.2
+kKneelHoldMix   0.4517 0.1    0.0    1.0
+kKneelHold      2.5    0.5    1.0    4.0

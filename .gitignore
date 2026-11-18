@@ -1,0 +1,10 @@
+node_modules/
+.claude-notes/
+.build/
+train/native/*.so
+train/native/*.so.tmp
+train/runs/
+__pycache__/
+.claude/worktrees/
+optimize/dwopt
+optimize/runs/*/dwopt

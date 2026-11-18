@@ -1,0 +1,19 @@
+start: f -13.1 stood 13/32
+1	-16.2	-15.6	16/32	0.904	-16.2	16	kRollPeriod=1.473,kRollHipY=1.7,kRollHipY2=0.9316,kRollHipX=-0.7027,kRollHipZ=-0.5391,kRollKnee=1.261,kCrawlKnee=1.825,kArmStiff=2.05
+2	-17.2	-16.2	17/32	1.016	-17.2	17	kRollPeriod=1.322,kRollHipY=2.023,kRollHipY2=0.8337,kRollHipX=-0.8419,kRollHipZ=-0.311,kRollKnee=0.9013,kCrawlKnee=2.217,kArmStiff=3.609
+3	-18.2	-16.7	18/32	1.079	-18.2	18	kRollPeriod=1.582,kRollHipY=2.012,kRollHipY2=1.213,kRollHipX=-0.8694,kRollHipZ=-0.05595,kRollKnee=0.7225,kCrawlKnee=2.3,kArmStiff=2.673
+4	-18.2	-17.2	18/32	1.139	-18.2	18	kRollPeriod=1.621,kRollHipY=1.853,kRollHipY2=0.5925,kRollHipX=-1.094,kRollHipZ=-0.1752,kRollKnee=0.5,kCrawlKnee=2.3,kArmStiff=3.021
+5	-18.2	-18.2	18/32	1.213	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+6	-18.2	-18.2	18/32	1.234	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+7	-18.2	-18.2	18/32	1.250	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+8	-18.2	-18.2	18/32	1.316	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+9	-18.2	-18.2	18/32	1.474	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+10	-18.2	-18.2	18/32	1.473	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+11	-18.2	-18.2	18/32	1.566	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+12	-18.2	-18.2	18/32	1.625	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+13	-18.2	-18.2	18/32	1.509	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+14	-18.2	-18.2	18/32	1.532	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+15	-18.2	-17.7	18/32	1.494	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+16	-18.2	-18.2	18/32	1.513	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+17	-18.2	-18.2	18/32	1.443	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
+18	-18.2	-18.2	18/32	1.418	-18.2	18	kRollPeriod=1.26,kRollHipY=1.921,kRollHipY2=0.8902,kRollHipX=-1.029,kRollHipZ=-0.3712,kRollKnee=0.5,kCrawlKnee=2.287,kArmStiff=1
